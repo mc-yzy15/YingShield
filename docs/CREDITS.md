@@ -131,13 +131,13 @@ vendor、未随 Docker 镜像分发、默认不下载**（本地模型路径
   `856ac73d78af600ec8005e5c6e52caedb6379484`，2026-12-30
   核实；完整文件清单、大小与 SHA-256 见 `internal/modeldl`
   的 `DefaultClassifierPin`；合计 438,918,408 字节，权重
-  仅 FP32 `model.safetensors`）。**可运行 ONNX 产物尚未
-  钉版**——可下载规格的 SHA-256 与大小刻意留空/为零，
-  下载 fail-closed、**尚未启用**。启用须：钉版可运行
-  产物 + 哈希校验、运维者显式 opt-in 下载（永不内嵌
-  二进制/镜像、永不静默拉取）、上述致谢登记，以及
-  opt-in 推理引擎。资源数字为估算：下载约 439 MB、
-  内存约 700 MB。非商业许可证模型一律排除。
+  仅 FP32 `model.safetensors`）。2026-12-31 已自导出
+  ONNX 并 INT8 量化，工件已钉版（181,454,871 字节，
+  SHA256 0f46ae7f…b8fa04，见 `internal/modeldl`），Go
+  引擎实测跑通。工件尚未托管公开 URL，下载仍
+  fail-closed，运维者手动放置并验哈希；永不内嵌
+  二进制/镜像、永不静默拉取。资源数字已实测（2026-12-31）：INT8 ONNX 工件
+  181,454,871 字节、内存约 320 MB、单核 seq64 约 40 ms。非商业许可证模型一律排除。
 
 ### 本地模型候选：Qwen2.5-0.5B-Instruct（GGUF）
 

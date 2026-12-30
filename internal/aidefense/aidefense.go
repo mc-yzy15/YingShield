@@ -85,7 +85,7 @@ func localClassifier() localmodel.Classifier {
 	if vocabPath == "" {
 		vocabPath = defaultLocalVocabPath
 	}
-	return localmodel.NewOrHeuristic(modelPath, localmodel.Options{VocabPath: vocabPath})
+	return localmodel.NewOrHeuristic(modelPath, localmodel.Options{VocabPath: vocabPath, Labels: localmodel.DefaultLabels})
 }
 
 // New builds the module from config. Returns nil when disabled.

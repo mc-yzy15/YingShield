@@ -19,10 +19,25 @@ against onnxruntime_go v1.38.1; real inference end-to-end with
 Microsoft ONNX Runtime 1.31.0 `libonnxruntime.so.1.31.0`
 (linux/amd64) on a tiny BERT-shaped ONNX graph
 (input_ids/attention_mask/token_type_ids -> logits) via
-`TestORTRealInference` env-gated test. No real YingShield
-classifier checkpoint exists yet — model choice/training/license
-remain open, and all latency/memory figures stay labelled
-estimates until measured on the real checkpoint.
+`TestORTRealInference` env-gated test.
+
+Update 2026-12-31: the real default classifier now runs. Upstream
+xxhama/bert-base-uncased-webattack (Apache-2.0, pinned revision
+856ac73d) ships only FP32 safetensors, so we exported it to ONNX
+ourselves (`scripts/export-bert-onnx.py`, hand-built graph, no
+torch; FP32 output verified against an independent NumPy BERT
+forward, max logits diff 1.4e-6) and applied INT8 dynamic
+quantization to the MatMul weights. Pinned artifact
+(`internal/modeldl` DefaultClassifier): 181,454,871 bytes, SHA256
+0f46ae7f8a9c7cfef113ac46c1aa437558b3b08fd3212657e652968013b8fa04.
+Measured on a shared 1.5-CPU VM, 1 inference thread: ~40 ms at
+seq 64, ~126 ms at seq 190, ~319 MB peak process RSS including
+the runtime. Sample verdicts (benign/sqli/xss/cmdi/path_traversal)
+all correct through both Python ORT and the Go engine
+(`TestORTRealInference` with the real model: sqli p=1.000).
+Remaining gap: the artifact is not hosted at a public URL yet, so
+model download stays fail-closed; operators place the artifact +
+vocab.txt manually (hash-verified against the pin).
 
 ## Build / run (opt-in)
 
@@ -68,7 +83,7 @@ covers Latin-1/Latin Extended-A (not full Unicode NFD).
 |---|---|---|---|
 | `github.com/yalue/onnxruntime_go` (Nathan Otterness, https://github.com/yalue/onnxruntime_go) | v1.38.1 | MIT (LICENSE in module: Copyright (c) 2023 Nathan Otterness) | Zero transitive Go dependencies (its go.mod requires nothing). cgo dlopen shim; headers pin ORT C API 1.31.0. Only imported under `yingshield_ort`, so default-build binaries contain none of it. Attribution/credits entry required when shipping tag builds. |
 | Microsoft ONNX Runtime (https://github.com/microsoft/onnxruntime) | 1.31.0 (must match binding headers) | MIT (Copyright (c) Microsoft Corporation) | Native shared library shipped beside the binary in tag builds (~29MB linux/amd64 `libonnxruntime.so.1.31.0`, measured); its release `ThirdPartyNotices.txt` must ship with it. Never embedded/downloaded silently. |
-| BERT vocab/model checkpoint | not chosen yet | must be permissive; non-commercial excluded | Record exact checkpoint + author on credits page at selection time (BERT base checkpoints are Apache-2.0). |
+| BERT vocab/model checkpoint | xxhama/bert-base-uncased-webattack @ 856ac73d, our INT8 ONNX export | Apache-2.0 (model card; base google-bert/bert-base-uncased Apache-2.0) | Upstream has no LICENSE file: redistribution must ship Apache-2.0 text + attribution (credits page). |
 | Tokenizer | in-tree | AGPL-3.0 (own code) | No third-party tokenizer library. |
 
 Both MIT dependencies are compatible with AGPL-3.0 CE and with

@@ -14,27 +14,24 @@ package modeldl
 // Non-commercial-license models are out even when they benchmark
 // well; a BERT-class Apache-2.0 classifier is the default instead.
 //
-// Pinning status: the downloadable specs below are deliberately
-// UNPINNED (empty SHA256, zero SizeBytes), so Download keeps
-// refusing them fail-closed (ErrMissingSHA256) unless a caller
-// explicitly allows an unverified download. That is separate from
-// pinning the upstream snapshot: DefaultClassifierPin records the
-// exact upstream revision and per-file sizes/hashes checked on
-// 2026-12-30, but upstream ships only FP32 safetensors weights —
-// there is no ONNX file to download — and the single-file
-// downloader cannot yet fetch the companion tokenizer/config files
-// as one verified set. Filling DefaultClassifier.SHA256 with the
-// safetensors hash would enable downloading an artifact the ONNX
-// engine cannot run, without its companions, so it stays empty
-// until a runnable artifact (e.g. an ONNX export produced from the
-// pinned safetensors, hashed as our own artifact) and multi-file
-// handling exist. OptionalSmallLLM is not pinned at all yet.
+// Pinning status: DefaultClassifierPin records the exact upstream
+// revision and per-file sizes/hashes checked on 2026-12-30.
+// Upstream ships only FP32 safetensors (no ONNX), so on 2026-12-31
+// we exported the pinned weights to ONNX ourselves
+// (scripts/export-bert-onnx.py, hand-built graph, no torch) and
+// applied INT8 dynamic quantization to the MatMul weights. The
+// export was verified against an independent NumPy BERT forward
+// pass (max logits diff 1.4e-6 FP32) and end-to-end through the Go
+// yingshield_ort engine. DefaultClassifier pins that artifact's
+// SHA256 and exact size (locally computed from the artifact).
 //
-// TODO(pin): before either model is enabled for download, point
-// URL at the exact runnable artifact file, set Version to its
-// revision, and fill SHA256 and SizeBytes from that artifact
-// (Hugging Face LFS oid for upstream files; locally computed for
-// artifacts we export ourselves). Never invent a hash or size.
+// TODO(hosting): the artifact is not hosted at a public URL yet, so
+// URL still points at the upstream repository and Download fails
+// closed (hash mismatch on whatever it fetches) until URL is
+// pointed at the hosted artifact file (e.g. a GitHub release
+// asset). Operators can place the artifact + vocab.txt manually at
+// the documented paths today; Verify checks them against the pin.
+// OptionalSmallLLM is not pinned at all yet.
 //
 // All resource figures are estimates (see ResourceEstimate), sized
 // for a 1-CPU-core budget on ordinary server hardware.
@@ -138,38 +135,32 @@ var DefaultClassifierPin = PinnedModel{
 // safetensors — upstream publishes no ONNX file (see
 // DefaultClassifierPin).
 //
-// Estimates: ~439 MB download (the pinned upstream snapshot is
-// exactly 438,918,408 bytes; a quantized ONNX export would be
-// smaller, but none exists yet, so the estimate tracks the real
-// artifact), ~700 MB resident memory (FP32 weights alone are
-// ~438 MB, plus runtime and activations), capped at 1 CPU core,
-// tens to hundreds of milliseconds per inference. All figures are
-// estimates to re-measure on target hardware, not promises; the
-// earlier ~100 MB / ~300 MB figures assumed a quantized ONNX
-// export that upstream does not provide.
+// Measured 2026-12-31 on the INT8 artifact (shared 1.5-CPU VM,
+// 1 inference thread): 181,454,871 bytes download, ~319 MB peak
+// process RSS including Python + ONNX Runtime (Go binary will
+// differ), ~40 ms per inference at seq len 64 and ~126 ms at
+// seq len 190. ResourceEstimate rounds these; re-measure on target
+// hardware before quoting.
 var DefaultClassifier = ModelSpec{
 	Name:    "bert-base-uncased-webattack",
-	Version: "unpinned", // upstream snapshot pinned in DefaultClassifierPin; no runnable artifact pinned yet
+	Version: "856ac73d-int8-export1", // upstream rev 856ac73d78af… + our ONNX/INT8 export, 2026-12-31
 	URL:     "https://huggingface.co/xxhama/bert-base-uncased-webattack",
-	// TODO(pin): SHA256 of the runnable (ONNX) artifact once it
-	// exists. Empty on purpose so Download fails closed; do not
-	// fill in the safetensors hash here — that would fetch an
-	// artifact the engine cannot run, without its companions.
-	SHA256: "",
-	// TODO(pin): exact byte size of the runnable artifact. Zero
-	// means not pinned; exact upstream sizes live in
-	// DefaultClassifierPin, the estimate in Resources.
-	SizeBytes: 0,
+	// SHA256/size of our INT8 ONNX export of the pinned upstream
+	// weights, computed locally from the artifact 2026-12-31.
+	// TODO(hosting): URL above is still the upstream repo; point it
+	// at the hosted artifact before enabling download (see header).
+	SHA256:    "0f46ae7f8a9c7cfef113ac46c1aa437558b3b08fd3212657e652968013b8fa04",
+	SizeBytes: 181454871,
 	License:   "Apache-2.0",
 	// Intended local name of the ONNX artifact. The upstream
 	// weights file is model.safetensors; never rename safetensors
 	// bytes to this name and call it ONNX.
 	FileName: "bert-base-uncased-webattack.onnx",
 	Resources: ResourceEstimate{
-		DownloadMB: 439, // estimate: pinned upstream snapshot is 438,918,408 bytes
-		MemoryMB:   700, // estimate: ~438 MB FP32 weights + runtime + activations
+		DownloadMB: 181, // measured artifact size 181,454,871 bytes
+		MemoryMB:   320, // measured ~319 MB peak RSS incl. runtime (2026-12-31)
 		CPUCores:   1,   // hard budget: never starve the proxy
-		LatencyMS:  "tens to hundreds of milliseconds per inference (estimate, CPU, 1 core)",
+		LatencyMS:  "~40 ms at seq 64, ~126 ms at seq 190 (measured 2026-12-31, 1 thread, shared VM; estimate for other hardware)",
 	},
 }
 

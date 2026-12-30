@@ -39,7 +39,7 @@ func TestORTRealInference(t *testing.T) {
 	if model == "" || vocab == "" || os.Getenv(sharedLibraryEnv) == "" {
 		t.Skip("set YINGSHIELD_ORT_TEST_MODEL, YINGSHIELD_ORT_TEST_VOCAB and " + sharedLibraryEnv + " for real ONNX inference")
 	}
-	p, err := New(model, Options{VocabPath: vocab}) // IntraOpThreads defaults to 1
+	p, err := New(model, Options{VocabPath: vocab, Labels: DefaultLabels}) // IntraOpThreads defaults to 1
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

@@ -144,15 +144,16 @@ shipped alongside.
   (revision `856ac73d78af600ec8005e5c6e52caedb6379484`, verified
   2026-12-30; complete file manifest with sizes and SHA-256 in
   `internal/modeldl` `DefaultClassifierPin`; 438,918,408 bytes
-  total, FP32 `model.safetensors` the only weights file). The
-  runnable ONNX artifact is not pinned yet — the downloadable
-  spec's SHA-256 and size are deliberately empty/zero, so
-  download fails closed and is not enabled. Enabling requires:
-  a pinned runnable artifact with checksum verification,
-  operator opt-in download (never embedded in the binary or
-  image, never fetched silently), the attribution above, and
-  the opt-in inference engine. Resource figures are estimates:
-  ~439 MB download, ~700 MB memory. Non-commercial-license
+  total, FP32 `model.safetensors` the only weights file). On
+  2026-12-31 we exported the pinned weights to ONNX ourselves
+  (`scripts/export-bert-onnx.py`) with INT8 dynamic quantization;
+  the artifact is pinned in `internal/modeldl` (181,454,871 bytes,
+  SHA256 0f46ae7f…b8fa04) and verified end-to-end through the Go
+  engine. It is not hosted at a public URL yet, so download stays
+  fail-closed; operators place it manually, hash-verified, and it
+  is never embedded in the binary/image or fetched silently.
+  Measured resources: ~181 MB download, ~320 MB memory, ~40 ms
+  per inference at seq 64 on one thread. Non-commercial-license
   models are excluded outright.
 
 ### Local model candidate: Qwen2.5-0.5B-Instruct (GGUF)

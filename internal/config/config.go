@@ -111,7 +111,7 @@ type Config struct {
 	// start otherwise); when set it must be at least 16 characters.
 	PanelToken string `json:"panel_token"`
 	// AIDefense is the coarse AI-defense preset. Estimated local
-	// classifier cost: ~439 MB download, ~700 MB memory, 1 CPU
+	// classifier cost: ~181 MB download, ~320 MB memory, 1 CPU
 	// core cap, tens of ms per triggered request (estimates, not
 	// measurements). See AIDefenseConfig.ResourceSummary.
 	AIDefense AIDefenseConfig `json:"ai_defense"`

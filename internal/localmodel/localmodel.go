@@ -3,11 +3,10 @@
 // parameter) sequence classifier running synchronously on CPU
 // capped at one core, with an optional Qwen2.5-0.5B GGUF model
 // reserved for asynchronous deep inspection (not implemented here).
-// Resource estimates for the default classifier are ~439MB download
-// and ~700MB memory (estimates, not measurements; basis: the pinned
-// upstream FP32 safetensors snapshot — upstream publishes no ONNX
-// file, so no runnable ONNX artifact is pinned yet and model
-// download is not enabled; see internal/modeldl).
+// The default classifier artifact is our INT8 ONNX export of the
+// pinned upstream FP32 safetensors (upstream publishes no ONNX):
+// 181,454,871 bytes, ~320MB resident, ~40ms at seq 64 on one
+// thread — measured 2026-12-31, pinned in internal/modeldl.
 //
 // Engine selection (see ENGINE.md in this directory for the full
 // survey, licenses and rationale):
@@ -128,6 +127,14 @@ func verdictFromAttackProb(p float64, category, reason string) Verdict {
 	}
 	return Verdict{Malicious: false, Confidence: 1 - p, Category: category, Reason: reason}
 }
+
+// DefaultLabels are the class names of the default classifier
+// (xxhama/bert-base-uncased-webattack, pinned in internal/modeldl)
+// in logit order, per its config.json id2label. Callers running the
+// default model must pass these as Options.Labels: the generic
+// [benign malicious] default does not match its 5 logits and
+// Classify refuses the mismatch rather than guessing.
+var DefaultLabels = []string{"benign", "sqli", "xss", "cmdi", "path_traversal"}
 
 // Options tunes Provider. The zero value is valid.
 type Options struct {

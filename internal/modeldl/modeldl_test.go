@@ -453,8 +453,7 @@ func TestBuiltinCandidates(t *testing.T) {
 		if c.License != "Apache-2.0" {
 			t.Errorf("%s license = %q, want Apache-2.0 (commercial use must be permitted)", c.Name, c.License)
 		}
-		// Unpinned on purpose: no fabricated hash or exact size.
-		if c.SHA256 != "" || c.SizeBytes != 0 {
+		if c.Name == OptionalSmallLLM.Name && (c.SHA256 != "" || c.SizeBytes != 0) {
 			t.Errorf("%s must ship unpinned (empty SHA256, zero SizeBytes), got SHA256=%q SizeBytes=%d",
 				c.Name, c.SHA256, c.SizeBytes)
 		}
@@ -483,11 +482,15 @@ func TestBuiltinCandidates(t *testing.T) {
 	if !strings.HasPrefix(DefaultClassifier.URL, "https://huggingface.co/xxhama/bert-base-uncased-webattack") {
 		t.Errorf("DefaultClassifier URL = %q, want the xxhama Hugging Face repo", DefaultClassifier.URL)
 	}
-	// Estimates track the pinned upstream snapshot (438,918,408
-	// bytes of FP32 safetensors; no quantized ONNX exists upstream),
-	// not the earlier assumed ~100 MB export.
-	if DefaultClassifier.Resources.DownloadMB != 439 || DefaultClassifier.Resources.MemoryMB != 700 {
-		t.Errorf("DefaultClassifier estimate = %+v, want ~439 MB download / ~700 MB memory", DefaultClassifier.Resources)
+	// Pinned INT8 ONNX artifact exported from the upstream weights
+	// 2026-12-31: exact size/hash, measured resource figures.
+	if DefaultClassifier.SizeBytes != 181454871 ||
+		DefaultClassifier.SHA256 != "0f46ae7f8a9c7cfef113ac46c1aa437558b3b08fd3212657e652968013b8fa04" {
+		t.Errorf("DefaultClassifier pin = %d bytes sha256 %q, want the measured INT8 artifact",
+			DefaultClassifier.SizeBytes, DefaultClassifier.SHA256)
+	}
+	if DefaultClassifier.Resources.DownloadMB != 181 || DefaultClassifier.Resources.MemoryMB != 320 {
+		t.Errorf("DefaultClassifier resources = %+v, want 181 MB download / 320 MB memory (measured)", DefaultClassifier.Resources)
 	}
 	if OptionalSmallLLM.Resources.MemoryMB != 1024 {
 		t.Errorf("OptionalSmallLLM MemoryMB = %d, want ~1024", OptionalSmallLLM.Resources.MemoryMB)
@@ -499,17 +502,17 @@ func TestBuiltinCandidates(t *testing.T) {
 		t.Error("Candidate(no-such-model) found, want not found")
 	}
 
-	// Unpinned built-ins are refused by Download without network.
-	if _, err := Download(context.Background(), DefaultClassifier, t.TempDir()); !errors.Is(err, ErrMissingSHA256) {
-		t.Fatalf("Download(DefaultClassifier) error = %v, want ErrMissingSHA256 until pinned", err)
+	// The unpinned optional LLM is refused by Download without network.
+	if _, err := Download(context.Background(), OptionalSmallLLM, t.TempDir()); !errors.Is(err, ErrMissingSHA256) {
+		t.Fatalf("Download(OptionalSmallLLM) error = %v, want ErrMissingSHA256 until pinned", err)
 	}
 }
 
 // TestDefaultClassifierPin guards the pinned upstream snapshot:
 // exact revision, license findings, complete manifest with a hash
 // source per file, and the crucial negative fact that upstream has
-// no ONNX file — which is why DefaultClassifier itself must stay
-// unpinned and fail-closed (asserted in TestBuiltinCandidates).
+// no ONNX file — DefaultClassifier instead pins our own INT8 ONNX
+// export of those weights (asserted in TestBuiltinCandidates).
 func TestDefaultClassifierPin(t *testing.T) {
 	pin := DefaultClassifierPin
 	if pin.Repo != "xxhama/bert-base-uncased-webattack" {
@@ -592,9 +595,8 @@ func TestDefaultClassifierPin(t *testing.T) {
 	if got := pin.ResolveURL(weights); got != wantURL {
 		t.Errorf("ResolveURL = %q, want %q", got, wantURL)
 	}
-	// The downloadable spec must not silently adopt the safetensors
-	// hash: that would enable fetching an artifact the ONNX engine
-	// cannot run. Fail-closed until a runnable artifact is pinned.
+	// The downloadable spec must not adopt the safetensors hash: it
+	// pins our INT8 ONNX export, a different artifact.
 	if DefaultClassifier.SHA256 == weights.SHA256 {
 		t.Error("DefaultClassifier.SHA256 must not be the safetensors hash")
 	}
