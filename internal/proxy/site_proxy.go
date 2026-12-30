@@ -88,7 +88,16 @@ func (h *siteHandler) serveProxy(w http.ResponseWriter, r *http.Request, rc *cor
 				vars.fromUpstream = true
 				serveCacheEntry(w, r, entry, "UPDATING", vars)
 				if h.cache.beginUpdate(cacheKey) {
-					go h.refreshCache(r, rc, vars, eff, cacheKey)
+					refreshVars := *vars
+					refreshVars.req = r.Clone(context.Background())
+					refreshVars.req.Body = nil
+					refreshVars.req.GetBody = nil
+					refreshRC := *rc
+					refreshRC.Headers = rc.Headers.Clone()
+					refreshRC.Body = nil
+					refreshRC.Decisions = nil
+					refreshVars.rc = &refreshRC
+					go h.refreshCache(refreshVars, eff, cacheKey)
 				}
 				return
 			}
@@ -165,9 +174,14 @@ func (h *siteHandler) serveProxy(w http.ResponseWriter, r *http.Request, rc *cor
 		reqClone := r.Clone(context.WithValue(r.Context(), attemptContextKey{}, attempt))
 		if r.GetBody != nil {
 			body, err := r.GetBody()
-			if err == nil {
-				reqClone.Body = body
+			if err != nil {
+				slog.Warn("yingshield: replaying request body failed", "host", vars.rc.Host, "error", err)
+				attempt.err = err
+				attempt.errorSuppressed = true
+				lastAttempt = attempt
+				break
 			}
+			reqClone.Body = body
 		}
 		pool.begin(srv)
 		eff.proxies[srv].ServeHTTP(w, reqClone)
@@ -255,19 +269,16 @@ func (h *siteHandler) serveAccelRedirect(w http.ResponseWriter, r *http.Request,
 // refreshCache is the proxy_cache_background_update worker: fetch
 // through the normal proxy path into a discard writer; the cache
 // store happens in ModifyResponse.
-func (h *siteHandler) refreshCache(r *http.Request, rc *core.RequestContext, vars *varContext, eff *compiledOptions, key string) {
+func (h *siteHandler) refreshCache(vars varContext, eff *compiledOptions, key string) {
 	defer h.cache.endUpdate(key)
 	defer func() { _ = recover() }()
-	varsCopy := *vars
-	varsCopy.cacheRefresh = true
-	varsCopy.cacheStatus = "UPDATING"
+	vars.cacheRefresh = true
+	vars.cacheStatus = "UPDATING"
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	req := r.Clone(ctx)
-	req.Body = nil
+	req := vars.req.Clone(ctx)
 	req.ContentLength = 0
-	req.GetBody = nil
-	h.serveProxy(&discardWriter{header: make(http.Header)}, req, rc, &varsCopy, eff)
+	h.serveProxy(&discardWriter{header: make(http.Header)}, req, vars.rc, &vars, eff)
 }
 
 type discardWriter struct {
@@ -310,7 +321,9 @@ func useStaleMatches(p *core.ProxyOptions, attempt *attemptState) bool {
 				return true
 			}
 		case "updating":
-			return true
+			if !attempt.vars.cacheRefresh {
+				return true
+			}
 		default:
 			if strings.HasPrefix(v, "http_") && attempt.status != 0 {
 				if code, err := strconv.Atoi(v[len("http_"):]); err == nil && code == attempt.status {
@@ -453,13 +466,12 @@ func spoolRequestBody(r *http.Request, eff *compiledOptions) (io.ReadCloser, fun
 	}
 	r.ContentLength = total
 	if file != nil {
-		name := file.Name()
-		getBody := func() (io.ReadCloser, error) { return os.Open(name) }
-		body, err := getBody()
-		if err != nil {
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
 			return nil, nil, cleanup, err
 		}
-		return body, getBody, cleanup, nil
+		name := file.Name()
+		getBody := func() (io.ReadCloser, error) { return os.Open(name) }
+		return file, getBody, cleanup, nil
 	}
 	data := buf.Bytes()
 	getBody := func() (io.ReadCloser, error) {
@@ -609,7 +621,7 @@ func modifyUpstreamResponse(eff *compiledOptions, srv *poolServer, resp *http.Re
 	// proxy_cache_use_stale for error statuses: serve stale
 	// instead of passing the error through.
 	if attempt != nil && attempt.staleEntry != nil &&
-		useStaleMatches(p, &attemptState{status: resp.StatusCode}) {
+		useStaleMatches(p, attempt) {
 		attempt.useStale = true
 		attempt.failed = true
 		return errUseStale
@@ -655,7 +667,10 @@ func modifyUpstreamResponse(eff *compiledOptions, srv *poolServer, resp *http.Re
 			}
 		}
 	}
-	headerSnapshot := resp.Header.Clone()
+	var headerSnapshot http.Header
+	if store {
+		headerSnapshot = resp.Header.Clone()
+	}
 	storeEntry := func(body []byte) {
 		if attempt == nil || attempt.vars == nil {
 			return

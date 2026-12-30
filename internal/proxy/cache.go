@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -78,6 +79,7 @@ func (c *responseCache) store(key string, entry *cacheEntry, maxEntries int) {
 	c.entries[key] = entry
 	for len(c.entries) > maxEntries && len(c.order) > 0 {
 		oldest := c.order[0]
+		c.order[0] = ""
 		c.order = c.order[1:]
 		delete(c.entries, oldest)
 	}
@@ -90,6 +92,9 @@ func (c *responseCache) purge(key string) bool {
 		return false
 	}
 	delete(c.entries, key)
+	if index := slices.Index(c.order, key); index >= 0 {
+		c.order = slices.Delete(c.order, index, index+1)
+	}
 	return true
 }
 
