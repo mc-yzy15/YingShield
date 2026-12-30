@@ -1,0 +1,30 @@
+# Version control and CI
+.git
+.github
+
+# Build outputs
+bin/
+*.exe
+*.test
+*.out
+coverage.html
+coverage.txt
+coverage.xml
+*.coverprofile
+profile.cov
+
+# Local config and secrets
+.env
+*.local.yaml
+*.local.yml
+*.local.json
+
+# Editor / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Docs that the binary does not need
+docs/
+*.md
+!README.md
