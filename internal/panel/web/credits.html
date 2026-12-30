@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>开源致谢 · YingShield 瀛盾</title>
+<link rel="stylesheet" href="/static/panel.css">
+<script src="/static/panel.js" defer></script>
+</head>
+<body>
+<div class="shell">
+<aside class="sidebar">
+  <div class="brand"><span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 3l7 2.5V11c0 4.6-3 8.1-7 10-4-1.9-7-5.4-7-10V5.5z"/><path d="M9 11.5l2 2 4-4.5" stroke-linecap="round"/></svg></span>
+  <div><div class="brand-name">YingShield 瀛盾</div><div class="brand-sub">社区版管理面板</div></div></div>
+  <nav aria-label="面板导航">
+    <a href="/#overview">概览</a>
+    <a href="/#sites">站点与 Zone</a>
+    <a href="/#attacks">攻击事件</a>
+    <a href="/#rules">规则</a>
+    <a href="/#ai">AI 防御</a>
+    <a href="/#endpoints">端点清单</a>
+    <a href="/#ratelimit">限流</a>
+    <a href="/#challenge">人机验证</a>
+    <a href="/#logs">日志</a>
+    <a href="/#system">系统状态</a>
+    <a href="/#settings">设置</a>
+    <a href="/credits" aria-current="page">开源致谢</a>
+  </nav>
+  <div class="sidebar-foot">
+    {{if .Zone}}<div>Zone：{{.Zone}}</div>{{end}}
+    <div>保护等级：{{levelLabel .Level}}</div>
+    {{if .Version}}<div>YingShield {{.Version}}</div>{{end}}
+  </div>
+</aside>
+
+<div class="main-wrap">
+<header class="topbar">
+  <h1>开源致谢</h1>
+  <div class="topbar-spacer"></div>
+  <a class="upgrade-link" href="/#settings">付费版</a>
+</header>
+<main>
+<p class="section-note">YingShield 使用与参照了以下开源项目，在此致谢。
+检测规则集以 OWASP CRS 为底座筛选转换；瀛盾的人机验证为原创实现，设计/功能/机制参照均为学习思路后自行实现，未整合其代码。
+模型与引擎候选仅为透明列示：尚未钉版、未下载、未整合，启用前须固定版本并校验和，届时更新为实际整合口径。
+攻击地图的投影库与世界底图数据 vendor 在面板内离线服务，许可证全文随附于面板静态目录。</p>
+<section aria-label="开源项目致谢">
+<div class="panel-card">
+<div class="table-wrap flat">
+<table>
+<thead><tr><th>项目</th><th>作者</th><th>许可证</th><th>使用方式</th><th>说明</th></tr></thead>
+<tbody>
+{{range .Credits}}
+<tr>
+  <td><a href="{{.Repo}}">{{.Name}}</a><br><span class="dim mono">{{.Repo}}</span></td>
+  <td>{{.Author}}</td>
+  <td><span class="tag">{{.License}}</span></td>
+  <td><span class="tag">{{.Kind}}</span></td>
+  <td>{{.Note}}</td>
+</tr>
+{{end}}
+</tbody>
+</table>
+</div>
+</div>
+</section>
+</main>
+<footer>
+<p><a href="https://ai.yzy15.dpdns.org">本项目由瀛光 AI 赞助</a>{{if .Version}} · YingShield {{.Version}}{{end}}</p>
+</footer>
+</div>
+</div>
+</body>
+</html>

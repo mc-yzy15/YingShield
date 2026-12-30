@@ -1,8 +1,11 @@
 # 本地小模型选型（AI 检查模块）
 
 日期：2026-12-30。状态：**选型文档，未定版**。本地模型推理引擎
-尚未接入，模型下载的版本与哈希尚未钉版（见 §6），当前不可用；
-本文记录候选、排除理由、资源预估与定版流程，供实现照此推进。
+尚未接入，当前不可用。默认候选的上游快照已于 2026-12-30 钉版
+（revision + 逐文件大小/哈希，见 §6），但上游只有 FP32
+safetensors 权重、**没有 ONNX 导出文件**，可运行工件尚未产生，
+下载规格因此仍故意未钉版、fail-closed（见 §6）；本文记录候选、
+排除理由、资源预估与定版流程，供实现照此推进。
 
 > **数字口径（先读这一段）**：本文所有下载体积、内存、延迟数字
 > 均为**按参数量与量化位宽推算的估算 / 设计目标，不是实测数据**，
@@ -43,7 +46,7 @@ Enterprise 档可洽谈自带模型，其余档位不支持（见 README）。
 
 | 候选 | 形态 | 参数量 | 许可证 | 角色 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| `xxhama/bert-base-uncased-webattack` | BERT 编码器序列分类，ONNX 导出 | 约 1.1 亿 | Apache-2.0 | **默认**：同步检查被升级的请求 | 候选已登记于 `internal/modeldl/candidates.go`（`DefaultClassifier`），未钉版 |
+| `xxhama/bert-base-uncased-webattack` | BERT 编码器序列分类，上游只有 FP32 safetensors（无 ONNX，须自导出） | 约 1.1 亿 | Apache-2.0（模型卡声明，见 §2.1） | **默认**：同步检查被升级的请求 | 上游快照已钉版登记于 `internal/modeldl/candidates.go`（`DefaultClassifierPin`）；下载规格 `DefaultClassifier` 仍未钉版、fail-closed |
 | Qwen2.5-0.5B-Instruct（GGUF，Q4 量化） | 生成式小 LLM，GGUF | 约 5 亿 | Apache-2.0 | 可选第二意见：**仅异步**（采样/升级流量复检、离线复核） | 候选已登记（`OptionalSmallLLM`），未钉版 |
 | Qwen3-0.6B（GGUF，Q4 量化） | 生成式小 LLM，GGUF | 约 6 亿 | Apache-2.0 | Qwen2.5-0.5B 的同级替代，二选一，不同时装 | 备选，尚未登记进代码，定版时与上一行实测对比后取一 |
 
@@ -60,6 +63,28 @@ Enterprise 档可洽谈自带模型，其余档位不支持（见 README）。
 - **不自训基座、不追新**。候选只取许可证干净、社区维护、
   有标准导出格式（ONNX / GGUF）的现成权重；瀛盾的差异化在
   触发策略、端点清单与攻击链，而不是自有模型权重。
+
+### 2.1 默认候选许可证核查（2026-12-30 实查）
+
+核查方式：Hugging Face API
+`GET /api/models/xxhama/bert-base-uncased-webattack?blobs=true`
+及同查询的 `/revision/<sha>` 形式，并读钉版 revision 的
+`README.md` 前置元数据；基座同法核查。结论：**允许商业使用，
+但有归属义务要落**。
+
+| 对象 | 声明许可证 | 证据 | 备注 |
+| --- | --- | --- | --- |
+| `xxhama/bert-base-uncased-webattack` @ `856ac73d78af600ec8005e5c6e52caedb6379484` | Apache-2.0 | 模型卡元数据 `cardData.license: apache-2.0`、README 前置元数据 `license: apache-2.0`、`base_model: google-bert/bert-base-uncased` | 仓库内**没有** LICENSE / NOTICE 文件；再分发时须由我们随附 Apache-2.0 全文与归属声明，不能指望上游文件 |
+| 基座 `google-bert/bert-base-uncased`（当前 revision `86b5e0934494bd15c9632b12f734a8a67f723594`） | Apache-2.0 | 模型卡元数据 `license: apache-2.0`，且仓库带 `LICENSE` 文件（Apache License 2.0 全文，11,356 字节） | 微调实际从基座哪个 revision 出发，上游未声明，**查不到**；不影响许可证结论（基座各版同为 Apache-2.0），但溯源只能记到「基座仓库」这一级 |
+
+附带义务：模型卡列出的训练数据来源分别带 ODC-By
+（FineWeb）、CC-BY-4.0（WebSight、tldr-pages、
+sql-create-context）、Apache-2.0（synthetic_text_to_sql）、
+MIT（PayloadsAllTheThings、SecLists）条款。权重本身按
+Apache-2.0 声明分发；上述来源的归属须在分发前登记
+`THIRD_PARTY_NOTICES.md` 与 `docs/CREDITS.md`（含作者与
+仓库链接），与 §6 第 4 步一并完成。在登记完成前，本节结论
+只支持「可以选」，不支持「可以直接随产品分发」。
 
 ## 3. 排除表（许可证）
 
@@ -126,10 +151,10 @@ Enterprise 档可洽谈自带模型，其余档位不支持（见 README）。
 
 | 项目 | BERT 分类（默认，同步） | Qwen2.5-0.5B / Qwen3-0.6B GGUF Q4（可选，异步） |
 | --- | --- | --- |
-| 下载体积（估算） | 约 110 MB（INT8 量化）至约 440 MB（FP32）；代码登记估算约 100 MB（ONNX 导出） | 约 300–400 MB（0.5B，Q4）；Qwen3-0.6B 同量化估算约 350–450 MB |
-| 常驻内存（估算） | 预留约 256 MB – 1 GB（含推理运行时）；代码登记估算约 300 MB | 约 1 GB（0.5B）；Qwen3-0.6B 估算约 1–1.2 GB |
+| 下载体积 | 上游快照**实测精确值** 438,918,408 字节（约 439 MB，FP32 safetensors 437,967,876 字节 + 配套文件，见 §6 清单）；代码登记估算约 439 MB。自导出 INT8 量化 ONNX 理论上可降至约 110 MB（估算），但该工件尚不存在，不得按它对外报价 | 约 300–400 MB（0.5B，Q4，估算）；Qwen3-0.6B 同量化估算约 350–450 MB |
+| 常驻内存（估算） | FP32 权重本身约 438 MB，含推理运行时与激活预留约 700 MB（估算，代码登记值）；此前约 300 MB 的登记基于不存在的量化 ONNX 导出，已作废。量化导出落地后须实测再下调 | 约 1 GB（0.5B）；Qwen3-0.6B 估算约 1–1.2 GB |
 | CPU 核数（设计上限） | 1 核硬上限（信号量 1 在途 + 引擎线程各 1），无需 GPU | 1 核硬上限，同左；异步队列串行消费 |
-| 单请求延迟（估算） | 短输入数十毫秒量级，长输入可达数百毫秒（设计目标） | 约 0.5–2 秒/次；**永不进同步路径** |
+| 单请求延迟（估算） | 短输入数十毫秒量级，长输入可达数百毫秒（估算/设计目标，FP32 未量化时取上限侧） | 约 0.5–2 秒/次；**永不进同步路径** |
 | 触发条件（设计约束） | 仅被升级的请求：未知/影子 API、形态怪异、规则未命中但行为分可疑；静态资源与已知正常流量不进模型；每分钟预算 + 判定缓存封顶；单次调用超时受管线约束（默认 3 秒），超时降级不挂站 | 仅异步：采样复检、已处置请求离线复核、样本标注；不影响任何在途请求的放行/拦截 |
 
 补充口径：
@@ -137,7 +162,7 @@ Enterprise 档可洽谈自带模型，其余档位不支持（见 README）。
 - BERT 输入长度是延迟与内存的主变量：分词后截断长度
   定版时固定并写进模型清单，超长请求体只取前缀进模型
   （与请求体检查上限联动），不许无界输入把延迟推爆。
-- 两个模型同时启用时内存估算叠加（约 1.3 GB 量级，估算），
+- 两个模型同时启用时内存估算叠加（约 1.7 GB 量级，估算），
   面板与文档必须明示，低内存机器只开默认分类器。
 - 磁盘预留除模型文件外还要算更新时的双份占用（新旧并存，
   见 §8），下载体积 ×2 估算。
@@ -148,9 +173,58 @@ Enterprise 档可洽谈自带模型，其余档位不支持（见 README）。
 fail-closed 的——规格没有钉版 SHA256 就拒绝下载
 （`ErrMissingSHA256`），哈希不符删除半成品，落盘走
 「目标目录临时文件 + 原子 rename」，单次下载有大小上限
-（钉版大小优先，否则默认上限 2 GiB）。两个内置候选目前
-**故意未钉版**：`Version: "unpinned"`、URL 只指上游仓库、
-SHA256 与精确大小为空——**禁止为了填表编造哈希或体积**。
+（钉版大小优先，否则默认上限 2 GiB）。两个内置候选的
+**下载规格**目前仍**故意未钉版**：`Version: "unpinned"`、
+URL 只指上游仓库、SHA256 与精确大小为空——**禁止为了填表
+编造哈希或体积**，也禁止把 safetensors 的哈希填进
+`DefaultClassifier` 冒充可运行工件（见下）。
+
+默认候选的**上游快照已钉版**（2026-12-30 实查，登记于
+`candidates.go` 的 `DefaultClassifierPin`）：仓库
+`xxhama/bert-base-uncased-webattack`，revision
+`856ac73d78af600ec8005e5c6e52caedb6379484`（2026-12-10
+最后修改）。完整文件清单如下，总计 438,918,408 字节；
+**没有 ONNX 文件**，唯一权重是 FP32 `model.safetensors`。
+
+| 文件 | 大小（字节） | SHA256 | 哈希来源 |
+| --- | ---: | --- | --- |
+| `.gitattributes` | 1,519 | `11ad7efa24975ee4b0c3c3a38ed18737f0658a5f75a0a96787b576a78a023361` | 本地计算（见下） |
+| `README.md` | 3,762 | `c98f5c26ef014f7a330bc1948e65840f4a0d06ccdabb07b5b02dec27f53a3f02` | 本地计算 |
+| `config.json` | 903 | `a6c6d7b3e800a0a16d5af7df839aee05f88c53ba3fd3be04deb91e8d6059cb01` | 本地计算 |
+| `model.safetensors` | 437,967,876 | `efe43350974101d50868575914055be19e5c8c8a4043bdd3a6d88e9095b860e0` | HF LFS oid（未下载权重） |
+| `special_tokens_map.json` | 125 | `b6d346be366a7d1d48332dbc9fdf3bf8960b5d879522b7799ddba59e76237ee3` | 本地计算 |
+| `tokenizer.json` | 711,494 | `8b79639ec74b46604e730f505186eaafb1006d2fd00f2c4930d168bb7f894680` | 本地计算 |
+| `tokenizer_config.json` | 1,221 | `1f92c93d2e31974acffab86d48e80a9357acb18c68346c5472ef1d12c72d5d77` | 本地计算 |
+| `vocab.txt` | 231,508 | `07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3` | 本地计算 |
+
+哈希获取方式（可复现，不下大文件）：
+
+1. **LFS 文件**（`model.safetensors`）：查 HF API
+   `GET https://huggingface.co/api/models/xxhama/bert-base-uncased-webattack/revision/856ac73d78af600ec8005e5c6e52caedb6379484?blobs=true`，
+   取 `siblings[]` 中该文件的 `lfs.sha256`（LFS 指针 oid，
+   即文件本身的 SHA256）与 `lfs.size`。先核大小再决定是否
+   下载；本次只取元数据，未下载 438 MB 权重。注意 HTTP
+   `ETag` 不是文件 SHA256，不得拿来钉版。
+2. **非 LFS 小文件**（其余 7 个，合计 950,532 字节）：API
+   不给 SHA256，只有 git `blobId`（SHA1）。按固定 revision
+   直链 `https://huggingface.co/xxhama/bert-base-uncased-webattack/resolve/<revision>/<file>`
+   取回后本地计算 SHA256，并用 git blob 规则
+   （`sha1("blob <len>\0" + 内容)`）与 API 的 `blobId`
+   交叉验证一致后才登记；本次 7 个文件全部验证通过。
+3. 配套文件与权重同 revision 一并钉版（上表即完整清单），
+   满足下述流程第 3 步；`config.json` 确认架构
+   `BertForSequenceClassification`、5 标签
+   （benign/sqli/xss/cmdi/path_traversal）、`dtype: float32`、
+   最大位置 512。
+
+为什么下载规格还不能填哈希：单文件下载器若填上
+safetensors 哈希，就会把引擎跑不了的 FP32 权重下下来，
+且不带 tokenizer/config 配套——等于假装可用。正确顺序是
+先从钉版 safetensors **自导出 ONNX**（是否量化、量化方案
+待定），把导出工件当作我们自己的工件计算 SHA256/大小后
+再填 `DefaultClassifier`，同时实现配套文件多文件下载/
+校验；或改走 safetensors 引擎路线（见 §7.1）后按多文件
+清单下载。在此之前 fail-closed 保持不变。
 
 定版（钉版）流程，逐项完成才允许启用下载：
 
@@ -158,18 +232,25 @@ SHA256 与精确大小为空——**禁止为了填表编造哈希或体积**。
    选定唯一文件（BERT 为 ONNX 导出文件；GGUF 为具体 Q4
    文件），URL 改为固定 revision 的文件直链
    （Hugging Face `/resolve/<revision>/<file>` 形式），
-   不用 `main` 分支浮动链接。
-2. **本地算哈希**：在可信机器下载该工件，计算 SHA256 与
-   精确字节数，填入 `ModelSpec.SHA256` / `SizeBytes`，
-   `Version` 改为该 revision；哈希只来自实际工件计算，
-   不抄第三方网页上未经复核的数值。
+   不用 `main` 分支浮动链接。默认候选上游 revision 已固定
+   （见上表），但上游无 ONNX 文件，确切工件待自导出后选定。
+2. **算哈希**：上游 LFS 文件以 HF API 的 LFS oid 为准
+   （注明来源，见上）；非 LFS 小文件与自导出工件在可信
+   机器上对实际字节计算 SHA256 与精确大小。填入
+   `ModelSpec.SHA256` / `SizeBytes` 的必须是可运行工件的
+   哈希，`Version` 改为其 revision；不抄第三方网页上未经
+   复核的数值，不用 HTTP `ETag` 冒充 SHA256。
 3. **配套文件一并钉**：分词器词表、模型 config 等推理必需
    文件与主工件同 revision 钉版、逐文件哈希，清单化管理；
    只钉主文件、词表浮动等于没钉（训练/推理错位且不可复现）。
+   默认候选此步已完成（上表 8 文件清单）；多文件下载/校验
+   的实现尚未完成。
 4. **许可证复核登记**：钉版时复核该 revision 的许可证
    （许可证可能随版本变），登记 `THIRD_PARTY_NOTICES.md`
    （作者/仓库/版本/许可证/归属义务）与 `docs/CREDITS.md`
-   致谢页，面板致谢页同步。
+   致谢页，面板致谢页同步。默认候选许可证已复核（§2.1：
+   本体与基座均 Apache-2.0，本体仓库无 LICENSE 文件、
+   训练数据归属待登记），登记动作本身尚未完成。
 5. **语料回归**：钉版工件过内部语料（攻击样本应拦、合法
    样本不误报）并记录分数分布与阈值，阈值随模型版本
    一起版本化，不许新模型配旧阈值裸奔。
@@ -271,10 +352,19 @@ ONNX 路线更重（构建工具链、动态库/附带二进制、版本配对�
 以下全部完成，才把 README 状态表里 AI 检查模块从 🚧
 改判、才对外引用资源数字：
 
-- [ ] BERT 工件钉版：固定 revision、文件直链、SHA256 与
-      精确大小由实际工件计算填入，配套词表/config 同钉
-- [ ] 许可证复核并登记 `THIRD_PARTY_NOTICES.md` +
-      `docs/CREDITS.md` + 面板致谢页
+- [x] BERT 上游快照钉版（2026-12-30）：固定 revision
+      `856ac73d78af600ec8005e5c6e52caedb6379484`、8 文件
+      清单逐文件大小/SHA256（权重为 HF LFS oid、小文件本地
+      计算并经 git blobId 交叉验证），配套词表/config 同钉
+- [ ] BERT 可运行工件钉版：上游无 ONNX，须自导出（量化
+      方案待定）后对导出工件算 SHA256/精确大小填入下载
+      规格，并实现配套文件多文件下载/校验；此前下载保持
+      fail-closed
+- [x] 许可证复核（2026-12-30，见 §2.1）：本体与基座均
+      Apache-2.0；本体仓库无 LICENSE 文件、基座微调起始
+      revision 查不到
+- [ ] 许可证登记 `THIRD_PARTY_NOTICES.md` +
+      `docs/CREDITS.md` + 面板致谢页（含训练数据来源归属）
 - [ ] ONNX 引擎 build tag 接入，默认构建仍为
       `CGO_ENABLED=0` 单静态二进制且行为不变
 - [ ] 目标硬件实测：常驻内存、单核延迟（短/长输入）、

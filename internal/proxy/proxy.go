@@ -4,22 +4,27 @@
 // for a decision, and either proxies the request or answers with the
 // decision's rejection.
 //
-// The real ALTCHA challenge page is integrated later; for now a
-// challenge decision is answered 503 with an X-YingShield-Challenge
-// header so clients and tests can tell it apart from a plain block.
+// A challenge decision is served by the original proof-of-work
+// challenge handler (internal/challenge, wired via
+// WithChallengeHandler); without one it is answered 503 with an
+// X-YingShield-Challenge header so clients and tests can tell it
+// apart from a plain block.
 package proxy
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -76,11 +81,90 @@ func WithChallengeHandler(handler http.Handler) Option {
 // body is always restored for the upstream, however large.
 const DefaultMaxBodyInspectBytes = 64 << 10
 
+// MaxBodyInspectBytes is the hard ceiling on the inspection limit
+// (1 MiB, matching the config layer's maximum). The limit feeds
+// arithmetic that must not overflow — limit+1 for the truncation
+// probe, limit*decompressInspectFactor for the gzip cap — and
+// bounds per-request prefix memory under the concurrency cap. An
+// unclamped value near math.MaxInt64 overflowed limit+1 negative,
+// the prefix read returned empty, and the body was proxied
+// uninspected: a fail-open from a config typo. Values above the
+// ceiling are clamped to it, never honoured.
+const MaxBodyInspectBytes = 1 << 20
+
 // WithMaxBodyInspectBytes overrides the body inspection limit.
 // A value <= 0 disables body inspection entirely (rc.Body stays
-// empty); the body is then streamed through untouched.
+// empty); the body is then streamed through untouched. A value
+// above MaxBodyInspectBytes is clamped to it.
 func WithMaxBodyInspectBytes(n int64) Option {
-	return func(h *Handler) { h.maxBodyInspect = n }
+	return func(h *Handler) { h.maxBodyInspect = clampBodyInspectBytes(n) }
+}
+
+func clampBodyInspectBytes(n int64) int64 {
+	if n > MaxBodyInspectBytes {
+		return MaxBodyInspectBytes
+	}
+	return n
+}
+
+// DefaultBodyPrefixTimeout bounds the total time spent reading the
+// inspection prefix, however steadily the client drips bytes. The
+// idle timeout alone lets a client pin a connection, goroutine and
+// prefix buffer indefinitely at 1 byte per idle window (slowloris);
+// the total cap means the prefix — at most the inspection limit,
+// 64 KiB by default — must arrive within this window or the request
+// is rejected 408 before inspection. 30s still allows ~2 KiB/s
+// uploads at the default limit.
+const DefaultBodyPrefixTimeout = 30 * time.Second
+
+// WithBodyPrefixTimeout overrides the total prefix-read deadline.
+// A value <= 0 keeps the default: the cap is a security bound, not
+// something a stray zero should silently remove.
+func WithBodyPrefixTimeout(d time.Duration) Option {
+	return func(h *Handler) {
+		if d > 0 {
+			h.bodyPrefixTimeout = d
+		}
+	}
+}
+
+// DefaultMaxConcurrentBodyReads bounds how many requests may be
+// reading their inspection prefix at once. Each in-flight prefix
+// holds up to the inspection limit in memory, so unbounded
+// concurrency is unbounded memory; excess requests are rejected
+// 503 immediately rather than queued (a queue would just pin the
+// goroutines the cap exists to protect).
+//
+// The cap is additionally shared out per client IP: one source
+// may hold at most maxConcurrentBodyReadsPerIP of the slots, so a
+// single slowloris source cannot saturate the global cap and 503
+// every other client's uploads site-wide — it only 503s itself
+// past its share, leaving the rest of the slots for everyone else.
+const DefaultMaxConcurrentBodyReads = 512
+
+// maxConcurrentBodyReadsPerIP is one client IP's share of the
+// prefix-read slots: an eighth of the total (64 of the default
+// 512), at least 2 so small caps stay usable, never more than the
+// total itself.
+func maxConcurrentBodyReadsPerIP(total int) int {
+	share := total / 8
+	if share < 2 {
+		share = 2
+	}
+	if share > total {
+		share = total
+	}
+	return share
+}
+
+// WithMaxConcurrentBodyReads overrides the prefix-read concurrency
+// cap. A value <= 0 keeps the default.
+func WithMaxConcurrentBodyReads(n int) Option {
+	return func(h *Handler) {
+		if n > 0 {
+			h.maxConcurrentBodyReads = n
+		}
+	}
 }
 
 type route struct {
@@ -96,7 +180,44 @@ type Handler struct {
 	trustProxy     bool
 	trustedHops    int
 	challenge      http.Handler
+	postResponse   PostResponseFunc // nil: no reporting, w unwrapped
 	maxBodyInspect int64
+
+	bodyPrefixTimeout      time.Duration
+	maxConcurrentBodyReads int
+	// Prefix-read concurrency accounting, guarded by bodyReadMu:
+	// bodyInFlight is the global count, bodyByIP the per-client-IP
+	// counts (entries deleted at zero, so the map is bounded by
+	// the number of IPs with reads actually in flight).
+	bodyReadMu   sync.Mutex
+	bodyInFlight int
+	bodyByIP     map[string]int
+}
+
+// acquireBodyReadSlot takes a prefix-read slot for clientIP, or
+// reports false when the global cap or the IP's share is full.
+// The caller must releaseBodyReadSlot exactly once on success.
+func (h *Handler) acquireBodyReadSlot(clientIP string) bool {
+	h.bodyReadMu.Lock()
+	defer h.bodyReadMu.Unlock()
+	if h.bodyInFlight >= h.maxConcurrentBodyReads ||
+		h.bodyByIP[clientIP] >= maxConcurrentBodyReadsPerIP(h.maxConcurrentBodyReads) {
+		return false
+	}
+	h.bodyInFlight++
+	h.bodyByIP[clientIP]++
+	return true
+}
+
+func (h *Handler) releaseBodyReadSlot(clientIP string) {
+	h.bodyReadMu.Lock()
+	defer h.bodyReadMu.Unlock()
+	h.bodyInFlight--
+	if h.bodyByIP[clientIP] <= 1 {
+		delete(h.bodyByIP, clientIP)
+	} else {
+		h.bodyByIP[clientIP]--
+	}
 }
 
 // New builds a Handler from zone configuration. inspect may be nil,
@@ -106,13 +227,19 @@ type Handler struct {
 // 502, so misconfiguration is visible instead of silently 404ing.
 func New(zones []core.ZoneConfig, inspect InspectFunc, opts ...Option) http.Handler {
 	h := &Handler{
-		routes:         make(map[string]*route),
-		inspect:        inspect,
-		maxBodyInspect: DefaultMaxBodyInspectBytes,
+		routes:                 make(map[string]*route),
+		inspect:                inspect,
+		maxBodyInspect:         DefaultMaxBodyInspectBytes,
+		bodyPrefixTimeout:      DefaultBodyPrefixTimeout,
+		maxConcurrentBodyReads: DefaultMaxConcurrentBodyReads,
 	}
 	for _, opt := range opts {
 		opt(h)
 	}
+	// Clamp again after options: the ceiling is a security bound,
+	// not something option ordering should be able to defeat.
+	h.maxBodyInspect = clampBodyInspectBytes(h.maxBodyInspect)
+	h.bodyByIP = make(map[string]int)
 	for _, z := range zones {
 		for _, site := range z.Sites {
 			host := normaliseHost(site.Host)
@@ -156,33 +283,90 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rc := h.requestContext(r, host, rt.zone)
+	if h.postResponse != nil {
+		// Wrap and defer immediately: every exit path below —
+		// proxied, blocked, challenged, rate-limited, body-read
+		// failure, bad gateway — then reports exactly once, with
+		// the same rc the pipeline inspected.
+		rec := &statusRecorder{ResponseWriter: w}
+		w = rec
+		defer h.reportPostResponse(rc, rec)
+	}
 	w.Header().Set("X-YingShield-Request-ID", rc.ID)
 
 	// Bound how long a client may stall while sending its body
 	// (slowloris uploads), including the inspection read below.
-	// The deadline is pushed forward on every successful read, so
-	// large but progressing uploads are fine. Unsupported (tests,
-	// HTTP/2 streams) is not an error.
+	// The idle deadline is pushed forward on every successful
+	// read, so large but progressing uploads are fine — but during
+	// the prefix read it may never pass the total prefix deadline
+	// (notAfter), so steady dripping cannot pin the connection
+	// past bodyPrefixTimeout. Unsupported (tests, HTTP/2 streams)
+	// is not an error; populateBody enforces the total cap with
+	// its own timer as well.
+	//
+	// The deadline is deliberately never cleared on handler
+	// return: net/http resets it before the next request on a
+	// reused connection (and its background read clears it once
+	// the body is consumed), while clearing it here would leave
+	// the server's post-handler drain of an unread body — the
+	// writeHeader/finishRequest body Close, which reads up to
+	// 256 KiB looking for EOF before the response is flushed —
+	// unbounded. A slowloris client dripping into that drain
+	// then pins the connection and goroutines indefinitely and
+	// never receives its 408.
 	controller := http.NewResponseController(w)
+	var bodyReader *idleDeadlineReader
 	if r.Body != nil && r.Body != http.NoBody {
 		_ = controller.SetReadDeadline(time.Now().Add(bodyIdleTimeout))
-		r.Body = &idleDeadlineReader{
+		bodyReader = &idleDeadlineReader{
 			ReadCloser: r.Body,
 			controller: controller,
 			timeout:    bodyIdleTimeout,
 		}
-		defer func() { _ = controller.SetReadDeadline(time.Time{}) }()
+		if h.inspect != nil && h.maxBodyInspect > 0 && !isUpgradeRequest(r) {
+			bodyReader.notAfter = time.Now().Add(h.bodyPrefixTimeout)
+			_ = controller.SetReadDeadline(bodyReader.deadline(time.Now()))
+		}
+		r.Body = bodyReader
 	}
 
 	if h.inspect != nil {
 		if err := h.populateBody(r, rc); err != nil {
 			// Body could not be read whole (client vanished,
-			// truncated upload). Fail closed: never proxy a
-			// body inspection could not see the start of.
+			// truncated upload, slowloris drip, or the prefix
+			// concurrency cap is saturated). Fail closed: never
+			// proxy a body inspection could not see the start of.
 			slog.Warn("yingshield: reading request body for inspection failed",
 				"request_id", rc.ID, "host", rc.Host, "error", err)
-			reject(w, "bad request", http.StatusBadRequest)
+			// The body is unread and this connection cannot be
+			// reused: say so, and expire the read deadline now.
+			// Connection: close makes net/http skip its
+			// drain-before-headers of the remaining body, and
+			// the expired deadline makes every other drain of
+			// it — readBodyPrefix's body Close goroutine, the
+			// server's finishRequest Close — fail immediately
+			// instead of consuming a slowloris drip while the
+			// rejection sits unflushed behind the body lock.
+			w.Header().Set("Connection", "close")
+			_ = controller.SetReadDeadline(time.Now())
+			switch {
+			case errors.Is(err, errBodyPrefixTimeout):
+				reject(w, "request timeout", http.StatusRequestTimeout)
+			case errors.Is(err, errBodyReadBusy):
+				w.Header().Set("Retry-After", "1")
+				reject(w, "service unavailable", http.StatusServiceUnavailable)
+			default:
+				reject(w, "bad request", http.StatusBadRequest)
+			}
 			return
+		}
+		// Prefix phase over: lift the total cap and re-arm the
+		// idle deadline from now, so inspection time cannot eat
+		// into the remainder's idle budget and fail an allowed
+		// large upload mid-stream.
+		if bodyReader != nil {
+			bodyReader.notAfter = time.Time{}
+			_ = controller.SetReadDeadline(time.Now().Add(bodyIdleTimeout))
 		}
 		decision := h.inspectSafely(r.Context(), rc)
 		switch decision.Action {
@@ -217,6 +401,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if rt.proxy == nil {
 		reject(w, "bad gateway", http.StatusBadGateway)
 		return
+	}
+	if bodyReader != nil {
+		// Inspection may have taken a while (cloud model); the
+		// remainder's idle budget starts at forwarding, not at
+		// the last prefix read.
+		_ = controller.SetReadDeadline(time.Now().Add(bodyIdleTimeout))
 	}
 	r = h.sanitiseInbound(r, rc)
 	rt.proxy.ServeHTTP(w, r)
@@ -327,12 +517,37 @@ func (h *Handler) sanitiseInbound(r *http.Request, rc *core.RequestContext) *htt
 	return r
 }
 
+// Body-inspection markers the proxy writes into rc.Headers (never
+// forwarded upstream: sanitiseInbound strips x-yingshield-*). They
+// are the contract that keeps one blindness fact scored by exactly
+// one layer (review High1):
+//
+//   - bodyOpaqueHeader: the proxy already scored the body as not
+//     fully inspectable (value = the opaque rule ID). Rules and
+//     argument extraction must not score the same truncation /
+//     encoding again.
+//   - bodyInspectedHeader: the proxy fully decompressed a gzip
+//     body, so rc.Body is complete plaintext despite the
+//     Content-Encoding header; no layer may score the encoding.
+//
+// requestContext strips any client-supplied copies, so only the
+// proxy can set them.
+const (
+	bodyOpaqueHeader    = "X-YingShield-Body-Opaque"
+	bodyInspectedHeader = "X-YingShield-Body-Inspected"
+)
+
 // requestContext builds the shared per-request context. Headers are
 // cloned so modules cannot mutate the inbound request through it.
 func (h *Handler) requestContext(r *http.Request, host, zone string) *core.RequestContext {
 	path := r.URL.Path
 	if path == "" {
 		path = "/"
+	}
+	headers := r.Header.Clone()
+	if headers != nil {
+		headers.Del(bodyOpaqueHeader)
+		headers.Del(bodyInspectedHeader)
 	}
 	return &core.RequestContext{
 		ID:          newRequestID(),
@@ -344,22 +559,53 @@ func (h *Handler) requestContext(r *http.Request, host, zone string) *core.Reque
 		Path:        path,
 		Query:       r.URL.RawQuery,
 		UserAgent:   r.UserAgent(),
-		Headers:     r.Header.Clone(),
+		Headers:     headers,
 		ContentType: r.Header.Get("Content-Type"),
 	}
 }
+
+var (
+	// errBodyPrefixTimeout: the inspection prefix did not arrive
+	// within the total deadline (slowloris drip). Answered 408.
+	errBodyPrefixTimeout = errors.New("proxy: body inspection prefix read timed out")
+	// errBodyReadBusy: the prefix-read concurrency cap is full.
+	// Answered 503; the request is not queued.
+	errBodyReadBusy = errors.New("proxy: too many concurrent body prefix reads")
+)
 
 // populateBody reads up to maxBodyInspect bytes of the request body
 // into rc.Body for inspection, then restores the body so the
 // upstream receives it byte-for-byte, however large: the inspected
 // prefix is replayed from memory and the remainder streams from the
 // client untouched (chunked uploads included; ContentLength and
-// Transfer-Encoding semantics are preserved).
+// Transfer-Encoding semantics are preserved). Forwarding starts as
+// soon as the prefix is full — the remainder is never waited for —
+// so large/streaming uploads are delayed by at most one prefix.
+// A body smaller than the limit is necessarily waited out to EOF
+// before inspection (inspecting a partial small body and forwarding
+// the rest uninspected would be a bypass); interactive uploads that
+// expect a response before finishing sending are bounded by the
+// total prefix deadline and then rejected, not held indefinitely.
 //
-// The body is inspected raw, exactly as sent. Content-Encoding
-// (gzip etc.) is NOT decoded: decompressing would invite zip bombs
-// and break byte-exact restoration, so modules that care must check
-// the Content-Encoding header and treat compressed bodies as opaque.
+// The prefix read is bounded three ways: the idle deadline, a total
+// deadline (bodyPrefixTimeout, however steady the drip), and a
+// concurrency cap (global plus per-client-IP share, see
+// acquireBodyReadSlot) bounding prefix memory.
+//
+// Content-Encoding: a single gzip encoding is decompressed for
+// inspection under strict bounds (see inspectGzipPrefix) so a
+// compressed payload cannot walk past body rules an upstream would
+// decode; the upstream still receives the original compressed bytes
+// byte-for-byte. Anything that cannot be fully inspected — other
+// encodings, invalid gzip, plaintext past the inspection limit, a
+// zip-bomb compression ratio — is marked opaque with a risk-score
+// decision on rc (see markBodyOpaque) instead of silently looking
+// like a clean empty body. The proxy owns that score: the markers
+// above tell rules/args not to score the same fact a second time,
+// and a fully decompressed gzip body is marked inspected so its
+// Content-Encoding header alone never scores. Plain (identity)
+// truncation is the one case the proxy does not score — rules own
+// it (ScoreBodyTruncated), args only report the reason.
 //
 // Genuine WebSocket handshakes are skipped: they carry no inspectable
 // body and reading would stall the handshake. rc.Body stays empty
@@ -371,17 +617,35 @@ func (h *Handler) populateBody(r *http.Request, rc *core.RequestContext) error {
 	if h.maxBodyInspect <= 0 || r.Body == nil || r.Body == http.NoBody || isUpgradeRequest(r) {
 		return nil
 	}
+	if !h.acquireBodyReadSlot(rc.ClientIP) {
+		return errBodyReadBusy
+	}
+	defer h.releaseBodyReadSlot(rc.ClientIP)
 	// Read one byte past the limit so truncation is detected
 	// exactly, without consuming the rest of a large upload.
-	prefix, err := io.ReadAll(io.LimitReader(r.Body, h.maxBodyInspect+1))
+	prefix, err := readBodyPrefix(r.Body, h.maxBodyInspect+1, h.bodyPrefixTimeout)
 	if err != nil {
 		return err
 	}
-	if int64(len(prefix)) > h.maxBodyInspect {
-		rc.BodyTruncated = true
-		rc.Body = prefix[:h.maxBodyInspect]
-	} else {
-		rc.Body = prefix
+	rawTruncated := int64(len(prefix)) > h.maxBodyInspect
+	inspectPrefix := prefix
+	if rawTruncated {
+		inspectPrefix = prefix[:h.maxBodyInspect]
+	}
+	switch encodings := contentEncodings(r.Header); {
+	case len(encodings) == 0:
+		rc.Body = inspectPrefix
+		rc.BodyTruncated = rawTruncated
+	case len(encodings) == 1 && (encodings[0] == "gzip" || encodings[0] == "x-gzip"):
+		h.inspectGzipPrefix(rc, prefix, rawTruncated)
+	default:
+		// Encodings we do not decode (br, deflate, zstd, stacked
+		// encodings): modules see the raw prefix, but the body is
+		// opaque to inspection and must carry that signal.
+		rc.Body = inspectPrefix
+		rc.BodyTruncated = rawTruncated
+		markBodyOpaque(rc, "unsupported_content_encoding",
+			"request body uses a content encoding inspection does not decode", opaqueBodyScore)
 	}
 	// Restore: replay everything read (including the truncation
 	// probe byte), then stream the remainder. Close still closes
@@ -391,6 +655,232 @@ func (h *Handler) populateBody(r *http.Request, rc *core.RequestContext) error {
 		closer: r.Body,
 	}
 	return nil
+}
+
+// readBodyPrefix reads up to limit bytes with a total deadline.
+// The connection read deadline is the primary enforcement (armed by
+// ServeHTTP, clamped to the same total cap); the timer here is the
+// backstop for transports where SetReadDeadline is unsupported
+// (HTTP/2 streams, tests). On timeout the body is closed to unblock
+// the reader goroutine; the close runs in its own goroutine because
+// closing a server request body can itself wait on the pending
+// read, and the handler must answer 408 regardless. The result
+// channel is buffered, so an abandoned reader never blocks on send,
+// and its buffer is exclusively its own.
+//
+// The connection deadline and the timer expire at the same total
+// cap, so either may report first: a read timeout from the reader
+// goroutine is the same event as the timer firing and is mapped
+// to errBodyPrefixTimeout, lest the select race answer a
+// slowloris drip 400 instead of 408.
+func readBodyPrefix(body io.ReadCloser, limit int64, timeout time.Duration) ([]byte, error) {
+	type result struct {
+		data []byte
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		var buf bytes.Buffer
+		if limit > 0 && limit <= 4<<20 {
+			buf.Grow(int(limit)) // one allocation, no doubling peak
+		}
+		_, err := io.Copy(&buf, io.LimitReader(body, limit))
+		done <- result{buf.Bytes(), err}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case res := <-done:
+		if isReadTimeout(res.err) {
+			return nil, errBodyPrefixTimeout
+		}
+		return res.data, res.err
+	case <-timer.C:
+		go func() { _ = body.Close() }()
+		return nil, errBodyPrefixTimeout
+	}
+}
+
+// isReadTimeout reports whether err is a connection/stream read
+// deadline expiry, as opposed to a genuine body error.
+func isReadTimeout(err error) bool {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// contentEncodings returns the normalised Content-Encoding tokens
+// in order, dropping identity (no encoding). An empty result means
+// the body is sent as-is.
+func contentEncodings(h http.Header) []string {
+	var out []string
+	for _, line := range h.Values("Content-Encoding") {
+		for _, token := range strings.Split(line, ",") {
+			token = strings.ToLower(strings.TrimSpace(token))
+			if token != "" && token != "identity" {
+				out = append(out, token)
+			}
+		}
+	}
+	return out
+}
+
+const (
+	// opaqueBodyScore is the risk contribution recorded when a
+	// body could not be fully inspected. It is the whole score
+	// for that fact — rules and args add nothing for the same
+	// truncation/encoding (see the body markers) — and at 40 it
+	// stays below the standard (medium) challenge threshold of
+	// 60 on its own: compressed uploads are legitimate, merely
+	// uninspectable, so a small br body must not be challenged.
+	opaqueBodyScore = 40
+	// zipBombScore is recorded instead when the compression ratio
+	// itself is abusive.
+	zipBombScore = 60
+	// maxDecompressRatio caps plaintext:compressed for inspection.
+	// Ordinary text/JSON gzip runs well under 20:1; past 100:1 the
+	// body is a decompression bomb shape whatever it contains.
+	maxDecompressRatio = 100
+	// decompressInspectFactor bounds decompressed bytes held for
+	// inspection to this multiple of the inspection limit. The
+	// headroom past the limit exists so a bomb's ratio can be
+	// measured, not just its first limit bytes; memory per request
+	// stays a small constant multiple of the configured limit and
+	// the concurrency cap bounds the total.
+	decompressInspectFactor = 4
+)
+
+// inspectGzipPrefix decompresses the raw prefix under strict bounds
+// and puts the plaintext (up to the inspection limit) in rc.Body so
+// body rules see what an upstream decoder would. Decompression
+// output is hard-capped, so a zip bomb costs bounded memory and
+// CPU; exceeding the output cap, the ratio cap, or arriving
+// truncated/invalid marks the body opaque with a score signal.
+// The raw prefix is untouched: restoration stays byte-exact.
+func (h *Handler) inspectGzipPrefix(rc *core.RequestContext, prefix []byte, rawTruncated bool) {
+	plainCap := h.maxBodyInspect * decompressInspectFactor
+	plain, complete, err := decompressGzipBounded(prefix, plainCap)
+	if err != nil && len(plain) == 0 && !rawTruncated {
+		// The whole body is present yet does not decode: not
+		// actually gzip despite the header, and inspection cannot
+		// see inside whatever the upstream makes of it. (A
+		// truncated prefix decoding to nothing is just truncated,
+		// handled below.)
+		inspectPrefix := prefix
+		if rawTruncated {
+			inspectPrefix = prefix[:h.maxBodyInspect]
+		}
+		rc.Body = inspectPrefix
+		rc.BodyTruncated = rawTruncated
+		markBodyOpaque(rc, "invalid_gzip_body",
+			"request body claims gzip content encoding but does not decode", opaqueBodyScore)
+		return
+	}
+	// Ratio is measured on plaintext produced from the compressed
+	// prefix actually read — but decompression stops at the cap,
+	// which would cap the measured ratio too (a 1000:1 bomb reads
+	// as cap/compressed). When the whole body fit in the prefix,
+	// the gzip trailer's ISIZE states the true expansion, so use
+	// whichever is larger. A lying ISIZE only ever scores its own
+	// request; a small ISIZE cannot hide expansion, which the cap
+	// and truncated marking already bound. A floor avoids flagging
+	// tiny bodies where header overhead skews the ratio.
+	expanded := int64(len(plain))
+	if !rawTruncated {
+		if isize, ok := gzipISize(prefix); ok && isize > expanded {
+			expanded = isize
+		}
+	}
+	bomb := expanded > 8<<10 &&
+		expanded > maxDecompressRatio*int64(max(len(prefix), 1))
+	truncated := rawTruncated || !complete || int64(len(plain)) > h.maxBodyInspect
+	rc.Body = plain
+	if int64(len(rc.Body)) > h.maxBodyInspect {
+		rc.Body = rc.Body[:h.maxBodyInspect]
+	}
+	rc.BodyTruncated = truncated
+	switch {
+	case bomb:
+		markBodyOpaque(rc, "gzip_zip_bomb_ratio",
+			"gzip request body exceeds the decompression ratio cap", zipBombScore)
+	case truncated:
+		markBodyOpaque(rc, "gzip_body_partially_inspected",
+			"gzip request body plaintext exceeds the inspection limit", opaqueBodyScore)
+	default:
+		// Fully decompressed: rc.Body is the complete plaintext.
+		// Mark it so no later layer scores the Content-Encoding
+		// header for a body it can in fact fully see.
+		if rc.Headers != nil {
+			rc.Headers.Del(bodyOpaqueHeader)
+			rc.Headers.Set(bodyInspectedHeader, "gzip")
+		}
+	}
+}
+
+// decompressGzipBounded gunzips prefix, returning at most cap+1
+// bytes (the extra byte proves overflow). complete reports whether
+// the gzip stream ended cleanly within the prefix; a truncated
+// stream yields the plaintext decoded so far with complete=false
+// rather than an error, so rules still see the inspected part.
+func decompressGzipBounded(prefix []byte, capBytes int64) (plain []byte, complete bool, err error) {
+	zr, err := gzip.NewReader(bytes.NewReader(prefix))
+	if err != nil {
+		return nil, false, err
+	}
+	defer zr.Close()
+	var buf bytes.Buffer
+	if capBytes > 0 && capBytes <= 16<<20 {
+		buf.Grow(int(capBytes) + 1)
+	}
+	_, copyErr := io.Copy(&buf, io.LimitReader(zr, capBytes+1))
+	plain = buf.Bytes()
+	if int64(len(plain)) > capBytes {
+		return plain, false, nil // overflow: more plaintext exists
+	}
+	if copyErr != nil {
+		// Truncated or corrupt mid-stream: keep what decoded.
+		return plain, false, copyErr
+	}
+	return plain, true, nil
+}
+
+// gzipISize returns the uncompressed size (mod 2^32) from the gzip
+// trailer of a complete single- or multi-member stream held whole
+// in prefix. For multi-member streams it is the last member's size
+// only, hence a lower bound — exactly how inspectGzipPrefix uses it.
+func gzipISize(prefix []byte) (int64, bool) {
+	if len(prefix) < 18 || prefix[0] != 0x1f || prefix[1] != 0x8b {
+		return 0, false
+	}
+	tail := prefix[len(prefix)-4:]
+	return int64(uint32(tail[0]) | uint32(tail[1])<<8 |
+		uint32(tail[2])<<16 | uint32(tail[3])<<24), true
+}
+
+// markBodyOpaque records the not-fully-inspected signal as a scored
+// log decision on rc before the pipeline runs, so TotalScore and
+// the pipeline's threshold see it and later modules can react.
+// ActionLog never blocks by itself: opacity is risk evidence, not
+// a verdict. (core's contract has the pipeline appending decisions;
+// the proxy seeds this one because only it knows the body could
+// not be inspected, and there is no other scoring channel.)
+func markBodyOpaque(rc *core.RequestContext, ruleID, reason string, score int) {
+	rc.Decisions = append(rc.Decisions, core.Decision{
+		Action: core.ActionLog,
+		Module: "proxy",
+		RuleID: ruleID,
+		Reason: reason,
+		Score:  score,
+	})
+	if rc.Headers != nil {
+		// Overwrite, never trust: requestContext already stripped
+		// any client-supplied markers, and sanitiseInbound strips
+		// x-yingshield-* from the outbound request regardless.
+		rc.Headers.Del(bodyInspectedHeader)
+		rc.Headers.Set(bodyOpaqueHeader, ruleID)
+	}
 }
 
 // restoredBody replays the inspected prefix before the live remainder.
@@ -574,17 +1064,31 @@ func newReverseProxy(upstream string) *httputil.ReverseProxy {
 
 // idleDeadlineReader extends the connection read deadline on every
 // successful read, bounding idle time without capping total upload
-// size or duration.
+// size. While notAfter is set (the inspection-prefix phase) the
+// deadline may never pass it, which caps total prefix-read time
+// however steadily bytes drip in; ServeHTTP clears it once the
+// prefix is in, so the streamed remainder is idle-bounded only.
 type idleDeadlineReader struct {
 	io.ReadCloser
 	controller *http.ResponseController
 	timeout    time.Duration
+	notAfter   time.Time
+}
+
+// deadline is the read deadline to arm at now: idle timeout from
+// now, clamped to the total cap when one is set.
+func (r *idleDeadlineReader) deadline(now time.Time) time.Time {
+	d := now.Add(r.timeout)
+	if !r.notAfter.IsZero() && r.notAfter.Before(d) {
+		d = r.notAfter
+	}
+	return d
 }
 
 func (r *idleDeadlineReader) Read(p []byte) (int, error) {
 	n, err := r.ReadCloser.Read(p)
 	if n > 0 {
-		_ = r.controller.SetReadDeadline(time.Now().Add(r.timeout))
+		_ = r.controller.SetReadDeadline(r.deadline(time.Now()))
 	}
 	return n, err
 }

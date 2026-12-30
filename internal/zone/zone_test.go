@@ -85,8 +85,10 @@ func TestIsSubdomainOf(t *testing.T) {
 		{"example.com", "example.com", true},
 		{"api.example.com", "example.com", true},
 		{"a.b.example.com", "example.com", true},
-		{"*.example.com", "example.com", true},
-		{"API.example.com:443", "Example.COM.", true},
+		{"*.example.com", "example.com", false}, // wildcard is not a bare host
+		{"api.example.com", "*.example.com", false},
+		{"API.example.com", "Example.COM.", true},
+		{"API.example.com:443", "example.com", false}, // port: not bare
 		{"api.example.com.cn", "example.com.cn", true},
 		{"example.com.cn", "example.com.cn", true},
 		{"api.example.co.uk", "example.co.uk", true},
@@ -100,7 +102,10 @@ func TestIsSubdomainOf(t *testing.T) {
 		{"localhost", "localhost", true},
 		{"api.localhost", "localhost", true},
 		{"127.0.0.1", "127.0.0.1", true},
-		{"127.0.0.1:8080", "127.0.0.1", true},
+		{"127.0.0.1:8080", "127.0.0.1", false}, // port: not bare
+		{"https://evil.com@example.com", "example.com", false},
+		{"api.example.com/path", "example.com", false},
+		{"user@api.example.com", "example.com", false},
 		{"127.0.0.2", "127.0.0.1", false},
 		{"", "example.com", false},
 		{"api.example.com", "", false},

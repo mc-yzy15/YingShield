@@ -42,10 +42,22 @@ FROM scratch
 
 LABEL org.opencontainers.image.title="YingShield" \
       org.opencontainers.image.description="YingShield Community Edition WAF" \
-      org.opencontainers.image.licenses="AGPL-3.0"
+      org.opencontainers.image.licenses="AGPL-3.0 AND Apache-2.0"
 
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /out/yingshield /usr/local/bin/yingshield
+
+# License texts and attribution notices ship inside the image, not
+# just in the source repo: AGPL-3.0 (YingShield CE itself), the
+# Apache-2.0 full text (OWASP CRS-derived rules; upstream CRS
+# 4.32.0 ships no NOTICE file -- see THIRD_PARTY_NOTICES.md), and
+# the third-party notices / credits that record attribution and
+# what is merely referenced or still only a candidate.
+# .dockerignore must keep these files in the build context.
+COPY --from=build /src/LICENSE /usr/local/share/doc/yingshield/LICENSE
+COPY --from=build /src/third_party/crs/LICENSE /usr/local/share/doc/yingshield/Apache-2.0.txt
+COPY --from=build /src/THIRD_PARTY_NOTICES.md /usr/local/share/doc/yingshield/THIRD_PARTY_NOTICES.md
+COPY --from=build /src/docs/CREDITS.md /usr/local/share/doc/yingshield/CREDITS.md
 
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 

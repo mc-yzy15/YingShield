@@ -45,7 +45,7 @@ go test -run '^$' -bench . -benchtime=100x ./tests/
 | # | 场景 | 输入 | 期望 | 源站 |
 |---|------|------|------|------|
 | 1 | 正常放行 | 浏览器 UA 请求已配置主机名 | 200，响应为源站内容，Host 保留 | 到达 1 次 |
-| 2 | 扫描器 UA 挑战 | Nuclei/sqlmap 类 UA，无挑战 cookie | 403 + `X-YingShield-Action: challenge`（真实实现返回 ALTCHA 挑战页） | 不到达 |
+| 2 | 扫描器 UA 挑战 | Nuclei/sqlmap 类 UA，无挑战 cookie | 403 + `X-YingShield-Action: challenge`（真实实现返回原创 PoW 挑战页） | 不到达 |
 | 3 | .env 探测拦截 | `GET /.env` | 403 + action=block、rule=probe-env | 不到达 |
 | 4 | 限流 429 | 同一 IP/路径超阈值 | 429 + `Retry-After` | 不到达 |
 | 5 | 观察模式只记日志 | 观察模式下发 .env/扫描请求 | 200 放行，记录 would-be action（`X-YingShield-Observed-Action`），事件日志有记录 | 到达 1 次 |

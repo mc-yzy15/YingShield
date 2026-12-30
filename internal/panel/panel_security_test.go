@@ -183,10 +183,13 @@ func TestTightenedHeaders(t *testing.T) {
 	h := New(Deps{})
 	rec := reqWith(h, "/", "127.0.0.1", nil)
 	csp := rec.Header().Get("Content-Security-Policy")
-	for _, want := range []string{"default-src 'none'", "form-action 'none'", "object-src 'none'", "frame-ancestors 'none'"} {
+	for _, want := range []string{"default-src 'none'", "form-action 'none'", "object-src 'none'", "frame-ancestors 'none'", "style-src 'self'", "script-src 'self'"} {
 		if !strings.Contains(csp, want) {
 			t.Errorf("CSP %q missing %q", csp, want)
 		}
+	}
+	if strings.Contains(csp, "unsafe-inline") {
+		t.Errorf("CSP %q must serve assets same-origin, not unsafe-inline", csp)
 	}
 	if got := rec.Header().Get("Cross-Origin-Resource-Policy"); got != "same-origin" {
 		t.Errorf("CORP = %q", got)
@@ -198,5 +201,52 @@ func TestTightenedHeaders(t *testing.T) {
 	rec = reqWith(h, "/", "evil.example.com", nil)
 	if rec.Header().Get("Content-Security-Policy") == "" {
 		t.Error("403 response missing CSP")
+	}
+}
+
+// Event payloads are attacker-controlled and reflected into both the
+// HTML dashboard and the JSON API. Every field must stay inert
+// (escaped, never markup/attribute/script), display-spoofing
+// characters must be stripped, and credential-shaped substrings in
+// Path/Reason must be redacted rather than republished.
+func TestEventPayloadReflectionAndRedaction(t *testing.T) {
+	payload := `"><svg onload=alert(1)><script>alert(2)</script>`
+	secret := "s3cr3t-value-1234567890"
+	ev := Event{
+		Host:     payload,
+		ClientIP: payload,
+		Method:   payload,
+		Path:     "/reset/" + secret + "?token=" + secret + "&next=/" + payload,
+		Action:   payload,
+		Module:   payload,
+		RuleID:   payload,
+		Reason: "matched Authorization: Bearer " + secret +
+			" api_key=" + secret + " user victim@example.com " + payload +
+			" line\u2028sep\u2029zalgo a" + strings.Repeat("\u0301", 12),
+		Score: 9999,
+	}
+	h := New(Deps{Events: &fakeEvents{events: []Event{ev}}})
+
+	for _, path := range []string{"/", "/api/events"} {
+		body := reqWith(h, path, "127.0.0.1", nil).Body.String()
+		for _, bad := range []string{
+			"<svg onload", "<script>alert", secret, "victim@example.com",
+			"\u2028", "\u2029", strings.Repeat("\u0301", 3),
+		} {
+			if strings.Contains(body, bad) {
+				t.Errorf("%s reflects %q unescaped/unredacted", path, bad)
+			}
+		}
+		if !strings.Contains(body, "[redacted]") {
+			t.Errorf("%s should show redaction marker", path)
+		}
+	}
+	// Score is clamped to the 0..100 scale, time normalised to UTC.
+	got := sanitizeEvent(Event{Score: -5})
+	if got.Score != 0 {
+		t.Errorf("negative score = %d, want 0", got.Score)
+	}
+	if got := sanitizeEvent(ev); got.Score != 100 {
+		t.Errorf("oversized score = %d, want 100", got.Score)
 	}
 }

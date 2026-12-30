@@ -36,8 +36,9 @@ type AIModelTier string
 
 const (
 	// AIModelClassifier is the default small classifier model:
-	// estimated ~100 MB download, ~300 MB memory, capped at 1 CPU
-	// core, tens of milliseconds per inspection.
+	// estimated ~439 MB download, ~700 MB memory, capped at 1 CPU
+	// core, tens of milliseconds per inspection. (Estimate basis:
+	// the pinned upstream FP32 snapshot; see internal/modeldl.)
 	AIModelClassifier AIModelTier = "classifier"
 	// AIModelSmallLLM is a small local language model: estimated
 	// ~400 MB download, ~1 GB memory, capped at 1 CPU core,
@@ -103,7 +104,7 @@ type AIDefenseConfig struct {
 	// machine) or "off". Empty means the default.
 	Mode AIMode `json:"mode"`
 	// ModelTier selects the local model size: "classifier"
-	// (default; estimated ~100 MB download, ~300 MB memory, tens of
+	// (default; estimated ~439 MB download, ~700 MB memory, tens of
 	// milliseconds per inspection) or "small-llm" (estimated
 	// ~400 MB download, ~1 GB memory, 0.5-2 seconds per inspection,
 	// asynchronous). Both are capped at 1 CPU core and only run on
@@ -132,7 +133,7 @@ type AIDefenseConfig struct {
 // DefaultAIDefense returns the default AI-defense preset: enabled,
 // local classifier model, endpoint discovery on, unknown API
 // requests challenged. The local classifier's estimated cost is a
-// ~100 MB one-time download and ~300 MB of memory, capped at 1 CPU
+// ~439 MB one-time download and ~700 MB of memory, capped at 1 CPU
 // core, triggered only by unusual requests; see ResourceSummary,
 // which callers should surface to the operator before downloading.
 func DefaultAIDefense() AIDefenseConfig {
@@ -217,8 +218,8 @@ func (a *AIDefenseConfig) ResourceSummary() string {
 				"run asynchronously off the request path. Only unusual or unknown-API requests " +
 				"are inspected; ordinary traffic never reaches the model, and nothing leaves this machine."
 		default: // classifier, including an unvalidated empty tier
-			return "Estimated resource use (local classifier): ~100 MB one-time model download, " +
-				"~300 MB memory while loaded, capped at 1 CPU core, tens of milliseconds per " +
+			return "Estimated resource use (local classifier): ~439 MB one-time model download, " +
+				"~700 MB memory while loaded, capped at 1 CPU core, tens of milliseconds per " +
 				"inspection. Only unusual or unknown-API requests are inspected; ordinary traffic " +
 				"never reaches the model, and nothing leaves this machine."
 		}

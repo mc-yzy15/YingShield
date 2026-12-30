@@ -68,6 +68,10 @@ type bucket struct {
 type Limiter struct {
 	limit  int
 	window time.Duration
+	// rate is limit/window in tokens per nanosecond, precomputed
+	// in New so refillLocked does no division on the hot path.
+	// limit/window are immutable after New.
+	rate float64
 
 	mu         sync.Mutex
 	buckets    map[string]*bucket
@@ -87,13 +91,17 @@ var _ core.Module = (*Limiter)(nil)
 // allowed. This keeps a misconfigured Community Edition install from
 // rejecting all traffic.
 func New(limit int, window time.Duration) *Limiter {
-	return &Limiter{
+	l := &Limiter{
 		limit:      limit,
 		window:     window,
 		buckets:    make(map[string]*bucket),
 		maxBuckets: defaultMaxBuckets,
 		now:        time.Now,
 	}
+	if l.enabled() {
+		l.rate = float64(limit) / float64(window)
+	}
+	return l
 }
 
 // Name returns the module name used in decisions and logs.
@@ -123,8 +131,8 @@ func (l *Limiter) Inspect(_ context.Context, rc *core.RequestContext) core.Decis
 	now := l.now()
 	l.maybeSweepLocked(now)
 
-	ipBucket := l.bucketLocked("ip:" + ip)
-	pathBucket := l.bucketLocked("ip+path:" + ip + "\x00" + reqPath)
+	ipBucket := l.ipBucketLocked(ip, now)
+	pathBucket := l.pathBucketLocked(ip, reqPath, now)
 	l.refillLocked(ipBucket, now)
 	l.refillLocked(pathBucket, now)
 
@@ -160,7 +168,7 @@ func (l *Limiter) Allow(key string) bool {
 	defer l.mu.Unlock()
 	now := l.now()
 	l.maybeSweepLocked(now)
-	b := l.bucketLocked("key:" + key)
+	b := l.keyBucketLocked(key, now)
 	l.refillLocked(b, now)
 	if b.tokens < 1 {
 		return false
@@ -201,9 +209,50 @@ func (l *Limiter) rejectLocked(ruleID, reason string) core.Decision {
 	}
 }
 
+// The three *BucketLocked helpers are the hot-path entry points.
+// Each first tries an inline map lookup with the concatenated key
+// written out in the index expression: the compiler serves such
+// lookups from a small stack buffer instead of allocating the
+// concatenated string, so an existing bucket is found with zero
+// allocations (the path key's prefix is kept to "p:" so a typical
+// ip+path key fits that buffer). Only a miss — bucket creation,
+// overflow, or an overlong key that bucketLocked must hash —
+// pays for building the key string. Key namespaces: "ip:" per-IP,
+// "p:" per-IP+path, "key:" Allow keys; the prefixes keep the
+// three dimensions from ever colliding in the one map.
+func (l *Limiter) ipBucketLocked(ip string, now time.Time) *bucket {
+	if len(ip)+len("ip:") <= maxStoredKeyLen {
+		if b, ok := l.buckets["ip:"+ip]; ok {
+			return b
+		}
+	}
+	return l.bucketLocked("ip:"+ip, now)
+}
+
+func (l *Limiter) pathBucketLocked(ip, reqPath string, now time.Time) *bucket {
+	if len(ip)+len(reqPath)+len("p:\x00") <= maxStoredKeyLen {
+		if b, ok := l.buckets["p:"+ip+"\x00"+reqPath]; ok {
+			return b
+		}
+	}
+	return l.bucketLocked("p:"+ip+"\x00"+reqPath, now)
+}
+
+func (l *Limiter) keyBucketLocked(key string, now time.Time) *bucket {
+	if len(key)+len("key:") <= maxStoredKeyLen {
+		if b, ok := l.buckets["key:"+key]; ok {
+			return b
+		}
+	}
+	return l.bucketLocked("key:"+key, now)
+}
+
 // bucketLocked returns the bucket for key, creating a full one if
-// needed. Callers must hold l.mu.
-func (l *Limiter) bucketLocked(key string) *bucket {
+// needed. now is the caller's already-read clock: re-reading it
+// here would cost a syscall-adjacent time.Now per bucket creation
+// and, worse, stamp a new bucket slightly AFTER the refill
+// accounting of the request that created it. Callers must hold l.mu.
+func (l *Limiter) bucketLocked(key string, now time.Time) *bucket {
 	if len(key) > maxStoredKeyLen {
 		sum := sha256.Sum256([]byte(key))
 		key = "h:" + hex.EncodeToString(sum[:])
@@ -211,7 +260,6 @@ func (l *Limiter) bucketLocked(key string) *bucket {
 	if b, ok := l.buckets[key]; ok {
 		return b
 	}
-	now := l.now()
 	if l.maxBuckets > 0 && len(l.buckets) >= l.maxBuckets {
 		if l.overflow == nil {
 			l.overflow = &bucket{tokens: float64(l.limit), last: now, seen: now}
@@ -237,6 +285,12 @@ func normalizeIP(ip string) string {
 	if i := strings.LastIndex(ip, "%"); i >= 0 {
 		ip = ip[:i]
 	}
+	if isCanonicalIPv4(ip) {
+		// The overwhelmingly common case: already the exact
+		// string net.ParseIP(...).To4().String() would produce,
+		// so return it allocation-free.
+		return ip
+	}
 	parsed := net.ParseIP(ip)
 	if parsed == nil {
 		return ip
@@ -257,6 +311,15 @@ func normalizePath(p string) string {
 	if p == "" {
 		return "/"
 	}
+	if isCleanPath(p) {
+		// Already exactly what the slow path would return:
+		// absolute, no query/fragment, no escapes to decode,
+		// no duplicate slashes or dot segments for path.Clean
+		// to collapse, no trailing slash to strip. Return the
+		// caller's string untouched (zero allocations) — this
+		// is the shape of nearly every real request path.
+		return p
+	}
 	if i := strings.IndexAny(p, "?#"); i >= 0 {
 		p = p[:i]
 	}
@@ -264,11 +327,83 @@ func normalizePath(p string) string {
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
-	cleaned := path.Clean(p)
-	return cleaned
+	return path.Clean(p)
+}
+
+// isCleanPath reports whether p is already in normalizePath's
+// output form. The checks mirror path.Clean's rewriting rules
+// exactly for absolute paths: Clean only changes a path by
+// collapsing "//", removing "." segments, resolving ".." segments
+// (which requires a preceding segment, but any ".." segment is
+// rejected here regardless — conservative, just slower), and
+// stripping a trailing slash. Percent signs are rejected because
+// decodeUnreserved might rewrite them; '?'/'#' because they start
+// a query/fragment that normalizePath strips.
+func isCleanPath(p string) bool {
+	if p == "/" {
+		return true
+	}
+	if len(p) < 2 || p[0] != '/' || p[len(p)-1] == '/' {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		switch p[i] {
+		case '%', '?', '#':
+			return false
+		case '/':
+			// "//", "/./" and "/../" all start here; the
+			// trailing "/." and "/.." forms are caught by
+			// checking what follows the final slash too.
+			rest := p[i+1:]
+			if rest == "" || rest[0] == '/' ||
+				rest == "." || rest == ".." ||
+				strings.HasPrefix(rest, "./") ||
+				strings.HasPrefix(rest, "../") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// isCanonicalIPv4 reports whether ip is a dotted quad in exactly
+// the form net.IP.String produces: four decimal octets, no leading
+// zeros (ParseIP rejects those anyway), each <= 255.
+func isCanonicalIPv4(ip string) bool {
+	parts := 0
+	i := 0
+	for i < len(ip) {
+		start := i
+		v := 0
+		for i < len(ip) && ip[i] >= '0' && ip[i] <= '9' {
+			v = v*10 + int(ip[i]-'0')
+			if v > 255 {
+				return false
+			}
+			i++
+		}
+		if i == start || i-start > 3 {
+			return false // empty or overlong octet
+		}
+		if i-start > 1 && ip[start] == '0' {
+			return false // leading zero: not canonical
+		}
+		parts++
+		if parts == 4 {
+			return i == len(ip)
+		}
+		if i >= len(ip) || ip[i] != '.' {
+			return false
+		}
+		i++
+	}
+	return false
 }
 
 func decodeUnreserved(p string) string {
+	if strings.IndexByte(p, '%') < 0 {
+		return p // nothing to decode: pass through, no allocation
+	}
 	var b strings.Builder
 	b.Grow(len(p))
 	for i := 0; i < len(p); i++ {
@@ -314,7 +449,13 @@ func isUnreserved(c byte) bool {
 // the bucket as seen. Callers must hold l.mu.
 func (l *Limiter) refillLocked(b *bucket, now time.Time) {
 	if now.After(b.last) {
-		rate := float64(l.limit) / float64(l.window) // tokens per ns
+		rate := l.rate
+		if rate == 0 {
+			// Limiter not built via New (struct literal in a
+			// test): fall back to computing it. New always
+			// precomputes, so the hot path never divides.
+			rate = float64(l.limit) / float64(l.window)
+		}
 		b.tokens += float64(now.Sub(b.last)) * rate
 		if max := float64(l.limit); b.tokens > max {
 			b.tokens = max

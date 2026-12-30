@@ -16,12 +16,14 @@ Module 接口 / ProtectionLevel / ZoneConfig）。
 
 模块分工（文件所有权互不重叠，main 负责集成）：
 - `internal/config`：配置加载与校验，社区版限制（1 zone / 10 主机名）
-- `internal/zone`：zone 判定（公共后缀）、主机名计数
+- `internal/zone`：zone 判定（公共后缀内置子集，全量 PSL
+  调研见 `docs/PSL-RESEARCH.md`）、主机名计数
 - `internal/proxy`：反向代理与请求上下文构建
 - `internal/pipeline`：模块流水线、评分汇总、最终裁决
 - `internal/rules`：规则引擎与内置基础规则集
 - `internal/ratelimit`：限流（IP/路径维度）
-- `internal/challenge`：ALTCHA 风格 PoW 挑战发/验与 cookie
+- `internal/challenge`：原创 PoW 挑战发/验与 cookie
+  （ALTCHA/Cap/Anubis 仅设计参照，见 `docs/CHALLENGE-DESIGN.md`）
 - `internal/detect`：行为链评分（AI 自动化探测特征）
 - `internal/events`：事件日志与统计
 - `internal/panel`：管理面板 API 与开源致谢页

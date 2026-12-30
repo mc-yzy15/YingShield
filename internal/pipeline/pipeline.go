@@ -10,6 +10,12 @@
 // if the accumulated risk score reaches the configured threshold the
 // pipeline itself issues a Challenge. Anything else is allowed.
 //
+// Module order is the caller's responsibility and is a security
+// property: expensive inspection (e.g. the CRS engine) belongs
+// behind the rate limiter, so a rate-limited request short-circuits
+// before it can consume that CPU (review H1). cmd/yingshield's
+// assembleModules fixes the production order.
+//
 // Observation mode is for the free observation 体检: nothing is ever
 // blocked or challenged. Enforcing decisions are converted to Log
 // (the original action is preserved in the reason), the pipeline keeps

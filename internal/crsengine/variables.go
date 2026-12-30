@@ -1,16 +1,12 @@
 package crsengine
 
 import (
-	"encoding/json"
-	"fmt"
-	"mime"
-	"mime/multipart"
 	"net/http"
-	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/mc-yzy15/YingShield/internal/args"
 	"github.com/mc-yzy15/YingShield/internal/core"
 )
 
@@ -27,6 +23,15 @@ type requestData struct {
 	scalars map[string]string
 	// collections: canonical name -> ordered entries
 	collections map[string][]extractedValue
+	// extraction is the internal/args result the argument and
+	// cookie collections were built from; its truncation score is
+	// consumed by Evaluate (see Result.TruncationScore).
+	extraction args.Result
+	// headerDropped counts header entries/names dropped by the
+	// entry cap; Evaluate scores it (headerTruncationScore) so a
+	// header flood cannot push a payload header past the cap
+	// silently.
+	headerDropped int
 }
 
 var scalarVariables = map[string]bool{
@@ -84,15 +89,41 @@ func extractRequest(rc *core.RequestContext) *requestData {
 	body := string(rc.Body)
 	rd.scalars["REQUEST_BODY"] = truncate(body, maxValueBytes)
 
-	getArgs := parseArgs(rc.Query)
-	postArgs := parseBodyArgs(rc)
-	rd.collections["ARGS_GET"] = entries("ARGS_GET", getArgs)
-	rd.collections["ARGS_POST"] = entries("ARGS_POST", postArgs)
-	all := append(append([]extractedValue{}, rd.collections["ARGS_GET"]...),
-		rd.collections["ARGS_POST"]...)
+	// Argument and cookie collections come from internal/args, the
+	// shared padding-resistant extractor: retention caps keep the
+	// most suspicious candidates instead of the first ones, oversized
+	// values are window-truncated (head+tail) instead of prefix-cut,
+	// and every cap that bites is reported in extraction for scoring.
+	// SourceQuery maps to ARGS_GET, body sources (form/JSON/XML/
+	// multipart) to ARGS_POST, cookies to REQUEST_COOKIES. Counts
+	// therefore reflect the retained set; what was dropped is
+	// scored via Result.TruncationScore, not silently forgotten.
+	rd.extraction = args.Extract(rc)
+	var getArgs, postArgs, cookieEntries []extractedValue
+	for _, a := range rd.extraction.Args {
+		switch a.Source {
+		case args.SourceQuery:
+			getArgs = append(getArgs, extractedValue{variable: "ARGS_GET", key: a.Name, value: a.Value})
+		case args.SourceCookie:
+			cookieEntries = append(cookieEntries, extractedValue{variable: "REQUEST_COOKIES", key: a.Name, value: a.Value})
+		default:
+			postArgs = append(postArgs, extractedValue{variable: "ARGS_POST", key: a.Name, value: a.Value})
+		}
+	}
+	// Within a collection, suspicious values are examined first:
+	// retention kept the payload, but it must not sit behind
+	// hundreds of benign fillers when the CPU budget runs out.
+	// Stable, so equal-suspicion values keep extraction order.
+	sortBySuspicion(getArgs)
+	sortBySuspicion(postArgs)
+	sortBySuspicion(cookieEntries)
+	rd.collections["ARGS_GET"] = getArgs
+	rd.collections["ARGS_POST"] = postArgs
+	all := append(append([]extractedValue{}, getArgs...), postArgs...)
 	for i := range all {
 		all[i].variable = "ARGS"
 	}
+	sortBySuspicion(all)
 	rd.collections["ARGS"] = all
 	rd.collections["ARGS_GET_NAMES"] = nameEntries("ARGS_GET_NAMES", getArgs)
 	rd.collections["ARGS_POST_NAMES"] = nameEntries("ARGS_POST_NAMES", postArgs)
@@ -101,6 +132,11 @@ func extractRequest(rc *core.RequestContext) *requestData {
 		rd.collections["ARGS_POST_NAMES"]...)
 	for i := range rd.collections["ARGS_NAMES"] {
 		rd.collections["ARGS_NAMES"][i].variable = "ARGS_NAMES"
+	}
+	rd.collections["REQUEST_COOKIES"] = cookieEntries
+	rd.collections["REQUEST_COOKIES_NAMES"] = nameEntries("REQUEST_COOKIES_NAMES", cookieEntries)
+	for _, name := range []string{"ARGS_GET_NAMES", "ARGS_POST_NAMES", "ARGS_NAMES", "REQUEST_COOKIES_NAMES"} {
+		sortBySuspicion(rd.collections[name])
 	}
 
 	{
@@ -126,73 +162,106 @@ func extractRequest(rc *core.RequestContext) *requestData {
 				variable: "REQUEST_HEADERS_NAMES", key: k, value: k})
 			for _, v := range headersMap[k] {
 				headers = append(headers, extractedValue{
-					variable: "REQUEST_HEADERS", key: k, value: truncate(v, maxValueBytes)})
+					variable: "REQUEST_HEADERS", key: k, value: windowValue(v, maxValueBytes)})
 			}
 		}
-		rd.collections["REQUEST_HEADERS"] = capEntries(headers)
-		rd.collections["REQUEST_HEADERS_NAMES"] = capEntries(headerNames)
+		// Suspicion order BEFORE the entry cap: capping first (in
+		// alphabetical key order) let a flood of benign A-headers
+		// push a payload header past the cap unexamined and
+		// unscored. Now the cap drops the least suspicious tail,
+		// and the drop itself is scored via headerDropped.
+		sortBySuspicion(headers)
+		sortBySuspicion(headerNames)
+		rd.headerDropped = droppedByCap(headers) + droppedByCap(headerNames)
+		headers = capEntries(headers)
+		headerNames = capEntries(headerNames)
+		rd.collections["REQUEST_HEADERS"] = headers
+		rd.collections["REQUEST_HEADERS_NAMES"] = headerNames
 
-		cookies := (&http.Request{Header: headersMap}).Cookies()
-		var cookieEntries, cookieNames []extractedValue
-		for _, c := range cookies {
-			cookieEntries = append(cookieEntries, extractedValue{
-				variable: "REQUEST_COOKIES", key: c.Name, value: truncate(c.Value, maxValueBytes)})
-			cookieNames = append(cookieNames, extractedValue{
-				variable: "REQUEST_COOKIES_NAMES", key: c.Name, value: c.Name})
-		}
-		rd.collections["REQUEST_COOKIES"] = capEntries(cookieEntries)
-		rd.collections["REQUEST_COOKIES_NAMES"] = capEntries(cookieNames)
 	}
 	return rd
 }
 
-// values resolves a rule's variable list to candidate values,
-// honouring key selection, exclusions and count mode.
-func (rd *requestData) values(vars []Variable) []extractedValue {
-	var out []extractedValue
-	for _, v := range vars {
-		name := canonicalVariable(v.Name)
-		if scalar, ok := rd.scalars[name]; ok {
-			if v.Count {
-				n := 0
-				if scalar != "" {
-					n = 1
-				}
-				out = append(out, extractedValue{variable: name, value: strconv.Itoa(n)})
-			} else {
-				out = append(out, extractedValue{variable: name, value: truncate(scalar, maxValueBytes)})
+// resolve returns the candidate values for one variable spec,
+// honouring key selection, exclusions and count mode. The engine
+// caches the result per request: most rules select the same
+// collections, and re-filtering them per rule was a large share of
+// the old evaluation cost. The returned slice is shared and must
+// not be mutated.
+func (rd *requestData) resolve(v Variable) []extractedValue {
+	name := canonicalVariable(v.Name)
+	if scalar, ok := rd.scalars[name]; ok {
+		if v.Count {
+			n := 0
+			if scalar != "" {
+				n = 1
 			}
-			continue
+			return []extractedValue{{variable: name, value: strconv.Itoa(n)}}
 		}
-		entries := rd.collections[name]
-		excluded := map[string]bool{}
+		return []extractedValue{{variable: name, value: truncate(scalar, maxValueBytes)}}
+	}
+	entries := rd.collections[name]
+	if v.Key == "" && len(v.Exclude) == 0 && !v.Count {
+		return entries
+	}
+	var excluded map[string]bool
+	if len(v.Exclude) > 0 {
+		excluded = make(map[string]bool, len(v.Exclude))
 		for _, ex := range v.Exclude {
 			excluded[strings.ToLower(ex)] = true
 		}
-		var selected []extractedValue
-		for _, e := range entries {
-			if v.Key != "" && !strings.EqualFold(e.key, v.Key) {
-				continue
-			}
-			if excluded[strings.ToLower(e.key)] {
-				continue
-			}
-			selected = append(selected, e)
-		}
-		if v.Count {
-			out = append(out, extractedValue{variable: name, key: v.Key,
-				value: strconv.Itoa(len(selected))})
+	}
+	var selected []extractedValue
+	for _, e := range entries {
+		if v.Key != "" && !strings.EqualFold(e.key, v.Key) {
 			continue
 		}
-		out = append(out, selected...)
+		if excluded[strings.ToLower(e.key)] {
+			continue
+		}
+		selected = append(selected, e)
+	}
+	if v.Count {
+		return []extractedValue{{variable: name, key: v.Key,
+			value: strconv.Itoa(len(selected))}}
+	}
+	return selected
+}
+
+// values resolves a rule's variable list to candidate values in
+// listing order, capped at maxValuesPerRule. The engine itself
+// iterates priority-ordered cached segments instead; this remains
+// for tests and simple callers.
+func (rd *requestData) values(vars []Variable) []extractedValue {
+	var out []extractedValue
+	for _, v := range vars {
+		out = append(out, rd.resolve(v)...)
 		if len(out) >= maxValuesPerRule {
 			return out[:maxValuesPerRule]
 		}
 	}
-	if len(out) > maxValuesPerRule {
-		out = out[:maxValuesPerRule]
-	}
 	return out
+}
+
+// droppedByCap reports how many entries capEntries would drop.
+func droppedByCap(in []extractedValue) int {
+	if len(in) > maxEntries {
+		return len(in) - maxEntries
+	}
+	return 0
+}
+
+// windowValue bounds a header value to n bytes keeping head and
+// tail, so filler at the front of an oversized header cannot hide
+// a payload at its end from header rules (a plain prefix cut
+// could). The marker keeps the join from looking like contiguous
+// input.
+func windowValue(v string, n int) string {
+	if len(v) <= n {
+		return v
+	}
+	half := n / 2
+	return v[:half] + "\n...[truncated]...\n" + v[len(v)-(n-half):]
 }
 
 func capEntries(in []extractedValue) []extractedValue {
@@ -202,146 +271,44 @@ func capEntries(in []extractedValue) []extractedValue {
 	return in
 }
 
-func entries(variable string, pairs []argPair) []extractedValue {
-	out := make([]extractedValue, 0, len(pairs))
-	for _, p := range pairs {
-		out = append(out, extractedValue{variable: variable, key: p.key,
-			value: truncate(p.value, maxValueBytes)})
-		if len(out) >= maxEntries {
-			break
-		}
-	}
-	return out
-}
-
-func nameEntries(variable string, pairs []argPair) []extractedValue {
-	seen := map[string]bool{}
-	var out []extractedValue
-	for _, p := range pairs {
-		if seen[p.key] {
-			continue
-		}
-		seen[p.key] = true
-		out = append(out, extractedValue{variable: variable, key: p.key, value: p.key})
-		if len(out) >= maxEntries {
-			break
-		}
-	}
-	return out
-}
-
-type argPair struct{ key, value string }
-
-// parseArgs parses a query/form string tolerantly: malformed pairs
-// are kept raw rather than dropped, because CRS rules exist to catch
-// exactly the malformed input a strict parser would discard.
-func parseArgs(s string) []argPair {
-	if s == "" {
-		return nil
-	}
-	var out []argPair
-	for _, pair := range strings.FieldsFunc(s, func(r rune) bool { return r == '&' || r == ';' }) {
-		if pair == "" {
-			continue
-		}
-		k, v, _ := strings.Cut(pair, "=")
-		out = append(out, argPair{key: tolerantUnescape(k), value: tolerantUnescape(v)})
-		if len(out) >= maxEntries {
-			break
-		}
-	}
-	return out
-}
-
-func tolerantUnescape(s string) string {
-	if u, err := url.QueryUnescape(s); err == nil {
-		return u
-	}
-	return s
-}
-
-// parseBodyArgs extracts ARGS_POST from the body by content type:
-// form-urlencoded, JSON (scalar leaves, dotted keys), multipart
-// form fields. Unknown types yield no args; REQUEST_BODY still
-// carries the raw body for rules that inspect it directly.
-func parseBodyArgs(rc *core.RequestContext) []argPair {
-	if len(rc.Body) == 0 {
-		return nil
-	}
-	ct := rc.ContentType
-	if ct == "" && rc.Headers != nil {
-		ct = rc.Headers.Get("Content-Type")
-	}
-	media, params, _ := mime.ParseMediaType(ct)
-	switch media {
-	case "application/x-www-form-urlencoded":
-		return parseArgs(string(rc.Body))
-	case "application/json":
-		var doc any
-		if err := json.Unmarshal(rc.Body, &doc); err != nil {
-			return nil
-		}
-		var out []argPair
-		flattenJSON("", doc, &out, 0)
-		return out
-	case "multipart/form-data":
-		boundary := params["boundary"]
-		if boundary == "" {
-			return nil
-		}
-		mr := multipart.NewReader(strings.NewReader(string(rc.Body)), boundary)
-		var out []argPair
-		for len(out) < maxEntries {
-			part, err := mr.NextPart()
-			if err != nil {
-				break
-			}
-			name := part.FormName()
-			if name == "" {
-				continue
-			}
-			buf := make([]byte, maxValueBytes)
-			n, _ := part.Read(buf)
-			out = append(out, argPair{key: name, value: string(buf[:n])})
-		}
-		return out
-	default:
-		// No/unknown content type: if it looks like a form, parse it;
-		// attackers omit content types to dodge body rules.
-		if strings.Contains(string(rc.Body), "=") {
-			return parseArgs(string(rc.Body))
-		}
-		return nil
-	}
-}
-
-func flattenJSON(prefix string, v any, out *[]argPair, depth int) {
-	if len(*out) >= maxEntries || depth > 16 {
+// sortBySuspicion orders entries most-suspicious first using the
+// extractor's own retention priority, so the CPU budget is spent
+// on the values most likely to matter. Computed once per request
+// over at most a few hundred retained entries.
+func sortBySuspicion(entries []extractedValue) {
+	if len(entries) < 2 {
 		return
 	}
-	switch t := v.(type) {
-	case map[string]any:
-		keys := make([]string, 0, len(t))
-		for k := range t {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			key := k
-			if prefix != "" {
-				key = prefix + "." + k
-			}
-			flattenJSON(key, t[k], out, depth+1)
-		}
-	case []any:
-		for i, item := range t {
-			flattenJSON(fmt.Sprintf("%s[%d]", prefix, i), item, out, depth+1)
-		}
-	case string:
-		*out = append(*out, argPair{key: prefix, value: t})
-	case float64:
-		*out = append(*out, argPair{key: prefix, value: strconv.FormatFloat(t, 'g', -1, 64)})
-	case bool:
-		*out = append(*out, argPair{key: prefix, value: strconv.FormatBool(t)})
+	type scored struct {
+		entry extractedValue
+		score int
 	}
+	pairs := make([]scored, len(entries))
+	for i, e := range entries {
+		pairs[i] = scored{e, args.SuspicionScore(e.key, e.value)}
+	}
+	sort.SliceStable(pairs, func(i, j int) bool {
+		return pairs[i].score > pairs[j].score
+	})
+	for i := range pairs {
+		entries[i] = pairs[i].entry
+	}
+}
+
+// nameEntries derives a *_NAMES collection: one entry per distinct
+// key, in first-seen order.
+func nameEntries(variable string, entries []extractedValue) []extractedValue {
+	seen := map[string]bool{}
+	var out []extractedValue
+	for _, e := range entries {
+		if seen[e.key] {
+			continue
+		}
+		seen[e.key] = true
+		out = append(out, extractedValue{variable: variable, key: e.key, value: e.key})
+		if len(out) >= maxEntries {
+			break
+		}
+	}
+	return out
 }

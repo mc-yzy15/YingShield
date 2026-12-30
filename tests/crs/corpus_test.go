@@ -33,6 +33,13 @@ func TestCorpusRates(t *testing.T) {
 	if rep.FalsePositives != 0 {
 		t.Fatalf("legit corpus must have zero false positives, got %d", rep.FalsePositives)
 	}
+	// Borderline traffic is measured and logged above, never
+	// asserted: stopping some of it is a tuning signal, not a
+	// false-positive failure.
+	if rep.BorderlineTotal != len(crscorpus.BorderlineLegitCorpus()) || rep.BorderlineTotal < 20 {
+		t.Fatalf("borderline corpus not measured: total=%d corpus=%d, want equal and >=20",
+			rep.BorderlineTotal, len(crscorpus.BorderlineLegitCorpus()))
+	}
 }
 
 // fakeModule is a scripted core.Module for pinning Evaluate's
@@ -58,6 +65,7 @@ func fixedModule(name string, d core.Decision) fakeModule {
 // a log/score-only module is scored-only, never caught.
 func TestEvaluateAccounting(t *testing.T) {
 	attack, legit := len(crscorpus.AttackCorpus()), len(crscorpus.LegitCorpus())
+	borderline := len(crscorpus.BorderlineLegitCorpus())
 
 	allow := crscorpus.Evaluate(context.Background(),
 		fixedModule("allow-all", core.Decision{Action: core.ActionAllow}))
@@ -68,6 +76,12 @@ func TestEvaluateAccounting(t *testing.T) {
 	if len(allow.Missed()) != attack || len(allow.Cases) != attack+legit {
 		t.Errorf("allow-all: missed=%d cases=%d, want %d/%d",
 			len(allow.Missed()), len(allow.Cases), attack, attack+legit)
+	}
+	if allow.BorderlineTotal != borderline || allow.BorderlineStopped != 0 ||
+		len(allow.BorderlineCases) != borderline {
+		t.Errorf("allow-all borderline: total=%d stopped=%d cases=%d, want %d/0/%d",
+			allow.BorderlineTotal, allow.BorderlineStopped, len(allow.BorderlineCases),
+			borderline, borderline)
 	}
 
 	block := crscorpus.Evaluate(context.Background(),
@@ -80,6 +94,13 @@ func TestEvaluateAccounting(t *testing.T) {
 		len(block.FalsePositiveCases()) != legit {
 		t.Errorf("block-all: fp=%d/%d rate=%v, want all/1",
 			block.FalsePositives, legit, block.FalsePositiveRate())
+	}
+	// Even block-all must not fold borderline stops into the
+	// false-positive count.
+	if block.BorderlineStopped != borderline || block.BorderlineStopRate() != 1 ||
+		len(block.BorderlineStoppedCases()) != borderline {
+		t.Errorf("block-all borderline: stopped=%d/%d rate=%v, want all/1",
+			block.BorderlineStopped, borderline, block.BorderlineStopRate())
 	}
 
 	scored := crscorpus.Evaluate(context.Background(),
@@ -114,9 +135,9 @@ func TestEvaluateAccounting(t *testing.T) {
 		fakeModule{name: "zero", decide: func(*core.RequestContext) core.Decision {
 			return core.Decision{}
 		}})
-	if invalid.InvalidDecisions != attack+legit {
+	if invalid.InvalidDecisions != attack+legit+borderline {
 		t.Errorf("zero-decision module: invalid=%d, want %d",
-			invalid.InvalidDecisions, attack+legit)
+			invalid.InvalidDecisions, attack+legit+borderline)
 	}
 }
 
@@ -137,6 +158,12 @@ func TestCorpusCopyIsolation(t *testing.T) {
 	corpus[0].Name = "mutated"
 	if got := crscorpus.AttackCorpus()[0].Name; got != orig {
 		t.Fatalf("AttackCorpus not copy-isolated: got %q, want %q", got, orig)
+	}
+	borderline := crscorpus.BorderlineLegitCorpus()
+	orig = borderline[0].Name
+	borderline[0].Name = "mutated"
+	if got := crscorpus.BorderlineLegitCorpus()[0].Name; got != orig {
+		t.Fatalf("BorderlineLegitCorpus not copy-isolated: got %q, want %q", got, orig)
 	}
 }
 

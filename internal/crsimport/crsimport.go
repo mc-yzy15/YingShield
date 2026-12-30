@@ -213,3 +213,43 @@ func convertChild(child, parent *crs.Rule, opts Options) (crsengine.Rule, string
 	}
 	return Convert(&clone, opts)
 }
+
+// MinIncludedRules is the fail-closed floor for an import run: the
+// pinned CRS 4.32.0 tree yields 124 included rules, so a run that
+// includes dramatically fewer means the source tree is empty, the
+// wrong tree, or the filter/converter collapsed — and writing its
+// output would silently gut (or, for an empty tree, null out) the
+// embedded ruleset. It mirrors crsdata.MinRules, which enforces
+// the same floor again at load time; a test keeps the two in sync.
+const MinIncludedRules = 100
+
+// ValidateIncludedRules rejects an import result that must not be
+// written over the embedded ruleset. tools/crs-import must call it
+// after conversion and before writing any output file, so an
+// empty tree fails the import instead of producing a null
+// rules.json. Empty, abnormally small, and structurally corrupt
+// sets (empty or duplicate top-level IDs, non-positive scores)
+// are all errors.
+func ValidateIncludedRules(included []crsengine.Rule) error {
+	if len(included) == 0 {
+		return fmt.Errorf("import produced no rules: source tree is empty or contains no convertible CRS rules; refusing to overwrite the embedded ruleset")
+	}
+	if len(included) < MinIncludedRules {
+		return fmt.Errorf("import produced only %d rules, below the fail-closed floor of %d (pinned CRS tree yields 124); source tree is likely empty, incomplete, or the wrong tree; refusing to overwrite the embedded ruleset",
+			len(included), MinIncludedRules)
+	}
+	seen := make(map[string]bool, len(included))
+	for _, r := range included {
+		if r.ID == "" {
+			return fmt.Errorf("import produced a rule with an empty ID; refusing to overwrite the embedded ruleset")
+		}
+		if seen[r.ID] {
+			return fmt.Errorf("import produced duplicate top-level rule ID %s; refusing to overwrite the embedded ruleset", r.ID)
+		}
+		seen[r.ID] = true
+		if r.Score <= 0 {
+			return fmt.Errorf("import produced rule %s with non-positive score %d; refusing to overwrite the embedded ruleset", r.ID, r.Score)
+		}
+	}
+	return nil
+}

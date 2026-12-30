@@ -5,17 +5,19 @@
 基础部署（构建、配置、拓扑、systemd、面板暴露）见
 [DEPLOYMENT.md](DEPLOYMENT.md)，本文不重复。
 
-> **状态提醒（先读这一段）**：AI 防御的各个组件已经存在于代码库中
-> （`internal/classify`、`internal/endpoint`、`internal/aicheck`、
-> `internal/localmodel`、`internal/cloudmodel`、`internal/modeldl`、
-> `internal/config/ai.go`），但**尚未接线进当前
-> 二进制**：主配置结构体还没有 `ai` 字段、请求流水线里还没有 AI
-> 检查阶段、本地推理引擎尚未接入、模型版本与哈希尚未钉版、云端
-> 通道地址还是占位符。也就是说，**今天部署的 YingShield 实际运行的
-> 是规则引擎 + OWASP CRS 筛选子集 + 行为链评分 + 限流 + PoW 人机
-> 验证，AI 检查还不会对任何请求生效**。本文中标注「接线后」的步骤，
-> 要等对应版本发布说明明确写了 AI 防御已接线才能执行；现在能做的
-> 是按第 3、4 节预留目录、权限与资源。未接线清单见第 10 节。
+> **状态提醒（先读这一段）**：AI 防御已接线进请求流水线
+> （`internal/aidefense` 装配端点清单、请求分类、schema 校验与
+> AI 检查，主配置含 `ai` 字段），但本地真实模型推理仍未对
+> 默认构建生效：推理引擎已通过 **opt-in 构建标签
+> `yingshield_ort`** 接入（cgo + ONNX Runtime，默认构建不含
+> cgo/ONNX），本地模式当前跑明确标注的启发式降级；候选模型
+> 上游快照已钉版，但上游只有 FP32 safetensors、**没有 ONNX
+> 文件**，**模型下载尚未启用**（资源估算：下载约 439 MB、
+> 内存约 700 MB，均为估算、非实测）；云端通道地址仍是占位符。
+> 另外，社区版只分发源码、不提供预编译二进制（商业版为固定
+> 架构预编译单包，细节尚未定案；分支模型与获取方式见
+> [DEPLOYMENT.md](DEPLOYMENT.md) 第 1 节），下文「二进制」均指
+> 你自行编译的产物。未完成清单见第 10 节。
 
 ## 1. 模式总览
 
@@ -38,7 +40,7 @@ AI 防御的设计形态是粗粒度预设（社区版不提供精细调参）�
 - **自带模型只对 Enterprise 档开放洽谈**，其余档位（社区版、Pro、
   Business）不支持，见第 7 节。
 
-## 2. 配置形态（接线后）
+## 2. 配置形态
 
 AI 防御的配置结构已定义在 `internal/config/ai.go`
 （`AIDefenseConfig`），目标形态如下：
@@ -65,18 +67,16 @@ AI 防御的配置结构已定义在 `internal/config/ai.go`
 | `unknown_api_policy` | `challenge` / `score` / `block` | `challenge` | 未知 API 形态请求的处置：人机验证 / 只计分记录放行 / 直接拒绝。观察期用 `score`，见第 9 节 |
 | `cloud_api_key` | 字符串 | 空 | 瀛光 AI 云端模型的 API key，`cloud` 模式必填，见 6.3 |
 
-> ⚠ **当前版本不要把 `ai` 字段写进配置文件。** 主配置结构体尚未
-> 包含该字段，而配置加载会拒绝未知字段——写了会启动失败
-> （`unknown field`）。等接线版本发布后再按上表添加。配置只在启动
-> 时读取一次，不支持热加载，任何 AI 配置变更都需要重启进程
-> （与 [DEPLOYMENT.md](DEPLOYMENT.md) 第 2 节一致）。
+> 配置只在启动时读取一次，不支持热加载，任何 AI 配置变更都
+> 需要重启进程（与 [DEPLOYMENT.md](DEPLOYMENT.md) 第 2 节
+> 一致）。未知字段仍会被拒绝启动。
 
 ## 3. 本地模型：下载目录与权限
 
 ### 3.1 目录约定
 
 当前代码里**还没有默认模型目录**：下载器 `internal/modeldl` 的目标
-目录由调用方传入，配置里也没有模型路径字段（未接线，见第 10 节）。
+目录由调用方传入，配置里也没有模型路径字段（见第 10 节）。
 在接线版本定版之前，建议按下面的约定预留，systemd 部署与
 [DEPLOYMENT.md](DEPLOYMENT.md) 第 5 节的示例对齐：
 
@@ -87,7 +87,7 @@ AI 防御的配置结构已定义在 `internal/config/ai.go`
 | `/var/lib/yingshield/models/qwen2.5-0.5b-instruct-q4.gguf` | 可选小 LLM（`small-llm` 档，候选文件名） | `0640` |
 | 词表文件（如 BERT `vocab.txt`） | 本地分类模型的分词词表，缺失时推理报错 | `0640`，与模型同目录 |
 
-准备命令（接线前预留、接线后同样适用）：
+准备命令：
 
 ```sh
 sudo install -d -m 0750 -o yingshield -g yingshield /var/lib/yingshield/models
@@ -100,7 +100,9 @@ sudo install -d -m 0750 -o yingshield -g yingshield /var/lib/yingshield/models
   写入（首次下载、版本更新）时，在 unit 里加一行
   `ReadWritePaths=/var/lib/yingshield/models`；模型预先放好且不打算
   让进程自己下载时，可以不加，保持只读。
-- **Docker**：仓库 `Dockerfile` 的运行时镜像是非 root 用户
+- **Docker**：仓库 `Dockerfile` 是自建镜像配方（非官方预编译
+  分发、不发布 registry 镜像，见 [DEPLOYMENT.md](DEPLOYMENT.md)
+  第 1 节），其运行时镜像是非 root 用户
   （`65534:65534`）。用卷挂载模型目录时，卷内文件需对该 uid 可读；
   需要进程内下载时还需可写。
 - **下载器自身的权限行为**（`internal/modeldl` 现有实现）：创建目标
@@ -112,15 +114,19 @@ sudo install -d -m 0750 -o yingshield -g yingshield /var/lib/yingshield/models
 
 ### 3.2 下载与校验行为（下载器已实现，接线未完成）
 
-`internal/modeldl` 的下载路径是 fail-closed 设计，接线后行为如下：
+`internal/modeldl` 的下载路径是 fail-closed 设计，行为如下
+（当前下载未启用，见下）：
 
 - **钉版才可下载**：模型规格必须钉死上游版本、文件 URL、SHA256 与
   精确字节数。未钉版的规格默认拒绝下载（`ErrMissingSHA256`），
   除非调用方显式允许未验证下载——生产部署不要用这个逃生口。
-- **当前两个候选模型都还没有钉版**（版本标记为 `unpinned`，
-  SHA256 与大小为空，URL 指向 Hugging Face 仓库页而非具体文件）。
-  因此现在即使手工调用下载器，也会被拒绝；这是刻意的，哈希只能
-  从钉版后的真实文件计算，不许编造。
+- **默认分类模型的上游快照已钉版**（含 FP32
+  `model.safetensors` 的大小与 SHA256），但上游**没有 ONNX
+  文件**，可运行的 ONNX 产物尚未导出/钉版，因此**下载尚未
+  启用**：下载规格仍为 `unpinned`（SHA256 与大小为空），手工
+  调用下载器会被拒绝。这是刻意的——不能把 safetensors 的哈希
+  填进下载规格去下载一个引擎跑不了的产物。`small-llm` 候选
+  尚未钉版。
 - **原子落盘**：先流式写到目标目录内的临时文件、边写边算 SHA256，
   校验（大小 + 哈希）通过后同目录 `rename` 就位。下载中断、哈希
   不符、超限都会删除临时文件，已有模型不受影响，不会出现半个
@@ -151,8 +157,8 @@ sudo install -d -m 0750 -o yingshield -g yingshield /var/lib/yingshield/models
 | 项目 | `classifier`（默认） | `small-llm`（可选） | `cloud` | `off` |
 | --- | --- | --- | --- | --- |
 | 模型 | BERT 级分类模型，约 1.1 亿参数 | Qwen2.5-0.5B GGUF（Q4 量化） | 瀛光 AI 云端模型 | — |
-| **下载体积（预估）** | 约 110 MB（INT8 量化）至约 440 MB（FP32） | 约 300–400 MB | 无本地下载 | 无 |
-| **内存占用（预估）** | 预留约 256 MB–1 GB（含权重 + 推理运行时 + 激活值） | 约 1 GB | 无本地模型内存 | 无 |
+| **下载体积（预估）** | 约 439 MB（估算；已钉版 FP32 safetensors 快照，上游无 ONNX，下载尚未启用） | 约 300–400 MB | 无本地下载 | 无 |
+| **内存占用（预估）** | 约 700 MB（估算，含权重 + 推理运行时 + 激活值） | 约 1 GB | 无本地模型内存 | 无 |
 | **CPU（硬上限）** | **上限 1 核**，无需 GPU | **上限 1 核**，无需 GPU | 无本地推理 CPU | 无 |
 | **单次检查延迟（预估/设计目标）** | 数十毫秒量级（短输入）；长输入可达数百毫秒 | 约 0.5–2 秒，**仅异步**，不在请求路径上同步等待 | 一次网络往返 + 云端推理；本地超时封顶见 8.2 | 无 |
 | 触发范围 | 仅被升级的未知/怪异请求；静态与已知正常流量不经过模型 | 同左，且只做采样/升级后的异步复检 | 同 `classifier` | — |
@@ -175,7 +181,7 @@ sudo install -d -m 0750 -o yingshield -g yingshield /var/lib/yingshield/models
 - 每次调用有超时（默认 3 秒），挂死的模型只会触发降级路径，
   不会挂住请求流水线。
 
-## 5. 本地模式部署步骤（接线后）
+## 5. 本地模式部署步骤
 
 1. 按 3.1 建好模型目录与权限，按第 4 节确认磁盘/内存余量。
 2. 配置 `ai.enabled=true`、`ai.mode="local"`，
@@ -190,9 +196,13 @@ sudo install -d -m 0750 -o yingshield -g yingshield /var/lib/yingshield/models
    模型没真正跑起来，先查模型目录权限、文件完整性与启动日志，
    不要带着这个状态进收紧阶段。
 
-> 当前版本提醒：本地推理引擎尚未接入（默认构建下
-> `localmodel.Provider.Classify` 返回 `ErrEngineUnavailable`，
-> 绝不伪造判定），且模型未钉版。上面第 4、5 步要等接线版本。
+> 当前版本提醒：本地推理引擎已通过 opt-in 构建标签
+> `yingshield_ort` 接入（需 cgo、版本匹配的 ONNX Runtime
+> 共享库与 ONNX 模型文件，自行从源码编译时显式开启）；默认
+> 构建下 `localmodel.Provider.Classify` 返回
+> `ErrEngineUnavailable`，绝不伪造判定，流水线跑明确标注的
+> 启发式降级。候选模型上游无 ONNX、下载未启用（见 3.2），
+> 因此真实模型推理尚不能开箱启用。
 
 ## 6. 云端模式：key 配置
 
@@ -314,12 +324,12 @@ AI 只能加风险，不能减风险：benign 判定只是记录、零分，永�
 - 本地无模型时还有一个**启发式兜底**（`localmodel.HeuristicProvider`）：
   确定性的载荷形态打分，**不是 AI 模型**，每条判定都自带
   `localmodel:heuristic (not an AI model)` 标记。它只能当升级
-  提示，不能单独作为拦截依据；目前同样未接进流水线。
+  提示，不能单独作为拦截依据；它已接进流水线，是默认构建下
+  本地模式的实际提供方。
 - 无论 AI 是否可用，规则引擎、CRS 子集、行为链评分与限流照常
-  工作——AI 是叠加层，不是单点。当前未接线版本实际运行的正是
-  这一层。
+  工作——AI 是叠加层，不是单点。
 
-## 9. 观察期上线步骤（接线后）
+## 9. 观察期上线步骤
 
 不要一上来就挑战/拦截。未知 API 处置与 AI 判定都需要在真实流量上
 先观察误报，再收紧。建议分四阶段，每阶段至少覆盖一个完整业务
@@ -368,28 +378,29 @@ AI 只能加风险，不能减风险：benign 判定只是记录、零分，永�
 - 把 `ai_unavailable` 占比、预算耗尽、挑战量纳入日常巡检；
   模型/规则版本更新后重复阶段 1 的观察，不要直接沿用旧结论。
 
-> 当前版本提醒：观察期流程依赖 AI 阶段接线与面板 AI 统计。
-> 现在能做的是用现有规则/行为链事件做同样的基线观察
-> （[DEPLOYMENT.md](DEPLOYMENT.md) 第 6 节），AI 部分等接线版本。
+> 当前版本提醒：AI 阶段已接线，但本地真实模型未启用（默认
+> 构建为启发式降级），观察期结论只适用于当前提供方；真实
+> 模型启用后须重走观察期。
 
-## 10. 未接线清单（如实标注）
+## 10. 未完成清单（如实标注）
 
-以下每一项都是「组件或设计存在、但当前二进制里不生效」。部署与
-对外沟通时以此表为准，不要把规划说成已交付：
+AI 防御主体已接线；以下每一项是仍未完成的部分。部署与对外
+沟通时以此表为准，不要把规划说成已交付：
 
 | 部件 | 现状 | 证据位置 |
 | --- | --- | --- |
-| AI 配置进主配置 | `AIDefenseConfig` 已定义并有校验/资源摘要，但主 `Config` 结构体无 `ai` 字段，写进配置文件会被未知字段拒绝 | `internal/config/ai.go`、`internal/config/config.go` |
-| AI 检查进请求流水线 | `aicheck` 模块已实现（触发、预算、缓存、超时、fail 模式），但主程序流水线只有规则 + CRS + 行为链 + 限流，未装配 AI 阶段 | `internal/aicheck/`、`cmd/yingshield/main.go` |
-| 请求分类与端点清单 | 模块已实现、未接线：`internal/classify`（`classify.go`/`schema.go`，静态默认放行、未知 API 升级）与 `internal/endpoint`（`endpoint.go`/`openapi.go`/`apishape.go`，OpenAPI 导入 + 流量学习影子 API）均已有实现与测试，但未接线进 `cmd`/pipeline，触发器当前不生效 | `internal/classify/`、`internal/endpoint/` |
-| 本地推理引擎 | 未接入。默认构建下分类直接返回 `ErrEngineUnavailable`；候选引擎需 cgo + 共享库，与当前单静态二进制冲突，须走可选构建标签 | `internal/localmodel/localmodel.go` |
-| 启发式兜底 | 已实现且明确标注非 AI，但未接进流水线 | `internal/localmodel/heuristic.go` |
-| 模型钉版与下载 | 下载器已实现（fail-closed、原子落盘、哈希校验），但两个候选模型均未钉版（无 SHA256/大小/具体文件 URL），默认拒绝下载；也无默认模型目录与配置项 | `internal/modeldl/` |
+| AI 配置进主配置 | ✅ 已接线：主 `Config` 含 `ai` 字段（`AIDefenseConfig`，含校验/资源摘要） | `internal/config/ai.go`、`internal/config/config.go` |
+| AI 检查进请求流水线 | ✅ 已接线：`internal/aidefense` 装配分类/清单/schema/AI 检查进 pipeline（预算、缓存、超时、fail 模式） | `internal/aidefense/`、`internal/aicheck/`、`cmd/yingshield/main.go` |
+| 请求分类与端点清单 | ✅ 已接线：`internal/classify`（静态默认放行、未知 API 升级）与 `internal/endpoint`（OpenAPI 导入 + 流量学习影子 API）经 `aidefense` 生效 | `internal/classify/`、`internal/endpoint/` |
+| pentest post-response | 行为链反馈已实现（proxy post-response hook + `aidefense.PostResponse` tracker，结论作用于后续请求），但主入口尚未接 `WithPostResponse`，当前不生效 | `internal/proxy/postresponse.go`、`internal/aidefense/postresponse.go` |
+| 本地推理引擎 | 已通过 opt-in 构建标签 `yingshield_ort` 接入（cgo + ONNX Runtime 共享库）；默认构建不含 cgo/ONNX，分类返回 `ErrEngineUnavailable` | `internal/localmodel/`（`engine_ort.go` / `engine_none.go`） |
+| 启发式兜底 | 已实现、明确标注非 AI，且为默认构建下本地模式的实际提供方 | `internal/localmodel/heuristic.go`、`internal/aidefense/aidefense.go` |
+| 模型钉版与下载 | 下载器已实现（fail-closed、原子落盘、哈希校验）；默认分类模型上游快照已钉版（FP32 safetensors，含大小/SHA256），但上游无 ONNX 文件、可运行产物未钉版，**下载尚未启用**（估算下载约 439 MB / 内存约 700 MB，非实测） | `internal/modeldl/` |
 | `small-llm` 异步深检 | 仅有候选规格与资源预估，异步执行路径未实现 | `internal/modeldl/candidates.go` |
 | 云端通道 | 客户端已实现（摘要上限、错误分类、拒绝自定义端点），但通道地址是占位符、key 开通渠道未开放、未接进流水线 | `internal/cloudmodel/cloudmodel.go` |
 | Enterprise 自带模型 | 门控代码存在（社区版恒关），商业版模块与洽谈通道未发布 | `internal/cloudmodel/`、`internal/plugin/` |
 | 面板 AI 统计 | `aicheck.Stats` 计数器已定义，面板尚未展示 AI 指标 | `internal/aicheck/`、`internal/panel/` |
-| 资源数字 | 全部为预估，未在目标硬件实测；模型未定版 | 第 4 节 |
+| 资源数字 | 全部为估算（classifier 下载约 439 MB / 内存约 700 MB），未在目标硬件实测 | 第 4 节 |
 
 ## 11. 回滚
 
@@ -415,21 +426,21 @@ CRS、行为链、限流、PoW 全部照常，站点无感知。模型文件留�
 按 [DEPLOYMENT.md](DEPLOYMENT.md) 第 7 节：换回备份的旧二进制 +
 旧配置文件，重启，验证面板 `/healthz`、真实 Host 放行、探测
 路径被拦。注意旧版本不认识新配置字段——回滚二进制时必须同时
-回滚配置文件（例如带 `ai` 字段的配置喂给未接线版本会启动
-失败）。事件缓冲是内存态，重启即清，不影响防护本身；需要留存
+回滚配置文件（例如带新字段的配置喂给旧版本会启动失败）。事件缓冲是内存态，重启即清，不影响防护本身；需要留存
 观察期事件做复盘的，回滚前先从面板 `/api/events` 拉取保存。
 
 ## 12. 常见问题
 
-- **启动报 `unknown field "ai"`**：当前版本未接线，删掉 `ai`
-  字段，等接线版本（第 2、10 节）。
+- **启动报 `unknown field`**：配置里有拼写错误或当前版本
+  不支持的字段（如自填云端端点），删掉或改对（第 2 节）。
 - **事件里全是 `ai_unavailable`**：模型/引擎/通道没真正跑起来。
   本地模式查模型文件是否存在、权限、词表是否齐全；云端模式查
   key 是否有效（401/403）、是否被限流（429）。fail-open 下站点
   不受影响，但 AI 防御等于没开，不要误以为已受保护。
-- **模型下载被拒绝（`ErrMissingSHA256`）**：候选模型尚未钉版，
-  这是刻意的 fail-closed。不要为了绕过而启用未验证下载；
-  等钉版发布，或在受控环境手工放置并自行核对来源哈希。
+- **模型下载被拒绝（`ErrMissingSHA256`）**：上游快照已钉版
+  但只有 FP32 safetensors、没有 ONNX，可运行产物未钉版，
+  下载未启用，这是刻意的 fail-closed。不要为了绕过而启用
+  未验证下载。
 - **云端模式启动报缺 `cloud_api_key`**：`cloud` 模式必填 key，
   且只能是瀛光 AI 下发的 key（6.1、6.3）。
 - **想填第三方云模型的地址/key**：不支持。社区版与 Pro/Business

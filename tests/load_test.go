@@ -298,7 +298,7 @@ func TestConcurrentMixedTraffic(t *testing.T) {
 }
 
 // TestChallengeFlowE2ERehearsal walks the full human-verification
-// loop a real client will take once ALTCHA is integrated:
+// loop a real client takes through the original PoW challenge:
 //
 //  1. scanner-like client without a cookie -> challenged, upstream untouched
 //  2. client solves the challenge and receives the verified cookie

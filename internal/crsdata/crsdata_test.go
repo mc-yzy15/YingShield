@@ -10,15 +10,19 @@ import (
 )
 
 // TestEmbeddedRulesDecode checks the embedded CRS subset decodes and
-// is structurally sane: at least 100 rules, unique top-level IDs, and
-// a positive anomaly score on every rule (chain children included).
+// is structurally sane: exactly the pinned 124 rules, unique
+// top-level IDs, and a positive anomaly score on every rule (chain
+// children included). The exact count is deliberate: regenerating
+// rules.json to a different size must update this test consciously,
+// never drift silently (H4).
 func TestEmbeddedRulesDecode(t *testing.T) {
 	rules, err := crsdata.Rules()
 	if err != nil {
 		t.Fatalf("Rules() error: %v", err)
 	}
-	if len(rules) < 100 {
-		t.Fatalf("embedded CRS subset has %d rules, want >= 100", len(rules))
+	if len(rules) != 124 {
+		t.Fatalf("embedded CRS subset has %d rules, want exactly 124 (pinned CRS %s subset)",
+			len(rules), crsdata.CRSVersion)
 	}
 	t.Logf("embedded CRS subset: %d rules (CRS %s)", len(rules), crsdata.CRSVersion)
 
@@ -81,8 +85,8 @@ func TestEngineBuildsAndScores(t *testing.T) {
 	if engine == nil {
 		t.Fatal("Engine(10) returned nil engine")
 	}
-	if got := engine.Rules(); got < 100 {
-		t.Fatalf("Engine(10) compiled %d rules, want >= 100", got)
+	if got := engine.Rules(); got != 124 {
+		t.Fatalf("Engine(10) compiled %d rules, want exactly 124", got)
 	}
 	t.Logf("Engine(10) compiled %d rules", engine.Rules())
 

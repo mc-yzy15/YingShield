@@ -50,7 +50,8 @@ type Rule struct {
 	BodyContains string
 	// ArgContains must appear in at least one extracted argument
 	// value (CRS ARGS): query parameters, urlencoded/multipart form
-	// fields, or JSON values. See args.go.
+	// fields, multipart file names, or JSON keys and values.
+	// See args.go.
 	ArgContains string
 
 	// HeaderName selects a request header (canonicalised at load);
@@ -59,6 +60,56 @@ type Rule struct {
 	HeaderName     string
 	HeaderContains string
 }
+
+// Scores for bodies the engine cannot fully see. One blindness
+// fact is scored by exactly one layer (review High1 — the three
+// layers used to stack: proxy 40 + rules 15/20 + args via CRS
+// x10, challenging legitimate large or compressed bodies):
+//
+//   - Encoding opacity and gzip partial inspection are owned by
+//     the proxy, which decompresses single-gzip bodies and scores
+//     what it cannot fully inspect (40), marking rc.Headers
+//     X-YingShield-Body-Opaque. When that marker (or the proxy's
+//     scored decision) is present, Inspect adds nothing for the
+//     same truncation/encoding.
+//   - A fully decompressed gzip body is marked
+//     X-YingShield-Body-Inspected: rc.Body is complete plaintext,
+//     so the Content-Encoding header alone must not score.
+//   - Plain truncation past the inspection prefix is owned here
+//     (ScoreBodyTruncated); args report the reason but score 0
+//     for it, and cap their remaining extraction-damage score so
+//     the pipeline total for a benign >64 KiB body stays <= 20,
+//     far below the standard challenge threshold of 60.
+//
+// ScoreOpaqueBodyEncoding therefore only fires when no proxy
+// handled the body (standalone engine, body inspection disabled):
+// a payload can hide inside an encoding no rule can see through.
+// Both scores are log-level only, never a block/challenge on
+// their own: large uploads and compressed bodies both have
+// legitimate uses, and the score feeds behaviour-chain
+// accumulation, not punishment.
+const (
+	// ScoreBodyTruncated is added when the inspected body is a
+	// truncated prefix of what the backend will receive. With
+	// the args cap for truncated bodies (1 CRS point = 10
+	// pipeline points) the total stays <= 20.
+	ScoreBodyTruncated = 10
+	// ScoreOpaqueBodyEncoding is added when a non-identity
+	// Content-Encoding (gzip, br, zstd, ...) makes the body
+	// opaque to body/argument rules and the proxy has not
+	// already scored (or fully decoded) it. It outranks
+	// truncation: none of the body was inspectable, not just
+	// the tail.
+	ScoreOpaqueBodyEncoding = 20
+)
+
+// Rule IDs reported when opaque-body scoring is the only signal.
+// They are not entries in DefaultRules: no pattern matches them,
+// Inspect synthesises the decision from request metadata.
+const (
+	ruleIDBodyTruncated      = "YS-R-090"
+	ruleIDOpaqueBodyEncoding = "YS-R-091"
+)
 
 // Engine is a core.Module evaluating a fixed rule set. It is safe for
 // concurrent use: rules are normalised once in New and never mutated.
@@ -163,21 +214,118 @@ func (e *Engine) Inspect(_ context.Context, rc *core.RequestContext) core.Decisi
 			best = r
 		}
 	}
+
+	// Opaque-body scoring (see ScoreBodyTruncated): only when some
+	// rule actually inspects the body/arguments — an engine with no
+	// body rules is not blinded by a body it never claimed to read —
+	// and only for blindness no other layer has scored: if the
+	// proxy already scored this body opaque, truncation and
+	// encoding are its fact, not ours again.
+	opaqueScore, opaqueID, opaqueReason := 0, "", ""
+	if (e.needBody || e.needArgs) && !proxyScoredBodyOpaque(rc) {
+		if rc.BodyTruncated {
+			opaqueScore += ScoreBodyTruncated
+			opaqueID = ruleIDBodyTruncated
+			opaqueReason = "request body truncated at inspection limit"
+		}
+		if (len(rc.Body) > 0 || rc.BodyTruncated) && hasOpaqueContentEncoding(rc) &&
+			!proxyFullyInspectedBody(rc) {
+			opaqueScore += ScoreOpaqueBodyEncoding
+			if opaqueID != "" {
+				opaqueID += "+" + ruleIDOpaqueBodyEncoding
+				opaqueReason += "; "
+			} else {
+				opaqueID = ruleIDOpaqueBodyEncoding
+			}
+			opaqueReason += "request body opaque under Content-Encoding"
+		}
+	}
+
 	if best == nil {
-		return allow
+		if opaqueScore == 0 {
+			return allow
+		}
+		return core.Decision{
+			Action: core.ActionLog,
+			Module: e.Name(),
+			RuleID: opaqueID,
+			Reason: opaqueReason,
+			Score:  opaqueScore,
+		}
 	}
 
 	reason := best.Name
 	if reason == "" {
 		reason = best.ID
 	}
+	if opaqueScore > 0 {
+		// The matched rule keeps the action and attribution; the
+		// blindness adds to its score so accumulation downstream
+		// sees the full picture.
+		reason += " (" + opaqueReason + ")"
+	}
 	return core.Decision{
 		Action: best.Action,
 		Module: e.Name(),
 		RuleID: best.ID,
 		Reason: reason,
-		Score:  best.Score,
+		Score:  best.Score + opaqueScore,
 	}
+}
+
+// Proxy body-inspection markers (written only by the proxy, which
+// strips client-supplied copies; see internal/proxy). They are the
+// cross-layer contract that keeps one blindness fact scored once.
+const (
+	bodyOpaqueHeader    = "X-YingShield-Body-Opaque"
+	bodyInspectedHeader = "X-YingShield-Body-Inspected"
+)
+
+// proxyScoredBodyOpaque reports whether the proxy already scored
+// this body as not fully inspectable — via its marker header or
+// the scored decision it seeds on rc before the pipeline runs.
+func proxyScoredBodyOpaque(rc *core.RequestContext) bool {
+	if rc.Headers != nil && rc.Headers.Get(bodyOpaqueHeader) != "" {
+		return true
+	}
+	for _, d := range rc.Decisions {
+		if d.Module == "proxy" && d.Score > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// proxyFullyInspectedBody reports whether the proxy fully
+// decompressed the body, so rc.Body is complete plaintext and the
+// Content-Encoding header describes the wire, not blindness.
+func proxyFullyInspectedBody(rc *core.RequestContext) bool {
+	return rc.Headers != nil && rc.Headers.Get(bodyInspectedHeader) != ""
+}
+
+// hasOpaqueContentEncoding reports whether the request declares a
+// Content-Encoding other than identity. Encodings stack
+// ("gzip, br") and parameters are not standard here, but a token
+// comparison after trimming keeps "identity" (and an absent header)
+// transparent and everything else — known codecs and unknown
+// tokens alike — opaque: an encoding this engine cannot name is
+// certainly one it cannot see through.
+func hasOpaqueContentEncoding(rc *core.RequestContext) bool {
+	if rc.Headers == nil {
+		return false
+	}
+	for _, v := range rc.Headers.Values("Content-Encoding") {
+		for _, token := range strings.Split(v, ",") {
+			token = strings.TrimSpace(strings.ToLower(token))
+			if i := strings.IndexByte(token, ';'); i >= 0 {
+				token = strings.TrimSpace(token[:i])
+			}
+			if token != "" && token != "identity" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // matches reports whether every non-empty condition on r holds.

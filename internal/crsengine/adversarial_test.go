@@ -161,9 +161,9 @@ func TestAdversarialOversizedBodyBounded(t *testing.T) {
 	}
 }
 
-// A form body with one giant value: argument values are truncated,
-// later arguments are still parsed (linear scan of the body the proxy
-// already buffered), and recorded matches stay small.
+// A form body with one giant value: the value is window-truncated
+// (and the truncation scored, +2), later arguments are still
+// parsed, and recorded matches stay small.
 func TestAdversarialGiantFormValueBounded(t *testing.T) {
 	e := mustEngine(t, []Rule{
 		advRule("x", "ARGS_POST", "contains", "a", 1),
@@ -174,8 +174,10 @@ func TestAdversarialGiantFormValueBounded(t *testing.T) {
 	r.Query = ""
 	r.Body = []byte("x=" + strings.Repeat("a", 1<<20) + "&y=evil")
 	res := advEvalWithin(t, e, r, 5*time.Second)
-	if res.Score != 6 {
-		t.Fatalf("score=%d matched=%v, want both rules", res.Score, res.MatchedRules)
+	if res.Score != 8 || res.TruncationScore != 2 ||
+		!strings.Contains(res.TruncationReasons, "value-bytes") {
+		t.Fatalf("score=%d truncation=%d (%s) matched=%v, want both rules + truncation 2",
+			res.Score, res.TruncationScore, res.TruncationReasons, res.MatchedRules)
 	}
 	for _, m := range res.Matches {
 		if len(m.Value) > matchValueBytes {
@@ -184,9 +186,10 @@ func TestAdversarialGiantFormValueBounded(t *testing.T) {
 	}
 }
 
-// Parameter flood: extraction caps entries, per-rule values cap at
-// maxValuesPerRule, recorded matches cap at maxMatches, and the rule
-// still scores exactly once.
+// Parameter flood: extraction caps retained entries, per-rule
+// values cap at maxValuesPerRule, recorded matches cap, the rule
+// scores exactly once, and the dropped filler is scored as
+// truncation (arg-count 3 + dropped-volume 3) instead of vanishing.
 func TestAdversarialParameterFloodBounded(t *testing.T) {
 	var b strings.Builder
 	for i := 0; i < 20000; i++ {
@@ -206,16 +209,20 @@ func TestAdversarialParameterFloodBounded(t *testing.T) {
 
 	e := mustEngine(t, []Rule{advRule("flood", "ARGS", "contains", "evil", 5)})
 	res := advEvalWithin(t, e, r, 5*time.Second)
-	if res.Score != 5 || len(res.MatchedRules) != 1 {
-		t.Fatalf("score=%d matched=%v, want once", res.Score, res.MatchedRules)
+	if res.Score != 9 || res.TruncationScore != 4 ||
+		len(res.MatchedRules) != 2 || res.MatchedRules[0] != "flood" ||
+		res.MatchedRules[1] != TruncationRuleID {
+		t.Fatalf("score=%d truncation=%d matched=%v, want rule once + truncation 4 (args.MaxScore cap)",
+			res.Score, res.TruncationScore, res.MatchedRules)
 	}
 	if len(res.Matches) > maxMatches {
 		t.Fatalf("matches=%d > cap %d", len(res.Matches), maxMatches)
 	}
 }
 
-// Header flood: collection capped, count reflects the cap, matches
-// capped.
+// Header flood: collection capped (least suspicious dropped),
+// count reflects the cap, matches capped, and the truncation is
+// scored — the dropped tail was not inspected.
 func TestAdversarialHeaderFloodBounded(t *testing.T) {
 	r := rc()
 	r.Headers = http.Header{}
@@ -228,9 +235,14 @@ func TestAdversarialHeaderFloodBounded(t *testing.T) {
 			Operator: Operator{Type: "eq", Argument: fmt.Sprint(maxEntries)}, Score: 2},
 	})
 	res := advEvalWithin(t, e, r, 5*time.Second)
-	if res.Score != 7 {
-		t.Fatalf("score=%d matched=%v, want header rule + capped count %d",
-			res.Score, res.MatchedRules, maxEntries)
+	if res.Score != 7+headerTruncationScore {
+		t.Fatalf("score=%d matched=%v, want header rule + capped count %d + header truncation %d",
+			res.Score, res.MatchedRules, maxEntries, headerTruncationScore)
+	}
+	if res.TruncationScore != headerTruncationScore ||
+		!strings.Contains(res.TruncationReasons, "header-count") {
+		t.Fatalf("truncation=%d (%s), want header-count %d",
+			res.TruncationScore, res.TruncationReasons, headerTruncationScore)
 	}
 	if len(res.Matches) > maxMatches {
 		t.Fatalf("matches=%d > cap %d", len(res.Matches), maxMatches)
@@ -257,9 +269,10 @@ func TestAdversarialMatchCapDoesNotStopScoring(t *testing.T) {
 	}
 }
 
-// Hostile JSON bodies: huge arrays cap like parameters; absurd nesting
-// depth is rejected by the decoder and yields no ARGS_POST (the raw
-// REQUEST_BODY is still inspectable), without crashing.
+// Hostile JSON bodies: huge arrays cap like parameters (truncation
+// scored); absurd nesting depth yields no ARGS_POST leaves but the
+// raw REQUEST_BODY is still inspectable and the depth/parse damage
+// is scored, without crashing.
 func TestAdversarialHostileJSONBody(t *testing.T) {
 	e := mustEngine(t, []Rule{
 		advRule("args", "ARGS_POST", "contains", "evil", 5),
@@ -271,14 +284,17 @@ func TestAdversarialHostileJSONBody(t *testing.T) {
 
 	r.Body = []byte(`["` + strings.Repeat(`evil","`, 20000) + `evil"]`)
 	res := advEvalWithin(t, e, r, 5*time.Second)
-	if res.Score != 5 || len(res.Matches) > maxMatches {
-		t.Fatalf("huge JSON array: score=%d matches=%d", res.Score, len(res.Matches))
+	if res.Score != 9 || res.TruncationScore != 4 || len(res.Matches) > maxMatches {
+		t.Fatalf("huge JSON array: score=%d truncation=%d matches=%d",
+			res.Score, res.TruncationScore, len(res.Matches))
 	}
 
 	r.Body = []byte(strings.Repeat("[", 50000))
 	res = advEvalWithin(t, e, r, 5*time.Second)
-	if res.Score != 1 || len(res.MatchedRules) != 1 || res.MatchedRules[0] != "raw" {
-		t.Fatalf("deep JSON: score=%d matched=%v, want raw body only", res.Score, res.MatchedRules)
+	if res.TruncationScore == 0 || len(res.MatchedRules) != 2 ||
+		res.MatchedRules[0] != "raw" || res.MatchedRules[1] != TruncationRuleID {
+		t.Fatalf("deep JSON: score=%d truncation=%d (%s) matched=%v, want raw + truncation",
+			res.Score, res.TruncationScore, res.TruncationReasons, res.MatchedRules)
 	}
 }
 
@@ -505,7 +521,9 @@ func TestAdversarialCountVariables(t *testing.T) {
 		}
 	}
 
-	// Count is capped by extraction: 5000 parameters count as maxEntries.
+	// Count reflects the retained set: 5000 parameters retain the
+	// args.MaxArgs (512) most suspicious; the dropped remainder is
+	// scored as truncation (arg-count 3 + dropped-volume 3).
 	var b strings.Builder
 	for i := 0; i < 5000; i++ {
 		fmt.Fprintf(&b, "p%d=v&", i)
@@ -513,9 +531,10 @@ func TestAdversarialCountVariables(t *testing.T) {
 	flood := rc()
 	flood.Query = b.String()
 	flood.Body = nil
-	e := mustEngine(t, []Rule{countRule("c", Variable{Name: "ARGS_GET"}, "eq", fmt.Sprint(maxEntries))})
-	if res := e.Evaluate(flood); res.Score != 5 {
-		t.Fatalf("capped count: score=%d, want count==%d", res.Score, maxEntries)
+	e := mustEngine(t, []Rule{countRule("c", Variable{Name: "ARGS_GET"}, "eq", "512")})
+	if res := e.Evaluate(flood); res.Score != 9 || res.TruncationScore != 4 {
+		t.Fatalf("capped count: score=%d truncation=%d matched=%v, want count==512 + truncation 4 (args.MaxScore cap)",
+			res.Score, res.TruncationScore, res.MatchedRules)
 	}
 }
 
@@ -637,9 +656,11 @@ func TestAdversarialChainDeepNesting(t *testing.T) {
 
 // --- pm phrases ---------------------------------------------------------------
 
-// pm is substring (Aho-Corasick-style in ModSecurity), NOT word-boundary:
-// "cat" matches inside "concatenate". Matching is case-sensitive unless
-// a transform folds case first.
+// pm is substring (Aho-Corasick in ModSecurity), NOT word-boundary:
+// "cat" matches inside "concatenate". Matching is case-insensitive,
+// as ModSecurity @pm is: CRS pm rules carry no t:lowercase, so a
+// case-sensitive implementation missed uppercase payloads outright
+// (H3) and left uppercase phrases permanently dead.
 func TestAdversarialPmSubstringSemantics(t *testing.T) {
 	e := mustEngine(t, []Rule{advRule("pm", "ARGS", "pm", "cat dog", 5)})
 	r := rc()
@@ -649,8 +670,12 @@ func TestAdversarialPmSubstringSemantics(t *testing.T) {
 		t.Fatalf("pm substring: score=%d, want 5", res.Score)
 	}
 	r.Query = "q=CAT"
-	if res := e.Evaluate(r); res.Score != 0 {
-		t.Fatalf("pm case-sensitive: score=%d, want 0", res.Score)
+	if res := e.Evaluate(r); res.Score != 5 {
+		t.Fatalf("pm case-insensitive: score=%d, want 5", res.Score)
+	}
+	r.Query = "q=HotDOG"
+	if res := e.Evaluate(r); res.Score != 5 {
+		t.Fatalf("pm mixed-case value: score=%d, want 5", res.Score)
 	}
 	r.Query = "q=hotdog"
 	if res := e.Evaluate(r); res.Score != 5 {

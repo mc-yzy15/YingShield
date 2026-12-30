@@ -1,15 +1,27 @@
 # YingShield 部署指南
 
 本文只描述当前代码（v0.1 骨架）已经实现的行为。尚未实现的能力
-（TLS/ACME、面板登录鉴权、事件持久化、配置热加载、指标导出等）
+（TLS/ACME、事件持久化、配置热加载、指标导出等）
 会明确标注为「未实现」，不要按本文之外的假设部署。
 
 > 状态提醒：项目仍处于早期开发阶段，尚不适合直接承载生产流量。
 > 先在测试环境或观察场景验证，再决定是否上线。
 
-## 1. 构建
+## 1. 从源码构建安装
 
-需要 Go 1.27（见 `go.mod`）。项目只用标准库，无第三方依赖。
+**社区版不提供预编译二进制。** 社区版只分发源码：下载源码、
+自行编译、自行安装产物。（商业版为固定架构预编译单包，单个
+系统包，架构/格式细节尚未定案，不在本文范围。）需要与
+`go.mod` 匹配的 Go 工具链（当前为 Go 1.27，如有变动以
+`go.mod` 为准）。默认构建只用标准库，无第三方依赖。
+
+分支模型：**主线分支**承载大版本与 hotfix（直接并入），正常
+部署从主线取源码；**开发分支**承载 beta / 测试版，试用时
+检出其源码同样自行编译，不要当唯一防线。
+
+CI 在每次 push/PR 时构建并验证源码（gofmt、vet、测试、race
+检测与编译检查）。如有 release 产物，它是主线 release 的
+编译产物；其具体形式与提供方式尚未定案，本文不作承诺。
 
 ```sh
 git clone https://github.com/mc-yzy15/YingShield.git
@@ -24,12 +36,17 @@ make build          # 产物 bin/yingshield，静态二进制（CGO_ENABLED=0）
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/yingshield ./cmd/yingshield
 ```
 
-发布构建可用 `-ldflags "-X main.version=<版本号>"` 注入版本号，
+自行构建时可用 `-ldflags "-X main.version=<版本号>"` 注入版本号，
 `-version` 输出和面板页脚会显示该版本；不注入时为 `0.1.0-dev`。
 
 仓库根目录也有 `Dockerfile`（多阶段构建，运行时为 scratch 镜像、
-非 root 用户 `65534:65534`）。注意：该镜像尚未在 CI 中实际构建验证，
-使用前请自行 `docker build` 确认。
+非 root 用户 `65534:65534`）。这是**自建镜像的配方，不是官方
+预编译分发**：不发布任何 registry 镜像，请自行构建并为自己
+构建的镜像负责：
+
+```sh
+docker build -t yingshield:local .
+```
 
 ## 2. 配置
 
@@ -148,16 +165,20 @@ IP 规则和限流。
 
 ## 4. 管理面板暴露警告
 
-面板（`panel_listen`）当前**没有任何登录鉴权**，任何能连上该
-端口的人都能看到统计、最近事件（IP、路径、裁决原因）和致谢页。
-因此：
+面板（`panel_listen`）的鉴权是可选的 `panel_token` 令牌
+（`Authorization: Bearer <token>` 或
+`X-YingShield-Panel-Token`，`/healthz` 除外）。**未设置
+`panel_token` 时没有任何登录鉴权**，任何能连上该端口的人都能
+看到统计、最近事件（IP、路径、裁决原因）和致谢页。因此：
 
 - 保持默认的 `127.0.0.1:8081` 回环绑定，通过 SSH 隧道访问：
   `ssh -L 8081:127.0.0.1:8081 <server>`，然后打开
   `http://127.0.0.1:8081/`。
-- 不要把 `panel_listen` 改成 `0.0.0.0:...` 直接暴露公网。
-  确需远程访问时，放在带鉴权的反向代理或 VPN/内网之后，
-  并用防火墙限制来源。
+- 把 `panel_listen` 改到非回环地址前必须设置 `panel_token`；
+  即便设了令牌，也不要直接暴露公网——放在带鉴权的反向代理或
+  VPN/内网之后，并用防火墙限制来源。面板前端按 Apple HIG
+  （Apple Design）设计，为独立文件（`internal/panel/web/` 的
+  HTML/CSS/JS，经 `go:embed` 嵌入你自行编译的产物）。
 - 面板路由：`/` 仪表盘、`/api/stats` 统计 JSON、
   `/api/events?limit=N` 事件 JSON、`/credits` 开源致谢、
   `/healthz` 健康检查。
@@ -223,17 +244,19 @@ sudo systemctl enable --now yingshield
 
 ## 7. 升级与回滚
 
-当前没有自动更新机制，升级就是换二进制：
+社区版没有自动更新机制，也没有预编译二进制可下载；升级就是
+拉主线新源码、重新编译、替换你自己构建的产物：
 
-1. 在构建机拉新代码，`make build`，`./bin/yingshield -version`
-   确认版本；
-2. 备份当前二进制和配置文件
+1. 在构建机拉主线新源码，`make build`（Go 版本以 `go.mod` 为准），
+   `./bin/yingshield -version` 确认版本；
+2. 备份当前自建二进制和配置文件
    （如 `cp /usr/local/bin/yingshield /usr/local/bin/yingshield.prev`）；
 3. 替换二进制，`sudo systemctl restart yingshield`；
 4. 验证：`journalctl -u yingshield` 无报错、面板 `/healthz`
    正常、用真实 Host 请求确认放行、`.env` 之类探测路径被拦。
 
-回滚：把备份的旧二进制换回并重启即可。配置文件是纯 JSON、
+回滚：把备份的旧自建二进制换回并重启即可（或检出旧源码
+重新编译）。配置文件是纯 JSON、
 无状态迁移；但注意新版本可能新增必填校验，升级前先看
 变更说明。只要 `challenge_secret` 不变，已验证 cookie 在
 升级/回滚后继续有效；事件缓冲是内存态，重启即清，不影响

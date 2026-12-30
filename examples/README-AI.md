@@ -58,7 +58,6 @@ commercial-edition features. Added to an otherwise ordinary config
   "listen": ":8080",
   "panel_listen": "127.0.0.1:8081",
   "level": "medium",
-  "challenge_secret": "replace-with-a-long-random-secret",
   "ai_defense": {
     "enabled": true,
     "mode": "local",

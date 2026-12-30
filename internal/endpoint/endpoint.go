@@ -11,8 +11,9 @@
 //   - SourceLearned: promoted from observed traffic once an
 //     API-shaped request pattern has been seen LearnThreshold
 //     times AND carries multi-source evidence (see Observe: at
-//     least two distinct client IPs, and either three or more
-//     distinct IPs or an observation span of at least ten
+//     least two distinct sources (IPv4 address or IPv6 /64;
+//     aliases/rotation/garbage collapse to one), and either
+//     three or more distinct sources or an observation span of at least ten
 //     minutes). A single source can never promote a pattern, no
 //     matter how often or how long it probes — otherwise an
 //     automated prober could mint its own "known endpoint" pass
@@ -47,6 +48,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"net/url"
 	"path"
 	"sort"
@@ -156,7 +159,7 @@ type Endpoint struct {
 // Candidate is a shadow-API pattern: an API-shaped (method,
 // normalized path template) seen in traffic but not yet carrying
 // enough evidence to promote to a learned endpoint. Sources is
-// the number of distinct client IPs observed (capped, see
+// the number of distinct sources observed (capped, see
 // Observe); a candidate stuck at Sources == 1 is exactly what a
 // single prober looks like.
 type Candidate struct {
@@ -263,8 +266,8 @@ type paramStat struct {
 }
 
 // Promotion evidence bar (see Observe). Promotion requires at
-// least minPromoteSources distinct client IPs, and either
-// fastPromoteSources distinct IPs or an observation span of at
+// least minPromoteSources distinct sources, and either
+// fastPromoteSources distinct sources or an observation span of at
 // least minPromoteSpan. Distinct IPs are only tracked up to
 // maxTrackedSources per candidate — enough to clear the bar,
 // never enough to bloat memory.
@@ -278,7 +281,7 @@ const (
 // candidate is the internal form of Candidate plus learning state.
 type candidate struct {
 	cand       Candidate
-	sources    map[string]struct{} // distinct ClientIPs, capped
+	sources    map[string]struct{} // distinct sourceKeys, capped
 	paramStats map[string]*paramStat
 	ctypes     map[string]bool
 	lruElem    *list.Element
@@ -620,12 +623,18 @@ func (r *Registry) Observe(rc *core.RequestContext) (promoted bool) {
 
 // ObserveWithStatus records one request and its upstream response
 // status for traffic learning. Only API-shaped requests
-// (IsAPIShaped) are recorded; anything else is ignored. A 404 or
-// 403 response is never a learning sample — the endpoint does not
-// exist or refused the caller, so counting it would let a prober
-// teach the registry its own target list — and is ignored
+// (IsAPIShaped) are recorded; anything else is ignored. A 404,
+// 403, 405 or 410 response is never a learning sample — the
+// endpoint does not exist, refused the caller, does not
+// implement this method, or is gone, so counting it would let a
+// prober teach the registry its own target list — and is ignored
 // entirely (status 0 means unknown and does count; the
-// multi-source bar below still applies).
+// multi-source bar below still applies). Disguise/sensitive
+// shapes (hasDisguiseShape: /.env.css, /shell.php.png,
+// /credentials.json) and static-extension tails
+// (/api/admin/delete.css) are likewise never learned, however
+// many sources repeat them: shaped means escalate, not
+// inventory, and a costume must not mint a known endpoint.
 //
 // If the request already matches a known endpoint, that endpoint's
 // observation counter is bumped (and, for learned endpoints, its
@@ -635,10 +644,12 @@ func (r *Registry) Observe(rc *core.RequestContext) (promoted bool) {
 // true) only when ALL of the following hold:
 //
 //   - at least LearnThreshold observations;
-//   - at least two distinct client IPs (rc.ClientIP; an empty IP
-//     is one shared "unknown" source) — a single source NEVER
-//     promotes, however often or however long it probes;
-//   - and either three or more distinct client IPs, or an
+//   - at least two distinct sources (see sourceKey: a distinct
+//     IPv4 address or IPv6 /64; address aliases, IPv6 rotation
+//     inside one /64, and empty/unparseable ClientIP values all
+//     collapse to one source) — a single source NEVER promotes,
+//     however often or however long it probes;
+//   - and either three or more distinct sources, or an
 //     observation span (first to last) of at least ten minutes.
 //
 // So a lone automated prober repeating POST /api/admin/delete
@@ -650,7 +661,7 @@ func (r *Registry) Observe(rc *core.RequestContext) (promoted bool) {
 // simply stays a candidate and promotion is retried on the next
 // observation. ObserveWithStatus never retains rc.
 func (r *Registry) ObserveWithStatus(rc *core.RequestContext, status int) (promoted bool) {
-	if status == 404 || status == 403 {
+	if status == 404 || status == 403 || status == 405 || status == 410 {
 		return false
 	}
 	if rc == nil || rc.Path == "" || len(rc.Path) > maxLearnPathLen {
@@ -701,6 +712,23 @@ func (r *Registry) ObserveWithStatus(rc *core.RequestContext, status int) (promo
 		return false
 	}
 
+	// Never learn a disguise/sensitive shape or a static-costume
+	// tail into the inventory, however many sources repeat it:
+	// multi-source repetition of /.env.css or
+	// /api/admin/delete.css is a scanner fleet, not an endpoint
+	// discovery. (A manually/OpenAPI-declared endpoint with such
+	// a path still bumps above; only learning is refused.)
+	// Semicolon/colon/control segment tricks are refused for the
+	// same reason: the template would encode the costume.
+	if hasDisguiseShape(segs) || hasStaticExtension(segs) {
+		return false
+	}
+	for _, s := range segs {
+		if strings.ContainsAny(s, ";:") || hasControlByte(s) {
+			return false
+		}
+	}
+
 	template := NormalizePath(clean)
 	key := keyOf(method, template)
 	c := r.candidates[key]
@@ -721,11 +749,11 @@ func (r *Registry) ObserveWithStatus(rc *core.RequestContext, status int) (promo
 	}
 	c.cand.Count++
 	c.cand.LastSeen = now
-	// Track distinct sources for the promotion bar. An empty
-	// ClientIP is a single shared "unknown" source, so traffic
-	// without client identity can never look multi-source.
+	// Track distinct sources for the promotion bar, keyed by
+	// sourceKey so one host cannot look multi-source through
+	// address aliases or IPv6 rotation.
 	if len(c.sources) < maxTrackedSources {
-		c.sources[rc.ClientIP] = struct{}{}
+		c.sources[sourceKey(rc.ClientIP)] = struct{}{}
 	}
 	c.cand.Sources = len(c.sources)
 	mergeParamStats(c.paramStats, params)
@@ -763,13 +791,82 @@ func (r *Registry) ObserveWithStatus(rc *core.RequestContext, status int) (promo
 	return true
 }
 
+// sourceKey canonicalises a ClientIP into the identity the
+// promotion bar counts. The raw string must never be the key:
+// "::1", "0:0:0:0:0:0:0:1", "::ffff:192.0.2.1" and "192.0.2.1"
+// are one host wearing four spellings, an IPv6 /64 can rotate
+// through unlimited addresses, and a garbage string (spoofed
+// forwarding header, port suffix, bracket form) is not an
+// identity at all. So: IPv4 counts per address, IPv6 per /64
+// (the usual per-subscriber allocation; rotation inside it is
+// one source), v4-mapped forms unmap to the IPv4 address, zones
+// are dropped, and empty/unparseable values collapse to the one
+// shared "unknown" source — traffic without a real client
+// identity can never look multi-source.
+func sourceKey(clientIP string) string {
+	ip := strings.TrimSpace(clientIP)
+	if ip == "" {
+		return ""
+	}
+	if addr, err := netip.ParseAddr(ip); err == nil {
+		return addrSourceKey(addr)
+	}
+	if host, _, err := net.SplitHostPort(ip); err == nil {
+		if addr, err := netip.ParseAddr(host); err == nil {
+			return addrSourceKey(addr)
+		}
+	}
+	if strings.HasPrefix(ip, "[") && strings.HasSuffix(ip, "]") {
+		if addr, err := netip.ParseAddr(ip[1 : len(ip)-1]); err == nil {
+			return addrSourceKey(addr)
+		}
+	}
+	return ""
+}
+
+func addrSourceKey(addr netip.Addr) string {
+	addr = addr.Unmap().WithZone("")
+	if addr.Is4() {
+		return addr.String()
+	}
+	return netip.PrefixFrom(addr, 64).Masked().String()
+}
+
+func hasControlByte(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// evictCandidateLocked drops one shadow candidate to make room.
+// A plain LRU eviction lets a single-source flood of unique
+// paths evict a near-promotion multi-source candidate — the
+// exact evidence the bar exists to collect — so the scan from
+// the LRU end prefers the first weak candidate (fewer than
+// minPromoteSources sources: one prober's noise) within a
+// bounded window, and only evicts the LRU head when the window
+// holds nothing weak. The window bound keeps a flood from
+// forcing an O(cap) scan per insertion.
 func (r *Registry) evictCandidateLocked() {
 	front := r.candLRU.Front()
 	if front == nil {
 		return
 	}
-	c := front.Value.(*candidate)
-	r.candLRU.Remove(front)
+	target := front
+	const scanWindow = 64
+	n := 0
+	for e := front; e != nil && n < scanWindow; e = e.Next() {
+		n++
+		if len(e.Value.(*candidate).sources) < minPromoteSources {
+			target = e
+			break
+		}
+	}
+	c := target.Value.(*candidate)
+	r.candLRU.Remove(target)
 	delete(r.candidates, keyOf(c.cand.Method, c.cand.Path))
 	r.evicted++
 }

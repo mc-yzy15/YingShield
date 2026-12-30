@@ -36,6 +36,16 @@ page.
   不得用 OWASP/CRS 商标为瀛盾背书。当前内置规则集基于
   CRS 4.32.0（2026-12-22 发布）；每次更新内置规则集时，
   须在此与发布说明中重新记录所导入的 CRS 确切版本。
+- 许可证全文位置：源码树 `third_party/crs/LICENSE` 与
+  `internal/crsdata/LICENSE.crs`；release tarball 内为
+  `Apache-2.0.txt`，同包还有瀛盾自身的 AGPL-3.0 `LICENSE`
+  与 `THIRD_PARTY_NOTICES.md`；Docker 镜像内
+  `/usr/local/share/doc/yingshield/` 下的 `Apache-2.0.txt`，
+  同目录还有瀛盾自身的 AGPL-3.0 `LICENSE`、
+  `THIRD_PARTY_NOTICES.md` 与本文件 `CREDITS.md`。
+- NOTICE 核查：所抓取的 CRS 4.32.0 上游包不含 NOTICE 文件
+  （2026-12-30 核查），当前无上游 NOTICE 内容可复现；每次
+  升级 CRS 时须重新核查，若出现 NOTICE 须在此与镜像中复现。
 
 ## 设计参照 / Design reference
 
@@ -70,6 +80,76 @@ page.
 - 参照点：全站工作量证明挑战页机制（SHA-256 挑战、
   解题后签名 cookie），用于抵御 AI 爬虫。瀛盾不使用
   Anubis 的品牌与吉祥物形象。
+
+## 已整合（仅 opt-in 构建标签）/ Used (opt-in build tag only)
+
+### 推理引擎：onnxruntime_go + ONNX Runtime
+
+- 作者 / 组织：yalue（Nathan Otterness，Go 绑定）；
+  Microsoft（ONNX Runtime）
+- 仓库：https://github.com/yalue/onnxruntime_go 、
+  https://github.com/microsoft/onnxruntime
+- 许可证：MIT（绑定，Copyright (c) 2023 Nathan Otterness）+
+  MIT（ONNX Runtime，Copyright (c) Microsoft Corporation）
+- 使用方式：本地模型推理引擎代码已整合于
+  `internal/localmodel/engine_ort.go`，位于 opt-in build tag
+  `yingshield_ort` 之后，按 onnxruntime_go v1.38.1 与
+  ONNX Runtime 1.31.0 头文件核实（见
+  `internal/localmodel/ENGINE.md`）。它不在 `go.mod` 中，
+  默认 `CGO_ENABLED=0` 构建不含其任何代码；opt-in 的构建者
+  显式添加 require。标签构建需要 cgo 与版本匹配的
+  `libonnxruntime` 共享库随二进制分发，并附其 MIT 许可证
+  全文与 ONNX Runtime 的 `ThirdPartyNotices.txt`；共享库
+  永不内嵌、永不静默下载。在可运行模型产物钉版（见下）
+  之前，默认构建如实报告引擎不可用并走兜底。纯 Go 备选
+  knights-analytics/hugot + GoMLX（均 Apache-2.0）同为
+  候选，均未整合。
+
+## 候选（未整合、未启用）/ Candidates (not integrated, not enabled)
+
+以下模型条目仅为致谢与许可证登记的预先记录：**均未整合、未
+vendor、未随 Docker 镜像分发、默认不下载**（本地模型路径
+当前跑的是明确标注的启发式兜底）。列在这里不代表已在使用；
+每条都写明启用条件，满足并真正启用后才移入上文「已使用」
+并随附钉版产物与许可证全文。
+
+### 本地模型候选：xxhama/bert-base-uncased-webattack
+
+- 作者 / 组织：xxhama（Hugging Face）
+- 仓库：https://huggingface.co/xxhama/bert-base-uncased-webattack
+- 许可证：Apache-2.0（模型卡元数据声明值）；声明的基座
+  google-bert/bert-base-uncased 同为 Apache-2.0。上游仓库
+  本身不含 LICENSE / NOTICE 文件，任何再分发须由我们随附
+  Apache-2.0 全文与归属声明；模型卡所列训练数据来源
+  （ODC-By、CC-BY-4.0、Apache-2.0、MIT 条款）亦须在分发
+  前在此登记致谢。
+- 候选角色：默认本地分类器——BERT 级（约 1.1 亿参数）序列
+  分类，同步、CPU、单核预算内检查被规则层升级的请求，
+  经由钉版上游权重导出的 ONNX 运行（上游不发布 ONNX
+  文件）。
+- 状态 / 启用条件：**上游快照已钉版**（revision
+  `856ac73d78af600ec8005e5c6e52caedb6379484`，2026-12-30
+  核实；完整文件清单、大小与 SHA-256 见 `internal/modeldl`
+  的 `DefaultClassifierPin`；合计 438,918,408 字节，权重
+  仅 FP32 `model.safetensors`）。**可运行 ONNX 产物尚未
+  钉版**——可下载规格的 SHA-256 与大小刻意留空/为零，
+  下载 fail-closed、**尚未启用**。启用须：钉版可运行
+  产物 + 哈希校验、运维者显式 opt-in 下载（永不内嵌
+  二进制/镜像、永不静默拉取）、上述致谢登记，以及
+  opt-in 推理引擎。资源数字为估算：下载约 439 MB、
+  内存约 700 MB。非商业许可证模型一律排除。
+
+### 本地模型候选：Qwen2.5-0.5B-Instruct（GGUF）
+
+- 作者 / 组织：Qwen（阿里云）
+- 仓库：https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF
+- 许可证：Apache-2.0（启用前须按钉版 checkpoint 卡复核）
+- 候选角色：可选第二意见，仅异步复检采样/升级流量，永不
+  进同步请求路径。Qwen3-0.6B（GGUF，Apache-2.0）为同级
+  备选，二者至多取一，定版时实测对比后决定。
+- 状态 / 启用条件：已登记于代码但未钉版、默认不下载；
+  启用条件同上（钉版、哈希、opt-in 下载、许可证复核），
+  且 GGUF 引擎（llama.cpp 系）为独立选型，同样未整合。
 
 ## 说明
 

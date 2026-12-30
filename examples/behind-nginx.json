@@ -2,7 +2,6 @@
   "listen": "127.0.0.1:8080",
   "panel_listen": "127.0.0.1:8081",
   "level": "high",
-  "challenge_secret": "replace-with-a-long-random-secret",
   "zones": [
     {
       "zone": "example.com",

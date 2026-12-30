@@ -297,18 +297,62 @@ func normalizeQuery(s string) string {
 
 // stripSQLComments replaces /* ... */ with a single space. An
 // unterminated comment swallows the rest, mirroring SQL lexing.
+//
+// MySQL/MariaDB conditional comments are the exception: /*!50000
+// select */ (MariaDB spells it /*M!100100 ... */) is EXECUTED by
+// the server, version digits and all, so stripping it wholesale
+// would hide exactly the payload ("union/*!50000select*/"). The
+// markers and version digits are dropped but the inner SQL is kept,
+// space-padded so it tokenises like the plain spelling. An
+// unterminated conditional comment keeps the rest as content: a
+// server would reject it, but for matching, retaining can only
+// expose shapes, never hide them.
 func stripSQLComments(s string) string {
+	if !strings.Contains(s, "/*") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
 	for {
 		start := strings.Index(s, "/*")
 		if start < 0 {
-			return s
+			b.WriteString(s)
+			break
 		}
-		end := strings.Index(s[start+2:], "*/")
+		b.WriteString(s[:start])
+		rest := s[start+2:]
+		conditional := false
+		switch {
+		case strings.HasPrefix(rest, "!"):
+			conditional, rest = true, rest[1:]
+		case len(rest) >= 2 && (rest[0] == 'm' || rest[0] == 'M') && rest[1] == '!':
+			conditional, rest = true, rest[2:]
+		}
+		if conditional {
+			// Optional version number (/*!50000...) is syntax,
+			// not SQL: drop the leading digits.
+			i := 0
+			for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+				i++
+			}
+			rest = rest[i:]
+		}
+		b.WriteByte(' ')
+		end := strings.Index(rest, "*/")
 		if end < 0 {
-			return s[:start] + " "
+			if conditional {
+				b.WriteString(rest)
+				b.WriteByte(' ')
+			}
+			break
 		}
-		s = s[:start] + " " + s[start+2+end+2:]
+		if conditional {
+			b.WriteString(rest[:end])
+			b.WriteByte(' ')
+		}
+		s = rest[end+2:]
 	}
+	return b.String()
 }
 
 // normalizeText canonicalises user agents and header values.

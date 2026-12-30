@@ -1,0 +1,401 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="yingshield-csrf" content="{{.CSRFToken}}">
+<title>管理面板 · YingShield 瀛盾</title>
+<link rel="stylesheet" href="/static/panel.css">
+<script src="/static/vendor/d3-array.min.js" defer></script>
+<script src="/static/vendor/d3-geo.min.js" defer></script>
+<script src="/static/vendor/topojson-client.min.js" defer></script>
+<script src="/static/vendor/land-110m.js" defer></script>
+<script src="/static/panel.js" defer></script>
+</head>
+<body>
+<div class="shell">
+<aside class="sidebar">
+  <div class="brand"><span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 3l7 2.5V11c0 4.6-3 8.1-7 10-4-1.9-7-5.4-7-10V5.5z"/><path d="M9 11.5l2 2 4-4.5" stroke-linecap="round"/></svg></span>
+  <div><div class="brand-name">YingShield 瀛盾</div><div class="brand-sub">社区版管理面板</div></div></div>
+  <nav aria-label="面板导航">
+    <a href="#overview" data-page="overview" aria-current="page">概览</a>
+    <a href="#sites" data-page="sites">站点与 Zone</a>
+    <a href="#attacks" data-page="attacks">攻击事件</a>
+    <a href="#rules" data-page="rules">规则</a>
+    <a href="#ai" data-page="ai">AI 防御</a>
+    <a href="#endpoints" data-page="endpoints">端点清单</a>
+    <a href="#ratelimit" data-page="ratelimit">限流</a>
+    <a href="#challenge" data-page="challenge">人机验证</a>
+    <a href="#logs" data-page="logs">日志</a>
+    <a href="#system" data-page="system">系统状态</a>
+    <a href="#settings" data-page="settings">设置</a>
+    <a href="/credits">开源致谢</a>
+  </nav>
+  <div class="sidebar-foot">
+    {{if .Zone}}<div>Zone：{{.Zone}}</div>{{end}}
+    <div>保护等级：{{levelLabel .Level}}</div>
+    {{if .Version}}<div>YingShield {{.Version}}</div>{{end}}
+  </div>
+</aside>
+
+<div class="main-wrap">
+<header class="topbar">
+  <h1 id="page-title">概览</h1>
+  <span class="pill" data-action="allow">保护中 · {{levelLabel .Level}}</span>
+  {{if .Version}}<span class="topbar-dim">{{.Version}}</span>{{end}}
+  <div class="topbar-spacer"></div>
+  <div class="segmented" role="group" aria-label="时间范围">
+    <button type="button" disabled title="需要时序存储接入后可用">1 小时</button>
+    <button type="button" aria-pressed="true">24 小时</button>
+    <button type="button" disabled title="需要时序存储接入后可用">7 天</button>
+  </div>
+  <button type="button" class="btn-quiet" id="refresh-btn">刷新</button>
+  <a class="upgrade-link" href="#settings" data-page-link="settings">付费版</a>
+</header>
+
+<main>
+{{if .SampleData}}<p class="sample-banner">样例数据预览：以下数字、事件与地图来源均为演示样例，不是真实流量。</p>{{end}}
+
+<!-- ============ 概览 ============ -->
+<section class="page active" id="page-overview" aria-labelledby="ov-metrics">
+<h2 id="ov-metrics" class="sr-only">概览指标</h2>
+<div class="metrics">
+  <div class="metric"><div class="n">{{num .Stats.TotalRequests}}</div><div class="l">总请求</div></div>
+  <div class="metric"><div class="n">{{num .Stats.Allowed}}</div><div class="l">放行</div></div>
+  <div class="metric hot"><div class="n">{{num .Stats.Blocked}}</div><div class="l">拦截</div></div>
+  <div class="metric"><div class="n">{{num .Stats.Challenged}}</div><div class="l">人机验证挑战</div></div>
+  <div class="metric"><div class="n">{{num .Stats.RateLimited}}</div><div class="l">限流</div></div>
+  <div class="metric"><div class="n">{{num .Overview.UniqueIPs}}</div><div class="l">独立 IP（{{.Overview.UniqueIPScope}}）</div></div>
+</div>
+
+<div class="panel-card">
+  <div class="card-head"><h3>请求趋势</h3><span class="card-note">{{.Overview.TrendScope}} · 峰值 {{num .Overview.TrendMax}} / 桶</span></div>
+  {{if .Overview.TrendPoints}}
+  <svg class="trend" viewBox="0 0 720 180" preserveAspectRatio="none" role="img" aria-label="请求趋势图，总请求与拦截两条曲线">
+    <line x1="0" y1="45" x2="720" y2="45" class="grid"/><line x1="0" y1="90" x2="720" y2="90" class="grid"/><line x1="0" y1="135" x2="720" y2="135" class="grid"/>
+    <polyline points="{{.Overview.TrendPoints}}" class="trend-total" fill="none"/>
+    <polyline points="{{.Overview.TrendBlocked}}" class="trend-blocked" fill="none"/>
+  </svg>
+  <div class="legend"><span class="legend-total">总请求</span><span class="legend-blocked">拦截</span></div>
+  {{else}}<p class="empty">暂无趋势数据。流量经过 YingShield 后，这里会出现请求量曲线。</p>{{end}}
+</div>
+
+<div class="panel-card">
+  <div class="card-head"><h3>攻击地图（近 {{.Geo.WindowHours}} 小时）</h3>
+  <span class="card-note">按来源国家聚合 · 红点为攻击来源，绿点为本机</span></div>
+  <div id="attack-map" class="attack-map"
+    data-server-known="{{.Geo.ServerKnown}}" data-server-lat="{{.Geo.ServerLat}}"
+    data-server-lon="{{.Geo.ServerLon}}" data-server-label="{{.Geo.ServerLabel}}">
+    <ul class="map-origins" hidden>
+      {{range .Geo.Origins}}<li data-country="{{.Country}}" data-code="{{.CountryCode}}" data-lat="{{.Lat}}" data-lon="{{.Lon}}" data-count="{{.Count}}"></li>{{end}}
+    </ul>
+    <p class="empty map-fallback">地图需要 JavaScript 绘制；来源数据见下方表格。</p>
+  </div>
+  {{if not .Geo.Configured}}
+  <p class="section-note">地理数据未接入：默认不联网查询访客 IP。配置离线 GeoIP 数据库并接线后，这里会按来源国家显示近 24 小时攻击聚合与本机出口位置。</p>
+  {{else}}
+  <p class="section-note">地理数据源：{{if .Geo.Source}}{{.Geo.Source}}{{else}}离线数据库{{end}}。{{if .Geo.OnlineLookup}}注意：已启用联网地理查询，访客 IP 会发送至查询服务。{{else}}离线解析，访客 IP 不离开本机。{{end}}{{if not .Geo.ServerKnown}}本机出口位置未知，未标注绿点。{{end}}{{if .Geo.UnknownCount}}另有 {{num .Geo.UnknownCount}} 次攻击来源地理未知，未在地图上猜测标注。{{end}}</p>
+  {{end}}
+  {{if .Geo.Origins}}
+  <div class="table-wrap flat"><table>
+    <thead><tr><th>来源国家</th><th>近 {{.Geo.WindowHours}} 小时攻击</th></tr></thead>
+    <tbody>{{range .Geo.Origins}}<tr><td>{{.Country}}{{if .CountryCode}}（{{.CountryCode}}）{{end}}</td><td class="num">{{num .Count}}</td></tr>{{end}}</tbody>
+  </table></div>
+  {{else if .Geo.Configured}}<p class="empty">近 {{.Geo.WindowHours}} 小时暂无带地理信息的攻击来源。</p>{{end}}
+</div>
+
+<div class="columns">
+  <div class="panel-card">
+    <div class="card-head"><h3>{{if .Overview.HasStatus}}响应状态分布{{else}}处置动作分布{{end}}</h3></div>
+    {{if .Overview.HasStatus}}
+      {{range .Overview.StatusBars}}<div class="bar-row"><span class="bar-label">{{.Label}}</span><span class="bar-track"><span class="bar-fill" style="width:{{.Pct}}%"></span></span><span class="bar-count">{{num .Count}} · {{.Share}}</span></div>{{end}}
+    {{else}}
+      {{range .Overview.ActionBars}}<div class="bar-row"><span class="bar-label">{{.Label}}</span><span class="bar-track"><span class="bar-fill" style="width:{{.Pct}}%"></span></span><span class="bar-count">{{num .Count}} · {{.Share}}</span></div>{{end}}
+      <p class="section-note">上游响应状态尚未记录，暂以处置动作分布代替；状态码接线后自动切换。</p>
+    {{end}}
+  </div>
+  <div class="panel-card">
+    <div class="card-head"><h3>攻击类型 TOP</h3><span class="card-note">最近 {{.Overview.SampleSize}} 条事件内</span></div>
+    {{if .Overview.AttackTop}}
+      {{range .Overview.AttackTop}}<div class="bar-row"><span class="bar-label mono">{{.Label}}</span><span class="bar-track"><span class="bar-fill hot" style="width:{{.Pct}}%"></span></span><span class="bar-count">{{num .Count}}</span></div>{{end}}
+    {{else}}<p class="empty">样本内暂无攻击事件。</p>{{end}}
+  </div>
+</div>
+
+<div class="panel-card">
+  <div class="card-head"><h3>最近事件</h3><a href="#logs" data-page-link="logs">查看日志</a></div>
+  {{template "eventTable" .Events}}
+</div>
+
+<div class="panel-card">
+  <div class="card-head"><h3>AI 防御状态</h3><a href="#ai" data-page-link="ai">详情与预设</a></div>
+  <p class="section-note">{{template "aiStateLine" .}}</p>
+</div>
+</section>
+
+<!-- ============ 站点与 Zone ============ -->
+<section class="page" id="page-sites" aria-labelledby="sites-h">
+<h2 id="sites-h">站点与 Zone</h2>
+<p class="section-note">社区版保护 1 个 Zone、最多 {{.Config.MaxSites}} 个主机名。超限的新增会被单独拒绝，已有站点保护不受影响。<span class="pro-tag">多 Zone / 通配符主机名：付费版解锁</span></p>
+{{range .Config.Warnings}}<p class="warn-note">{{.}}</p>{{end}}
+<div class="panel-card">
+  <div class="group">
+    <div class="kv"><span class="k">Zone</span><span class="v">{{if .Config.Zone}}{{.Config.Zone}}{{else if .Zone}}{{.Zone}}{{else}}未设置{{end}}</span></div>
+    <div class="kv"><span class="k">已用主机名</span><span class="v">{{len .Config.Sites}} / {{.Config.MaxSites}}</span></div>
+  </div>
+  {{if .Config.Sites}}
+  <div class="table-wrap flat"><table>
+    <thead><tr><th>主机名</th><th>上游</th><th></th></tr></thead>
+    <tbody>{{range .Config.Sites}}<tr><td class="mono">{{.Host}}</td><td class="mono">{{.Upstream}}</td>
+      <td><button type="button" class="btn-quiet danger" data-remove-site="{{.Host}}" {{if not $.Config.Configured}}disabled{{end}}>移除</button></td></tr>{{end}}</tbody>
+  </table></div>
+  {{else}}<p class="empty">尚未配置站点。在下方添加主机名与上游地址后开始保护。</p>{{end}}
+</div>
+<div class="panel-card">
+  <div class="card-head"><h3>添加站点</h3></div>
+  {{if not .Config.Configured}}<p class="section-note">配置存储未接线，面板为只读；接线后可在此添加站点。当前也可直接编辑配置文件。</p>{{end}}
+  <form id="add-site-form" class="form-grid" data-sites-used="{{len .Config.Sites}}" data-sites-max="{{.Config.MaxSites}}">
+    <label>Zone（注册域）<input name="zone" value="{{.Config.Zone}}" placeholder="example.com" {{if not .Config.Configured}}disabled{{end}}></label>
+    <label>主机名<input name="host" placeholder="www.example.com" required {{if not .Config.Configured}}disabled{{end}}></label>
+    <label>上游地址<input name="upstream" placeholder="http://127.0.0.1:8080" required {{if not .Config.Configured}}disabled{{end}}></label>
+    <div class="form-actions"><button type="submit" class="btn-primary" {{if not .Config.Configured}}disabled{{end}}>添加站点</button>
+    <span class="form-msg" role="status"></span></div>
+    <p class="upgrade-note" id="sites-upgrade-note" hidden>主机名额度已用完（{{.Config.MaxSites}} 个）。已有站点继续受保护；如需更多主机名，可考虑付费版。</p>
+  </form>
+</div>
+</section>
+
+<!-- ============ 攻击事件 ============ -->
+<section class="page" id="page-attacks" aria-labelledby="attacks-h">
+<h2 id="attacks-h">攻击事件</h2>
+<p class="section-note">最近样本中非放行的处置记录（拦截 / 挑战 / 限流 / 记录）。完整检索见<a href="#logs" data-page-link="logs">日志</a>。</p>
+<div class="panel-card">{{template "eventTable" .Attacks}}</div>
+</section>
+
+<!-- ============ 规则 ============ -->
+<section class="page" id="page-rules" aria-labelledby="rules-h">
+<h2 id="rules-h">规则</h2>
+<p class="section-note">社区版为粗粒度预设：筛选后的高置信规则集（基于 OWASP CRS {{if .System.CRSVersion}}{{.System.CRSVersion}}{{else}}4.32.0{{end}}，任何网站可直接启用）或关闭。<span class="pro-tag">完整规则集 / 逐条调优：付费版解锁</span></p>
+<div class="panel-card">
+  <div class="group">
+    <div class="kv"><span class="k">规则集预设</span><span class="v">{{if .System.Ruleset}}{{.System.Ruleset}}{{else if .Config.Ruleset}}{{.Config.Ruleset}}{{else}}未接入{{end}}</span></div>
+    <div class="kv"><span class="k">自有规则</span><span class="v">{{if .System.Configured}}{{num (i64 .System.OwnRuleCount)}}{{else}}未接入{{end}}</span></div>
+    <div class="kv"><span class="k">CRS 筛选子集规则</span><span class="v">{{if .System.Configured}}{{num (i64 .System.CRSRuleCount)}}{{else}}未接入{{end}}</span></div>
+    <div class="kv"><span class="k">请求体检查上限</span><span class="v">{{if .Config.BodyInspectLimitKB}}{{.Config.BodyInspectLimitKB}} KiB{{else}}64 KiB（默认）{{end}}</span></div>
+  </div>
+  <form class="form-grid" data-config-form>
+    <label>规则集
+      <select name="ruleset" {{if not .Config.Configured}}disabled{{end}}>
+        <option value="filtered" {{if eq .Config.Ruleset "filtered"}}selected{{end}}>filtered（筛选高置信子集）</option>
+        <option value="off" {{if eq .Config.Ruleset "off"}}selected{{end}}>off（关闭规则集）</option>
+      </select></label>
+    <label>请求体检查上限（KiB，1–1024）
+      <input name="body_inspect_limit_kb" type="number" min="1" max="1024" value="{{.Config.BodyInspectLimitKB}}" {{if not .Config.Configured}}disabled{{end}}></label>
+    <div class="form-actions"><button type="submit" class="btn-primary" {{if not .Config.Configured}}disabled{{end}}>保存</button><span class="form-msg" role="status"></span></div>
+  </form>
+  {{if not .Config.Configured}}<p class="section-note">配置存储未接线，面板为只读。</p>{{end}}
+</div>
+</section>
+
+<!-- ============ AI 防御 ============ -->
+<section class="page" id="page-ai" aria-labelledby="ai-status">
+<h2 id="ai-status">AI 防御状态</h2>
+<p class="section-note">静态资源默认放行；未知与 API 形请求升级 AI 检查，判定后再放行、挑战或拦截。</p>
+{{if not .AI.Configured}}<p class="warn-note">AI 防御状态未接线：面板未收到 AI 状态（未启用或未接入），下方零值不能据此判断 AI 防御正在运行。</p>{{end}}
+{{if eq .AI.Mode "cloud"}}<p class="warn-note">云端模式：被检请求的摘要将离开本机，发送至瀛光 AI 提供的云端模型，并按次计费。</p>{{end}}
+<div class="panel-card">
+<div class="group">
+  <div class="kv"><span class="k">状态</span><span class="v">{{template "aiStatePill" .}}</span></div>
+  <div class="kv"><span class="k">模式</span><span class="v">{{.AI.Mode}}</span></div>
+  {{if .AI.Provider}}<div class="kv"><span class="k">提供方</span><span class="v">{{.AI.Provider}}</span></div>{{end}}
+  {{if .AI.Model}}<div class="kv"><span class="k">模型</span><span class="v">{{.AI.Model}}{{if .AI.ModelPinned}}（已钉版）{{else}}（未钉版）{{end}}</span></div>{{end}}
+  {{if .AI.DegradedReason}}<div class="kv"><span class="k">降级原因</span><span class="v">{{.AI.DegradedReason}}</span></div>{{end}}
+  {{if .AI.FailMode}}<div class="kv"><span class="k">故障策略</span><span class="v">{{.AI.FailMode}}</span></div>{{end}}
+  {{if .AI.UnknownAPIPolicy}}<div class="kv"><span class="k">未知 API 策略</span><span class="v">{{.AI.UnknownAPIPolicy}}</span></div>{{end}}
+  <div class="kv"><span class="k">已知端点 / 影子端点</span><span class="v">{{.AI.EndpointCount}} / {{.AI.ShadowEndpointCount}}</span></div>
+  <div class="kv"><span class="k">保护等级</span><span class="v">{{if .Level}}{{.Level}}{{else}}未设置{{end}}</span></div>
+  <div class="kv"><span class="k">保护 Zone</span><span class="v">{{if .Zone}}{{.Zone}}{{else}}未设置{{end}}</span></div>
+  {{if .AI.ResourceSummary}}<div class="kv"><span class="k">资源估算</span><span class="v">{{.AI.ResourceSummary}}</span></div>{{end}}
+</div>
+<div class="metrics small">
+  <div class="metric"><div class="n">{{.AI.Triggered}}</div><div class="l">AI 触发</div></div>
+  <div class="metric"><div class="n">{{.AI.Calls}}</div><div class="l">AI 调用</div></div>
+  <div class="metric hot"><div class="n">{{.AI.Blocks}}</div><div class="l">AI 拦截</div></div>
+  <div class="metric"><div class="n">{{.AI.Challenges}}</div><div class="l">AI 挑战</div></div>
+  <div class="metric"><div class="n">{{.AI.CacheHits}}</div><div class="l">缓存命中</div></div>
+  <div class="metric"><div class="n">{{.AI.BudgetRejected}}</div><div class="l">预算拒绝</div></div>
+  <div class="metric"><div class="n">{{.AI.Errors}}</div><div class="l">错误</div></div>
+  <div class="metric"><div class="n">{{.AI.Timeouts}}</div><div class="l">超时</div></div>
+</div>
+</div>
+<div class="panel-card">
+  <div class="card-head"><h3>AI 预设（社区版粗粒度）</h3></div>
+  <p class="section-note">本地模型资源为估算：分类器约 439 MB 下载、约 700 MB 内存、1 核上限；小 LLM 约 400 MB 下载、约 1 GB 内存。云端模式仅使用瀛光 AI 提供的模型，按次计费，密钥在配置文件中设置，面板不显示也不接收密钥。<span class="pro-tag">自定义模型 / 逐端点策略：付费版解锁</span></p>
+  <form class="form-grid" data-config-form>
+    <label class="check"><input type="checkbox" name="ai_enabled" {{if .Config.AIEnabled}}checked{{end}} {{if not .Config.Configured}}disabled{{end}}> 启用 AI 防御</label>
+    <label>模式
+      <select name="ai_mode" {{if not .Config.Configured}}disabled{{end}}>
+        <option value="local" {{if eq .Config.AIMode "local"}}selected{{end}}>local（本地模型）</option>
+        <option value="cloud" {{if eq .Config.AIMode "cloud"}}selected{{end}}>cloud（瀛光 AI 云端）</option>
+        <option value="off" {{if eq .Config.AIMode "off"}}selected{{end}}>off（关闭）</option>
+      </select></label>
+    <label>本地模型档位
+      <select name="ai_model_tier" {{if not .Config.Configured}}disabled{{end}}>
+        <option value="classifier" {{if eq .Config.AIModelTier "classifier"}}selected{{end}}>classifier（默认分类器）</option>
+        <option value="small-llm" {{if eq .Config.AIModelTier "small-llm"}}selected{{end}}>small-llm（小语言模型）</option>
+      </select></label>
+    <label>未知 API 策略
+      <select name="unknown_api_policy" {{if not .Config.Configured}}disabled{{end}}>
+        <option value="challenge" {{if eq .Config.UnknownAPIPolicy "challenge"}}selected{{end}}>challenge（人机验证）</option>
+        <option value="score" {{if eq .Config.UnknownAPIPolicy "score"}}selected{{end}}>score（仅记录）</option>
+        <option value="block" {{if eq .Config.UnknownAPIPolicy "block"}}selected{{end}}>block（拦截）</option>
+      </select></label>
+    <label class="check"><input type="checkbox" name="endpoint_discovery" {{if .Config.EndpointDiscovery}}checked{{end}} {{if not .Config.Configured}}disabled{{end}}> 从流量学习端点清单</label>
+    <div class="form-actions"><button type="submit" class="btn-primary" {{if not .Config.Configured}}disabled{{end}}>保存预设</button><span class="form-msg" role="status"></span></div>
+  </form>
+  {{if not .Config.Configured}}<p class="section-note">配置存储未接线，面板为只读。</p>{{end}}
+</div>
+</section>
+
+<!-- ============ 端点清单 ============ -->
+<section class="page" id="page-endpoints" aria-labelledby="endpoints-h">
+<h2 id="endpoints-h">端点清单</h2>
+<p class="section-note">已知 API 端点（导入或流量学习）默认放行；影子端点是尚未确认的 API 形路径，未知 API 按 AI 预设策略处置。</p>
+<div class="panel-card">
+{{if not .Endpoints.Configured}}<p class="empty">端点清单未接线。AI 防御启用并接线后，这里会列出已知端点与影子端点。</p>
+{{else if .Endpoints.Endpoints}}
+<div class="table-wrap flat"><table>
+<thead><tr><th>方法</th><th>路径</th><th>来源</th><th>观测次数</th><th>最近见到 (UTC)</th></tr></thead>
+<tbody>{{range .Endpoints.Endpoints}}<tr><td class="mono">{{.Method}}</td><td class="mono">{{.Path}}</td><td>{{.Source}}</td><td class="num">{{num .Observations}}</td><td class="time">{{if not .LastSeen.IsZero}}{{.LastSeen.Format "2006-01-02 15:04:05"}}{{else}}—{{end}}</td></tr>{{end}}</tbody>
+</table></div>
+{{else}}<p class="empty">暂无已知端点。导入 OpenAPI 或开启流量学习后会出现在这里。</p>{{end}}
+</div>
+{{if .Endpoints.Candidates}}
+<div class="panel-card">
+<div class="card-head"><h3>影子端点（候选）</h3></div>
+<div class="table-wrap flat"><table>
+<thead><tr><th>方法</th><th>路径</th><th>次数</th><th>来源数</th><th>最近见到 (UTC)</th></tr></thead>
+<tbody>{{range .Endpoints.Candidates}}<tr><td class="mono">{{.Method}}</td><td class="mono">{{.Path}}</td><td class="num">{{num .Count}}</td><td class="num">{{.Sources}}</td><td class="time">{{if not .LastSeen.IsZero}}{{.LastSeen.Format "2006-01-02 15:04:05"}}{{else}}—{{end}}</td></tr>{{end}}</tbody>
+</table></div>
+</div>
+{{end}}
+</section>
+
+<!-- ============ 限流 ============ -->
+<section class="page" id="page-ratelimit" aria-labelledby="ratelimit-h">
+<h2 id="ratelimit-h">限流</h2>
+<p class="section-note">按来源 IP 限流，额度由保护等级预设决定；在<a href="#settings" data-page-link="settings">设置</a>中调整保护等级即可改变额度。<span class="pro-tag">逐站点限流规则：付费版解锁</span></p>
+<div class="panel-card"><div class="group">
+  <div class="kv"><span class="k">当前保护等级</span><span class="v">{{levelLabel .Level}}</span></div>
+  <div class="kv"><span class="k">限流额度</span><span class="v">{{if .System.RateLimitPerWindow}}每 {{.System.RateWindowSeconds}} 秒 {{.System.RateLimitPerWindow}} 次 / IP{{else}}未接入{{end}}</span></div>
+  <div class="kv"><span class="k">累计限流处置</span><span class="v">{{num .Stats.RateLimited}}</span></div>
+</div></div>
+</section>
+
+<!-- ============ 人机验证 ============ -->
+<section class="page" id="page-challenge" aria-labelledby="challenge-h">
+<h2 id="challenge-h">人机验证</h2>
+<p class="section-note">瀛盾原创 PoW 人机验证：无第三方验证码服务，挑战在本机签发与校验。难度由保护等级预设决定。</p>
+<div class="panel-card"><div class="group">
+  <div class="kv"><span class="k">当前保护等级</span><span class="v">{{levelLabel .Level}}</span></div>
+  <div class="kv"><span class="k">PoW 难度（前导零位数）</span><span class="v">{{if .System.ChallengeDifficulty}}{{.System.ChallengeDifficulty}}{{else}}未接入{{end}}</span></div>
+  <div class="kv"><span class="k">累计挑战处置</span><span class="v">{{num .Stats.Challenged}}</span></div>
+</div></div>
+</section>
+
+<!-- ============ 日志 ============ -->
+<section class="page" id="page-logs" aria-labelledby="logs-h">
+<h2 id="logs-h">日志</h2>
+<p class="section-note">在最近 200 条事件内检索。<span class="pro-tag">长期保留 / 导出：付费版解锁</span></p>
+<div class="panel-card">
+<form id="log-search" class="form-grid search">
+  <label>关键词<input name="q" placeholder="路径、IP、规则、原因…"></label>
+  <label>动作
+    <select name="action"><option value="">全部</option><option value="allow">allow 放行</option><option value="block">block 拦截</option><option value="challenge">challenge 挑战</option><option value="rate_limit">rate_limit 限流</option><option value="log">log 仅记录</option></select></label>
+  <label>主机<input name="host" placeholder="api.example.com"></label>
+  <label>客户端 IP<input name="ip" placeholder="203.0.113.7"></label>
+  <div class="form-actions"><button type="submit" class="btn-primary">检索</button><span class="form-msg" role="status"></span></div>
+</form>
+<div id="log-results">{{template "eventTable" .Logs}}</div>
+</div>
+</section>
+
+<!-- ============ 系统状态 ============ -->
+<section class="page" id="page-system" aria-labelledby="system-h">
+<h2 id="system-h">系统状态</h2>
+<div class="panel-card"><div class="group">
+  <div class="kv"><span class="k">版本</span><span class="v">{{if .System.Version}}{{.System.Version}}{{else if .Version}}{{.Version}}{{else}}未设置{{end}}</span></div>
+  <div class="kv"><span class="k">运行时长</span><span class="v">{{if .System.Configured}}{{uptime .System.UptimeSeconds}}{{else}}未接入{{end}}</span></div>
+  <div class="kv"><span class="k">代理监听</span><span class="v mono">{{if .System.Listen}}{{.System.Listen}}{{else}}未接入{{end}}</span></div>
+  <div class="kv"><span class="k">面板监听</span><span class="v mono">{{if .System.PanelListen}}{{.System.PanelListen}}{{else}}未接入{{end}}</span></div>
+  <div class="kv"><span class="k">事件存储</span><span class="v">{{if .System.EventCapacity}}保留 {{.System.EventRetained}} / {{.System.EventCapacity}}，已丢弃 {{.System.EventDropped}}{{else}}未接入{{end}}</span></div>
+  <div class="kv"><span class="k">保护等级 / Zone</span><span class="v">{{levelLabel .Level}}{{if .Zone}} · {{.Zone}}{{end}}</span></div>
+</div></div>
+</section>
+
+<!-- ============ 设置 ============ -->
+<section class="page" id="page-settings" aria-labelledby="settings-h">
+<h2 id="settings-h">设置</h2>
+<p class="section-note">社区版粗粒度设置。密钥类配置（挑战密钥、面板令牌、云端 API 密钥）只在配置文件中维护，面板不显示也不接收。</p>
+<div class="panel-card">
+{{if not .Config.Configured}}<p class="warn-note">配置存储未接线，面板为只读；以下为当前生效值（若已知）。</p>{{end}}
+<form class="form-grid" data-config-form>
+  <label>保护等级
+    <select name="level" {{if not .Config.Configured}}disabled{{end}}>
+      <option value="low" {{if eq .Config.Level "low"}}selected{{end}}>低 low（少打扰）</option>
+      <option value="medium" {{if eq .Config.Level "medium"}}selected{{end}}>中 medium（默认）</option>
+      <option value="high" {{if eq .Config.Level "high"}}selected{{end}}>高 high</option>
+      <option value="under_attack" {{if eq .Config.Level "under_attack"}}selected{{end}}>攻击中 under_attack（最严格）</option>
+    </select></label>
+  <label class="check"><input type="checkbox" name="trust_proxy" {{if .Config.TrustProxy}}checked{{end}} {{if not .Config.Configured}}disabled{{end}}> 信任 X-Forwarded-For（仅当位于可信代理/CDN 之后）</label>
+  <label>可信代理跳数（0–10）
+    <input name="trusted_proxy_hops" type="number" min="0" max="10" value="{{.Config.TrustedProxyHops}}" {{if not .Config.Configured}}disabled{{end}}></label>
+  <div class="form-actions"><button type="submit" class="btn-primary" {{if not .Config.Configured}}disabled{{end}}>保存设置</button><span class="form-msg" role="status"></span></div>
+</form>
+</div>
+<div class="panel-card">
+  <div class="card-head"><h3>付费版</h3></div>
+  <p class="section-note">社区版包含完整的粗粒度保护。付费版在此基础上提供多 Zone、通配符主机名、完整规则集与逐条调优、逐站点限流、自定义 AI 模型、日志长期保留与导出、多实例管理，以及稳定构建与支持服务。社区版功能不受影响，也不会弹窗打扰。</p>
+</div>
+</section>
+</main>
+
+<footer>
+<p><a href="https://ai.yzy15.dpdns.org">本项目由瀛光 AI 赞助</a>{{if .Version}} · YingShield {{.Version}}{{end}} · <a href="/credits">开源致谢</a> · <a href="/api/stats">API</a></p>
+</footer>
+</div>
+</div>
+
+{{define "eventTable"}}
+{{if .}}
+<div class="table-wrap flat"><table>
+<thead><tr><th>时间 (UTC)</th><th>主机</th><th>客户端</th><th>请求</th><th>动作</th><th>模块 / 规则</th><th>分数</th><th>原因</th></tr></thead>
+<tbody>
+{{range .}}
+<tr>
+  <td class="time">{{.Time.Format "2006-01-02 15:04:05"}}</td>
+  <td>{{.Host}}</td>
+  <td class="mono">{{.ClientIP}}</td>
+  <td><span class="mono">{{.Method}}</span> {{.Path}}</td>
+  <td><span class="pill" data-action="{{.Action}}">{{.Action}}</span></td>
+  <td>{{if .Module}}{{.Module}}{{end}}{{if .RuleID}}<br><span class="dim mono">{{.RuleID}}</span>{{end}}</td>
+  <td class="num">{{if .Score}}{{.Score}}{{else}}<span class="dim">—</span>{{end}}</td>
+  <td>{{.Reason}}</td>
+</tr>
+{{end}}
+</tbody>
+</table></div>
+{{else}}
+<p class="empty">暂无事件。流量经过 YingShield 后，拦截、挑战与放行记录会出现在这里。</p>
+{{end}}
+{{end}}
+
+{{define "aiStatePill"}}
+{{if eq .AI.State "running"}}<span class="pill" data-action="allow">运行中</span>{{else if eq .AI.State "degraded"}}<span class="pill" data-action="challenge">降级运行</span>{{else if eq .AI.State "off"}}<span class="pill">已关闭</span>{{else}}<span class="pill">未接入</span>{{end}}
+{{end}}
+
+{{define "aiStateLine"}}
+状态：{{template "aiStatePill" .}} · 模式 {{.AI.Mode}}{{if .AI.Model}} · 模型 {{.AI.Model}}{{end}} · 已知端点 {{.AI.EndpointCount}} / 影子端点 {{.AI.ShadowEndpointCount}} · AI 拦截 {{.AI.Blocks}}
+{{end}}
+</body>
+</html>

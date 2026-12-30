@@ -37,7 +37,8 @@ const (
 	ActionAllow Action = iota
 	// ActionBlock rejects the request outright.
 	ActionBlock
-	// ActionChallenge requires human verification (ALTCHA PoW).
+	// ActionChallenge requires human verification (YingShield's
+	// original proof-of-work challenge; see internal/challenge).
 	ActionChallenge
 	// ActionRateLimit rejects the request as over quota (HTTP 429).
 	ActionRateLimit

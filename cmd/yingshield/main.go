@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -94,8 +95,152 @@ func (a panelAdapter) Events(limit int) []panel.Event {
 	return out
 }
 
+// aiStatusAdapter bridges the AI-defense module plus its config
+// preset to panel.AIStatusProvider. It is always wired, even when
+// AI defense is off (module nil), so the panel reports an explicit
+// "off" instead of "not wired". Safe for concurrent use: cfg is an
+// immutable copy and the module's stats/registry reads are locked.
+type aiStatusAdapter struct {
+	cfg    config.AIDefenseConfig
+	module *aidefense.Module // nil when AI defense is disabled/off
+}
+
+func (a aiStatusAdapter) AIStatus() panel.AIStatus {
+	mode := a.cfg.Mode
+	if mode == "" {
+		mode = config.AIModeLocal // config.normalize default
+	}
+	status := panel.AIStatus{
+		Configured:       true,
+		Enabled:          a.cfg.Active(),
+		Mode:             string(mode),
+		UnknownAPIPolicy: string(a.cfg.UnknownAPIPolicy),
+		ResourceSummary:  a.cfg.ResourceSummary(),
+	}
+	if a.module == nil {
+		return status // off: no provider, model or counters to report
+	}
+	stats := a.module.AIStats()
+	status.Provider = a.module.ProviderName()
+	status.FailMode = stats.FailMode
+	status.Triggered = stats.Triggered
+	status.Calls = stats.Calls
+	status.CacheHits = stats.CacheHits
+	status.BudgetRejected = stats.BudgetRejected
+	status.Errors = stats.Errors
+	status.Timeouts = stats.Timeouts
+	status.Blocks = stats.Blocks
+	status.Challenges = stats.Challenges
+	status.CacheEntries = stats.CacheEntries
+	endpoints := a.module.Registry().Stats()
+	status.EndpointCount = endpoints.Endpoints
+	status.ShadowEndpointCount = endpoints.Candidates
+
+	switch mode {
+	case config.AIModeCloud:
+		// The cloud model is Yingguang-provided; its exact version
+		// is provider-side, so it is honestly reported unpinned.
+		status.Model = "Yingguang-provided cloud model"
+	default: // local
+		tier := a.cfg.ModelTier
+		if tier == "" {
+			tier = config.AIModelClassifier
+		}
+		// ModelPinned stays false: no local model is pinned or
+		// downloaded yet (see Degraded below).
+		status.Model = string(tier)
+	}
+	// Degraded is derived from the provider actually serving
+	// inspections, not the configured mode: local mode runs the
+	// real ONNX classifier only when the yingshield_ort build,
+	// model and vocab are all present, and otherwise the labelled
+	// heuristic fallback (localmodel.NewOrHeuristic bakes the
+	// reason into the provider name); a cloud config that fails
+	// to construct falls back to the same local path under a
+	// "degraded:" label. Either way the panel must say degraded,
+	// never "running" a model that is not there. The provider
+	// name is the reason — it already states what serves and why.
+	if strings.Contains(stats.Provider, "heuristic") ||
+		strings.Contains(stats.Provider, "degraded") {
+		status.Degraded = true
+		// Full detail from ProviderName; stats.Provider is the
+		// same name truncated to 64 runes by aicheck.
+		status.DegradedReason = a.module.ProviderName()
+		if strings.Contains(stats.Provider, "heuristic") {
+			status.DegradedReason +=
+				"; heuristic confidence is capped so it cannot block alone"
+		}
+	}
+	return status
+}
+
+// loadRuleModules builds the own-rules and CRS modules for the
+// configured ruleset preset: "filtered" (default) runs YingShield's
+// own rules plus the filtered OWASP CRS subset; "off" disables both.
+// CRS block threshold 10 anomaly points = mapped score 100
+// (docs/CRS-STRATEGY.md §5): a single critical scores 50 and needs a
+// second signal or behaviour-chain score to block.
+//
+// A CRS load failure is a startup failure (fail-closed): the
+// embedded subset failing to load or compile is a build defect, and
+// serving without the CRS layer the operator configured would
+// silently gut protection. Only an explicit ruleset:"off" runs
+// without CRS. loadCRS is a seam for tests; production passes
+// crsdata.Engine adapted to also report the rule count.
+func loadRuleModules(cfg *config.Config, loadCRS func() (core.Module, int, error)) (ownRules, crsModule core.Module, err error) {
+	if cfg.Ruleset == config.RulesetOff {
+		slog.Info("ruleset off: own rules and CRS subset disabled by config")
+		return nil, nil, nil
+	}
+	crsModule, ruleCount, err := loadCRS()
+	if err != nil {
+		return nil, nil, fmt.Errorf("load embedded CRS subset (CRS %s): %w; refusing to start without it (set ruleset:\"off\" to run without CRS deliberately)", crsdata.CRSVersion, err)
+	}
+	slog.Info("embedded CRS subset loaded", "crs_version", crsdata.CRSVersion, "rules", ruleCount)
+	return rules.Default(), crsModule, nil
+}
+
+// assembleModules fixes the pipeline execution order:
+//
+//	own rules -> detect -> rate limit -> CRS -> AI defense
+//
+// The rate limiter sits before CRS (and AI defense) so a
+// rate-limited request is rejected before it can consume CRS CPU:
+// CRS evaluation is the expensive step (124 rules over every
+// variable value; ~20 KB of cookies cost ~140 ms in review H1), so
+// every request that reaches it must first have paid a rate-limit
+// token. That also means CRS-blocked or score-challenged requests
+// now count against the quota — previously they short-circuited
+// before the limiter, which left CRS CPU per source IP unbounded.
+// Rejected requests still consume no tokens, and existing buckets
+// keep their quota; only the excess request is refused.
+//
+// Own rules and detect stay ahead of the limiter: both are cheap
+// and bounded (substring shapes; capped argument scan), own-rule
+// hard blocks keep their exact 403 semantics without eating quota,
+// and detect's behaviour chain must keep seeing flood traffic to
+// score it. Within the limit every module still runs and scores
+// exactly as before, so score-threshold challenges are unchanged;
+// only over-limit requests change verdict (429 instead of whatever
+// CRS/AI would have decided). Nil modules are dropped.
+func assembleModules(ownRules, detector, limiter, crs, ai core.Module) []core.Module {
+	modules := make([]core.Module, 0, 5)
+	for _, m := range []core.Module{ownRules, detector, limiter, crs, ai} {
+		if m != nil {
+			modules = append(modules, m)
+		}
+	}
+	return modules
+}
+
 // buildHandlers wires config into the proxy data plane and panel.
-func buildHandlers(cfg *config.Config, secret []byte) (proxyHandler, panelHandler http.Handler) {
+// configPath is where panel configuration changes are persisted
+// (atomically, restart required); empty leaves the panel read-only
+// rather than pretending a change was saved. It returns an error
+// when a configured protection layer cannot be built (currently:
+// the embedded CRS subset fails to load), so startup fails closed
+// instead of serving degraded.
+func buildHandlers(cfg *config.Config, secret []byte, configPath string) (proxyHandler, panelHandler http.Handler, err error) {
 	preset := presetFor(cfg.Level)
 	store := events.NewMemoryStore(0)
 	challenger := challenge.New(secret, preset.difficulty)
@@ -103,36 +248,32 @@ func buildHandlers(cfg *config.Config, secret []byte) (proxyHandler, panelHandle
 	// Shared module instances: verified and unverified traffic draw
 	// from the same rate-limit buckets, so solving a challenge does
 	// not double a client's quota.
-	// Ruleset preset: "filtered" (default) runs YingShield's own
-	// rules plus the filtered OWASP CRS subset; "off" disables both.
-	// CRS block threshold 10 anomaly points = mapped score 100
-	// (docs/CRS-STRATEGY.md §5): a single critical scores 50 and
-	// needs a second signal or behaviour-chain score to block.
-	var ruleModules []core.Module
-	if cfg.Ruleset != config.RulesetOff {
-		ruleModules = append(ruleModules, rules.Default())
-		if crsEngine, err := crsdata.Engine(10); err == nil {
-			ruleModules = append(ruleModules, crsEngine)
-		} else {
-			// Embedded data failing to compile is a build defect;
-			// fail loud in logs but keep serving with own rules.
-			slog.Error("embedded CRS subset failed to load", "err", err)
+	ownRules, crsModule, err := loadRuleModules(cfg, func() (core.Module, int, error) {
+		engine, err := crsdata.Engine(10)
+		if err != nil {
+			return nil, 0, err
 		}
+		return engine, engine.Rules(), nil
+	})
+	if err != nil {
+		return nil, nil, err
 	}
 	limiter := ratelimit.New(preset.rateLimit, preset.rateWindow)
-	modules := append(append([]core.Module{}, ruleModules...), detect.New(), limiter)
-	if ai := aidefense.New(cfg.AIDefense); ai != nil {
-		modules = append(modules, ai)
+	ai := aidefense.New(cfg.AIDefense)
+	var aiModule core.Module
+	if ai != nil {
+		aiModule = ai
 		slog.Info("AI defense enabled", "provider", ai.ProviderName(),
 			"resources", cfg.AIDefense.ResourceSummary())
 	}
+	modules := assembleModules(ownRules, detect.New(), limiter, crsModule, aiModule)
 	pipe := pipeline.New(modules...).WithOptions(pipeline.WithScoreThreshold(preset.scoreThreshold))
 
 	inspect := func(ctx context.Context, rc *core.RequestContext) core.Decision {
 		if cookie := cookieFromHeaders(rc.Headers); cookie != nil &&
 			challenge.CheckCookie(secret, rc.Host, cookie) {
 			rc.Verified = true
-			decision := inspectVerified(ctx, rc, ruleModules, limiter)
+			decision := inspectVerified(ctx, rc, ownRules, limiter, crsModule)
 			store.Record(rc, decision)
 			return decision
 		}
@@ -144,6 +285,14 @@ func buildHandlers(cfg *config.Config, secret []byte) (proxyHandler, panelHandle
 	proxyOpts := []proxy.Option{
 		proxy.WithChallengeHandler(challenger),
 		proxy.WithMaxBodyInspectBytes(int64(cfg.BodyInspectLimitBytes())),
+	}
+	if ai != nil {
+		// Post-response feedback: pentest chain scoring plus
+		// status-aware endpoint learning (ObserveWithStatus).
+		// Only wired when AI defense is on; when it is off there
+		// is no tracker and the proxy leaves the ResponseWriter
+		// unwrapped. PostResponse is nil-safe regardless.
+		proxyOpts = append(proxyOpts, proxy.WithPostResponse(ai.PostResponse))
 	}
 	if cfg.TrustProxy {
 		hops := cfg.TrustedProxyHops
@@ -159,11 +308,54 @@ func buildHandlers(cfg *config.Config, secret []byte) (proxyHandler, panelHandle
 		zone = cfg.Zones[0].Zone
 	}
 	adapter := panelAdapter{store: store}
+	ownCount, crsCount, crsVersion := ruleCounts(ownRules, crsModule)
+	ruleset := string(cfg.Ruleset)
+	if ruleset == "" {
+		ruleset = string(config.RulesetFiltered)
+	}
+	// Endpoint inventory only exists with the AI module; when AI is
+	// off the provider stays nil and the panel says so, instead of
+	// an empty list that looks configured.
+	var endpoints panel.EndpointProvider
+	if ai != nil {
+		endpoints = endpointAdapter{registry: ai.Registry()}
+	}
+	// Config changes persist to the file the config was loaded
+	// from. Without a path (tests, embedded use) the store stays
+	// nil and the panel is honestly read-only.
+	var configDeps panel.ConfigStore
+	if configPath != "" {
+		configDeps = newConfigStore(configPath, cfg)
+	}
 	panelHandler = panel.New(panel.Deps{
-		Stats: adapter, Events: adapter, Zone: zone,
+		Stats: adapter, Events: adapter,
+		// Always wired (module may be nil when AI is off) so the
+		// panel shows off/running/degraded, never "not wired".
+		AI:        aiStatusAdapter{cfg: cfg.AIDefense, module: ai},
+		Endpoints: endpoints,
+		System: systemAdapter{
+			version:     version,
+			startedAt:   time.Now(),
+			listen:      cfg.Listen,
+			panelListen: cfg.PanelListen,
+			ruleset:     ruleset,
+			preset:      preset,
+			ownRules:    ownCount,
+			crsRules:    crsCount,
+			crsVersion:  crsVersion,
+			store:       store,
+		},
+		Config: configDeps,
+		// Series and Geo stay nil on purpose: no persistent
+		// time-series store and no offline GeoIP database are
+		// wired, so the panel derives labelled hourly buckets
+		// from the recent-events sample and shows the attack map
+		// as not wired. Visitor IPs are never sent to an online
+		// geolocation service to fill the gap.
+		Zone:  zone,
 		Level: cfg.Level, Version: version, AuthToken: cfg.PanelToken,
 	})
-	return proxyHandler, panelHandler
+	return proxyHandler, panelHandler, nil
 }
 
 // inspectVerified is the narrowed bypass for clients holding a valid
@@ -175,9 +367,15 @@ func buildHandlers(cfg *config.Config, secret []byte) (proxyHandler, panelHandle
 // that just solved one would loop — and rule-level Challenge actions
 // are treated as satisfied. Rule Log/score decisions are recorded on
 // rc for the event log but do not enforce.
-func inspectVerified(ctx context.Context, rc *core.RequestContext, ruleModules []core.Module, limiter core.Module) core.Decision {
-	for _, ruleEngine := range ruleModules {
-		ruleDecision := ruleEngine.Inspect(ctx, rc)
+//
+// Order matches the unverified pipeline (see assembleModules): own
+// rules, then the rate limiter, then CRS — a verified client over
+// its limit is rejected before CRS spends CPU on it, exactly like
+// an unverified one. Any of ownRules/crsModule may be nil
+// (ruleset:"off").
+func inspectVerified(ctx context.Context, rc *core.RequestContext, ownRules, limiter, crsModule core.Module) core.Decision {
+	if ownRules != nil {
+		ruleDecision := ownRules.Inspect(ctx, rc)
 		rc.Decisions = append(rc.Decisions, ruleDecision)
 		if ruleDecision.Action == core.ActionBlock {
 			return ruleDecision
@@ -187,6 +385,13 @@ func inspectVerified(ctx context.Context, rc *core.RequestContext, ruleModules [
 	rc.Decisions = append(rc.Decisions, limitDecision)
 	if limitDecision.Action == core.ActionRateLimit {
 		return limitDecision
+	}
+	if crsModule != nil {
+		crsDecision := crsModule.Inspect(ctx, rc)
+		rc.Decisions = append(rc.Decisions, crsDecision)
+		if crsDecision.Action == core.ActionBlock {
+			return crsDecision
+		}
 	}
 	return core.Decision{Action: core.ActionAllow, Module: "challenge", Reason: "verified cookie (rules and rate limit still applied)"}
 }
@@ -235,8 +440,8 @@ func newServers(cfg *config.Config, proxyHandler, panelHandler http.Handler) (pr
 
 // isLoopbackListen reports whether addr binds only loopback. Empty
 // host, wildcards, hostnames and non-loopback IPs are all treated as
-// exposed: the panel has no authentication yet, so anything that is
-// not provably loopback must be called out.
+// exposed: anything that is not provably loopback must be called
+// out (config.Validate additionally requires a panel_token there).
 func isLoopbackListen(addr string) bool {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil || host == "" {
@@ -353,7 +558,10 @@ func run(args []string, stdout io.Writer) error {
 	if cfg.PanelListen == "" {
 		slog.Info("panel disabled (panel_listen is empty)")
 	} else if !isLoopbackListen(cfg.PanelListen) {
-		slog.Warn("panel is bound beyond loopback and has no authentication; anyone who can reach it can read stats and events", "addr", cfg.PanelListen)
+		// config.Validate has already refused a non-loopback panel
+		// without a panel_token, so token auth is the gate here;
+		// still call the exposure out.
+		slog.Warn("panel is bound beyond loopback; panel_token authentication is required for every request", "addr", cfg.PanelListen)
 	}
 
 	secret := []byte(cfg.ChallengeSecret)
@@ -369,7 +577,10 @@ func run(args []string, stdout io.Writer) error {
 		slog.Warn("challenge_secret not set; generated ephemeral secret, verified cookies reset on restart")
 	}
 
-	proxyHandler, panelHandler := buildHandlers(cfg, secret)
+	proxyHandler, panelHandler, err := buildHandlers(cfg, secret, *configPath)
+	if err != nil {
+		return err
+	}
 	proxySrv, panelSrv := newServers(cfg, proxyHandler, panelHandler)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

@@ -21,11 +21,18 @@ const (
 	maxArgValueLen = 8192
 	maxJSONDepth   = 16
 	maxBodyInspect = 1 << 20
+	// maxJSONTokens caps the streaming JSON walk. The body is
+	// already byte-capped, but a body of nothing but "[1," mints
+	// a token every two bytes; the walk stops collecting (and
+	// walking) past this many tokens. Raw-body rules still see
+	// the whole inspected prefix.
+	maxJSONTokens = 262144
 )
 
 // requestArgs extracts CRS-style ARGS values from the request: query
-// string parameters, urlencoded form fields, multipart form fields,
-// and JSON string/number values (best-effort, recursive). Values are
+// string parameters, urlencoded form fields, multipart form fields
+// and file names, and JSON keys and string/number/bool values
+// (best-effort, recursive, duplicate keys retained). Values are
 // returned canonicalised with normalizeQuery so encoded injection
 // shapes meet the same patterns as query rules.
 func requestArgs(rc *core.RequestContext) []string {
@@ -39,18 +46,9 @@ func requestArgs(rc *core.RequestContext) []string {
 		}
 		out = append(out, normalizeQuery(v))
 	}
-	addValues := func(vals url.Values) {
-		for _, vs := range vals {
-			for _, v := range vs {
-				add(v)
-			}
-		}
-	}
 
 	if rc.Query != "" {
-		if vals, err := url.ParseQuery(rc.Query); err == nil {
-			addValues(vals)
-		}
+		addPairs(rc.Query, add)
 	}
 	if len(rc.Body) == 0 {
 		return out
@@ -62,20 +60,51 @@ func requestArgs(rc *core.RequestContext) []string {
 	mediaType, params, _ := mime.ParseMediaType(rc.ContentType)
 	switch {
 	case mediaType == "application/x-www-form-urlencoded":
-		if vals, err := url.ParseQuery(string(body)); err == nil {
-			addValues(vals)
-		}
+		addPairs(string(body), add)
 	case mediaType == "multipart/form-data":
 		addMultipartArgs(body, params["boundary"], add)
 	case mediaType == "application/json" || strings.HasSuffix(mediaType, "+json"):
-		var v any
-		dec := json.NewDecoder(bytes.NewReader(body))
-		dec.UseNumber()
-		if err := dec.Decode(&v); err == nil {
-			collectJSONArgs(v, 0, add)
-		}
+		addJSONArgs(body, add)
 	}
 	return out
+}
+
+// addPairs extracts values from a query-string-shaped payload
+// (query string or urlencoded form body), one pair at a time and
+// fault-tolerantly. url.ParseQuery is all-or-nothing in effect for
+// a WAF: a single pair with a semicolon or a bad escape makes it
+// return an error, and discarding the whole set on error lets one
+// junk pair blind extraction for every valid pair beside it —
+// exactly the smuggling shape ("q=x+or+1=1&note=a;b").
+//
+// So: pairs split on '&' AND ';' (several backend frameworks accept
+// ';' as a separator, and the ones that do not still see the value
+// up to it), each pair is unescaped independently, and a pair whose
+// escape is malformed contributes its raw text instead of vanishing
+// (normalizeQuery's decode layers still get their shot at it). A
+// pair without '=' contributes itself as a value: some stacks treat
+// it as a flag name, others as a bare value, and either way its
+// text reaching a backend is what ARGS exists to inspect.
+func addPairs(raw string, add func(string)) {
+	for raw != "" {
+		pair := raw
+		if i := strings.IndexAny(raw, "&;"); i >= 0 {
+			pair, raw = raw[:i], raw[i+1:]
+		} else {
+			raw = ""
+		}
+		if pair == "" {
+			continue
+		}
+		if i := strings.IndexByte(pair, '='); i >= 0 {
+			pair = pair[i+1:]
+		}
+		if v, err := url.QueryUnescape(pair); err == nil {
+			add(v)
+		} else {
+			add(pair)
+		}
+	}
 }
 
 func addMultipartArgs(body []byte, boundary string, add func(string)) {
@@ -88,34 +117,157 @@ func addMultipartArgs(body []byte, boundary string, add func(string)) {
 		if err != nil {
 			return
 		}
-		// Only plain fields become ARGS; file parts are covered by
-		// BodyContains raw matching.
-		if part.FileName() == "" {
+		// File names are ARGS: "../../secret.txt" as an upload
+		// name is a traversal payload aimed at whatever stores
+		// the file, and it must meet the same rules as a form
+		// field carrying it. File CONTENT stays out of ARGS
+		// (arbitrary bytes; BodyContains raw matching covers
+		// the shapes it has rules for).
+		names := partFileNames(part)
+		if len(names) == 0 {
 			data, _ := io.ReadAll(io.LimitReader(part, maxArgValueLen))
 			add(string(data))
+		} else {
+			for _, name := range names {
+				add(name)
+			}
 		}
 		part.Close()
 	}
 }
 
-func collectJSONArgs(v any, depth int, add func(string)) {
-	if depth > maxJSONDepth {
-		return
+// partFileNames returns the raw file name(s) declared by a multipart
+// part, or nil for a plain field. part.FileName() is deliberately
+// not used: it returns filepath.Base(name), which strips the very
+// "../../" a traversal rule needs to see. mime.ParseMediaType
+// decodes the RFC 5987 filename*= form into params["filename"]
+// (percent-decoded, charset applied), but when both filename= and
+// filename*= are present it keeps only one — and backends disagree
+// on which wins, so the plain quoted form is also pulled from the
+// raw header and both are inspected.
+func partFileNames(part *multipart.Part) []string {
+	disposition := part.Header.Get("Content-Disposition")
+	_, params, err := mime.ParseMediaType(disposition)
+	var names []string
+	if err == nil && params["filename"] != "" {
+		names = append(names, params["filename"])
 	}
-	switch t := v.(type) {
-	case string:
-		add(t)
-	case json.Number:
-		add(t.String())
-	case bool:
-		add(strconv.FormatBool(t))
-	case []any:
-		for _, e := range t {
-			collectJSONArgs(e, depth+1, add)
+	if raw := rawQuotedParam(disposition, "filename"); raw != "" &&
+		(len(names) == 0 || names[0] != raw) {
+		names = append(names, raw)
+	}
+	return names
+}
+
+// rawQuotedParam extracts a quoted-string parameter value from a
+// header like `form-data; name="f"; filename="../../x"`, honouring
+// backslash escapes. It matches the parameter name exactly, so
+// "filename*=" (the RFC 5987 form) is not mistaken for "filename=".
+func rawQuotedParam(header, name string) string {
+	lower := strings.ToLower(header)
+	needle := name + "=\""
+	for i := 0; ; {
+		j := strings.Index(lower[i:], needle)
+		if j < 0 {
+			return ""
 		}
-	case map[string]any:
-		for _, e := range t {
-			collectJSONArgs(e, depth+1, add)
+		j += i
+		// The name must start a parameter: preceded by ';' or
+		// whitespace (or be at the start), not glued to a longer
+		// name like "xfilename=".
+		if j == 0 || lower[j-1] == ';' || lower[j-1] == ' ' || lower[j-1] == '\t' {
+			var b strings.Builder
+			for k := j + len(needle); k < len(header); k++ {
+				switch header[k] {
+				case '\\':
+					if k+1 < len(header) {
+						k++
+						b.WriteByte(header[k])
+					}
+				case '"':
+					return b.String()
+				default:
+					b.WriteByte(header[k])
+				}
+			}
+			return b.String() // unterminated quote: take what there is
+		}
+		i = j + 1
+	}
+}
+
+// addJSONArgs streams the JSON body token by token, collecting
+// object KEYS as well as scalar values, and retaining duplicate
+// keys. Decoding into map[string]any (the obvious approach) loses
+// both: keys never become ARGS, so {"../../secret.txt":"x"} sails
+// past, and a duplicate key keeps only its last value, so
+// {"q":"x or 1=1","q":"safe"} hides the payload from any backend
+// that reads the first occurrence. The token stream sees every key
+// and every value exactly as sent.
+//
+// The walk is iterative with an explicit container stack, so
+// hostile nesting cannot grow the goroutine stack; collection
+// stops past maxJSONDepth (the walk itself continues, bounded by
+// maxJSONTokens, so structure tracking stays correct) and a
+// malformed tail simply ends the walk with whatever prefix was
+// already collected.
+func addJSONArgs(body []byte, add func(string)) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	// One frame per open container. expectKey is meaningful only
+	// for objects: true when the next string token is a key.
+	type frame struct {
+		object    bool
+		expectKey bool
+	}
+	var stack []frame
+	collect := func(v string) {
+		if len(stack) <= maxJSONDepth {
+			add(v)
+		}
+	}
+	// valueDone records that a complete value (scalar or closed
+	// container) just landed in the enclosing container.
+	valueDone := func() {
+		if n := len(stack); n > 0 && stack[n-1].object {
+			stack[n-1].expectKey = true
+		}
+	}
+	for tokens := 0; tokens < maxJSONTokens; tokens++ {
+		tok, err := dec.Token()
+		if err != nil {
+			return // EOF or malformed: keep the collected prefix
+		}
+		switch t := tok.(type) {
+		case json.Delim:
+			switch t {
+			case '{':
+				stack = append(stack, frame{object: true, expectKey: true})
+			case '[':
+				stack = append(stack, frame{})
+			case '}', ']':
+				if len(stack) == 0 {
+					return // unbalanced; decoder errors next anyway
+				}
+				stack = stack[:len(stack)-1]
+				valueDone()
+			}
+		case string:
+			if n := len(stack); n > 0 && stack[n-1].object && stack[n-1].expectKey {
+				collect(t) // object key
+				stack[n-1].expectKey = false
+			} else {
+				collect(t)
+				valueDone()
+			}
+		case json.Number:
+			collect(t.String())
+			valueDone()
+		case bool:
+			collect(strconv.FormatBool(t))
+			valueDone()
+		default: // nil
+			valueDone()
 		}
 	}
 }

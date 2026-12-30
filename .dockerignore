@@ -29,7 +29,13 @@ yingshield.json
 .vscode/
 .DS_Store
 
-# Docs that the binary does not need
-docs/
+# Docs that the binary does not need. Exceptions: the license /
+# attribution texts the Dockerfile copies into the runtime image
+# (AGPL LICENSE is not matched here and always stays in context).
+# Note docs/* rather than docs/ -- a file cannot be re-included
+# once its parent directory is excluded.
+docs/*
+!docs/CREDITS.md
 *.md
 !README.md
+!THIRD_PARTY_NOTICES.md

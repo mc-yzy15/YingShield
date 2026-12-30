@@ -59,4 +59,12 @@ func TestCRSSubsetCorpus(t *testing.T) {
 	if combined.FalsePositives != 0 {
 		t.Fatalf("combined false positives: %v", combined.FalsePositiveCases())
 	}
+	// Borderline legitimate traffic is measured only: log what
+	// the combined module does with it, never fail on it.
+	for _, c := range combined.BorderlineCases {
+		if c.Caught || c.ScoredOnly() {
+			t.Logf("borderline %q -> %s score=%d via %s (measured only)",
+				c.Payload.Name, c.Decision.Action, c.Decision.Score, c.Decision.RuleID)
+		}
+	}
 }

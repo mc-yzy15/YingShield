@@ -1,0 +1,437 @@
+// YingShield panel enhancement. Progressive only: every page is
+// readable without JavaScript (all sections stack). No appearance
+// toggle — the panel follows the system light/dark setting via CSS.
+// Map libraries and basemap are vendored and served same-origin;
+// nothing is fetched from a CDN or tile service.
+"use strict";
+
+// The shipped pages load this file with `defer`, so the DOM is
+// parsed before it runs. The self-contained preview inlines it in
+// <head> instead (an inline script ignores `defer`), where
+// document.body is still null. Never touch the DOM at parse time:
+// wait for DOMContentLoaded whenever the document is still loading,
+// so both embeddings behave identically.
+function initPanel() {
+  document.body.classList.add("js");
+
+  // ---- Section navigation (hash routing over the sidebar) ----
+  const pages = document.querySelectorAll(".page");
+  const navLinks = document.querySelectorAll(".sidebar nav a[data-page]");
+  const pageTitle = document.getElementById("page-title");
+
+  function showPage(id) {
+    let found = false;
+    for (const page of pages) {
+      const active = page.id === "page-" + id;
+      page.classList.toggle("active", active);
+      if (active) found = true;
+    }
+    if (!found) {
+      // Unknown hash falls back to overview; a page with no sections
+      // at all (credits) has no overview either — stop instead of
+      // recursing forever.
+      if (id !== "overview") return showPage("overview");
+      return;
+    }
+    for (const link of navLinks) {
+      if (link.dataset.page === id) {
+        link.setAttribute("aria-current", "page");
+        if (pageTitle) pageTitle.textContent = link.textContent.trim();
+      } else {
+        link.removeAttribute("aria-current");
+      }
+    }
+  }
+
+  function routeFromHash() {
+    const id = window.location.hash.replace(/^#/, "");
+    if (id) showPage(id);
+  }
+  window.addEventListener("hashchange", routeFromHash);
+  routeFromHash();
+
+  for (const link of document.querySelectorAll("[data-page-link]")) {
+    link.addEventListener("click", () => showPage(link.dataset.pageLink));
+  }
+
+  const refreshBtn = document.getElementById("refresh-btn");
+  if (refreshBtn) {
+    refreshBtn.addEventListener("click", () => window.location.reload());
+  }
+
+  // ---- Configuration changes ----
+  const csrfMeta = document.querySelector('meta[name="yingshield-csrf"]');
+  const csrfToken = csrfMeta ? csrfMeta.getAttribute("content") : "";
+
+  async function applyConfig(patch, msgEl) {
+    const show = (text, isError) => {
+      if (!msgEl) return;
+      msgEl.textContent = text;
+      msgEl.classList.toggle("error", Boolean(isError));
+    };
+    show("保存中…");
+    try {
+      const resp = await fetch("/api/config", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-YingShield-CSRF": csrfToken,
+        },
+        body: JSON.stringify(patch),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        show(data.error || ("保存失败（HTTP " + resp.status + "）"), true);
+        return null;
+      }
+      show(data.restart_required
+        ? "已保存，重启后生效。"
+        : (data.message || "已保存并生效。"));
+      window.setTimeout(() => window.location.reload(), 900);
+      return data;
+    } catch (err) {
+      show("保存失败：" + err.message, true);
+      return null;
+    }
+  }
+
+  for (const form of document.querySelectorAll("[data-config-form]")) {
+    form.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const patch = {};
+      for (const field of form.elements) {
+        if (!field.name || field.disabled) continue;
+        if (field.type === "checkbox") patch[field.name] = field.checked;
+        else if (field.type === "number") patch[field.name] = Number(field.value);
+        else patch[field.name] = field.value;
+      }
+      applyConfig(patch, form.querySelector(".form-msg"));
+    });
+  }
+
+  // Sites: the patch carries the full hostname list; the server
+  // rejects over-limit lists individually and keeps existing sites.
+  function currentSites() {
+    const sites = [];
+    for (const btn of document.querySelectorAll("[data-remove-site]")) {
+      const row = btn.closest("tr");
+      const upstream = row && row.cells[1] ? row.cells[1].textContent.trim() : "";
+      sites.push({ host: btn.dataset.removeSite, upstream });
+    }
+    return sites;
+  }
+
+  const addSiteForm = document.getElementById("add-site-form");
+  if (addSiteForm) {
+    addSiteForm.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const used = Number(addSiteForm.dataset.sitesUsed || 0);
+      const max = Number(addSiteForm.dataset.sitesMax || 10);
+      const note = document.getElementById("sites-upgrade-note");
+      if (used >= max) {
+        // Quota exhausted: inline guidance, no popup; existing
+        // sites keep their protection either way.
+        if (note) note.hidden = false;
+        const msg = addSiteForm.querySelector(".form-msg");
+        if (msg) msg.textContent = "主机名额度已用完，未添加新站点。";
+        return;
+      }
+      const data = new FormData(addSiteForm);
+      const patch = {
+        sites: currentSites().concat([{
+          host: String(data.get("host") || "").trim(),
+          upstream: String(data.get("upstream") || "").trim(),
+        }]),
+      };
+      const zone = String(data.get("zone") || "").trim();
+      if (zone) patch.zone = zone;
+      applyConfig(patch, addSiteForm.querySelector(".form-msg"));
+    });
+  }
+
+  for (const btn of document.querySelectorAll("[data-remove-site]")) {
+    btn.addEventListener("click", () => {
+      const sites = currentSites().filter((s) => s.host !== btn.dataset.removeSite);
+      applyConfig({ sites }, null);
+    });
+  }
+
+  // ---- Log search (server-side filter over the recent sample) ----
+  const logSearch = document.getElementById("log-search");
+  if (logSearch) {
+    logSearch.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const msg = logSearch.querySelector(".form-msg");
+      const params = new URLSearchParams({ limit: "50" });
+      for (const [k, v] of new FormData(logSearch)) {
+        if (String(v).trim()) params.set(k, String(v).trim());
+      }
+      if (msg) msg.textContent = "检索中…";
+      try {
+        const resp = await fetch("/api/events?" + params.toString());
+        const data = await resp.json();
+        renderLogResults(data.events || []);
+        if (msg) {
+          msg.textContent = "在最近 " + (data.sample_scope ?? 0) +
+            " 条事件内找到 " + (data.events || []).length + " 条。";
+        }
+      } catch (err) {
+        if (msg) msg.textContent = "检索失败：" + err.message;
+      }
+    });
+  }
+
+  function renderLogResults(events) {
+    const host = document.getElementById("log-results");
+    if (!host) return;
+    host.textContent = "";
+    if (!events.length) {
+      const p = document.createElement("p");
+      p.className = "empty";
+      p.textContent = "没有匹配的事件。";
+      host.appendChild(p);
+      return;
+    }
+    const wrap = document.createElement("div");
+    wrap.className = "table-wrap flat";
+    const table = document.createElement("table");
+    const head = document.createElement("thead");
+    const hrow = document.createElement("tr");
+    for (const label of ["时间 (UTC)", "主机", "客户端", "请求", "动作", "模块 / 规则", "分数", "原因"]) {
+      const th = document.createElement("th");
+      th.textContent = label;
+      hrow.appendChild(th);
+    }
+    head.appendChild(hrow);
+    table.appendChild(head);
+    const tbody = document.createElement("tbody");
+    for (const e of events) {
+      const tr = document.createElement("tr");
+      const cells = [
+        (e.time || "").replace("T", " ").replace(/Z$/, ""),
+        e.host || "",
+        e.client_ip || "",
+        (e.method || "") + " " + (e.path || ""),
+        e.action || "",
+        [e.module, e.rule_id].filter(Boolean).join(" / "),
+        e.score ? String(e.score) : "—",
+        e.reason || "",
+      ];
+      for (const text of cells) {
+        const td = document.createElement("td");
+        td.textContent = text; // textContent only: event fields are attacker-controlled
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    host.appendChild(wrap);
+  }
+
+  // ---- Attack map ----
+  // Classic threat map: vendored Natural Earth land basemap (d3-geo
+  // projection), red origin dots aggregated by country over 24h, a
+  // green server dot at the egress location, grey arcs between them,
+  // and red dots flying along the arcs. Flight frequency scales with
+  // each origin's share of attack volume. Real aggregated data only:
+  // with no geo provider wired the basemap renders bare and the page
+  // says so. prefers-reduced-motion disables the flying dots.
+  (function attackMap() {
+    const host = document.getElementById("attack-map");
+    // Require the actual functions used, not just the globals:
+    // d3-array alone creates window.d3 without the geo projection.
+    // If anything is missing the fallback text stays in place.
+    const land110m = window.YingShieldLand110m;
+    if (!host || !window.d3 ||
+        typeof window.d3.geoNaturalEarth1 !== "function" ||
+        typeof window.d3.geoPath !== "function" ||
+        !window.topojson || typeof window.topojson.feature !== "function" ||
+        !land110m || !land110m.objects || !land110m.objects.land) return;
+
+    const origins = [];
+    for (const li of host.querySelectorAll(".map-origins li")) {
+      const lat = Number(li.dataset.lat), lon = Number(li.dataset.lon);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+      origins.push({
+        country: li.dataset.country || "",
+        lat, lon,
+        count: Number(li.dataset.count || 0) || 0,
+      });
+    }
+    const serverLat = Number(host.dataset.serverLat);
+    const serverLon = Number(host.dataset.serverLon);
+    const server = host.dataset.serverKnown === "true" &&
+        Number.isFinite(serverLat) && Number.isFinite(serverLon)
+      ? { lat: serverLat, lon: serverLon,
+          label: host.dataset.serverLabel || "本机" }
+      : null;
+
+    const width = 960, height = 460;
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", "0 0 " + width + " " + height);
+    svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", "攻击地图：近 24 小时攻击来源国家与本机位置");
+    const fallback = host.querySelector(".map-fallback");
+    if (fallback) fallback.remove();
+    host.appendChild(svg);
+
+    const projection = window.d3.geoNaturalEarth1()
+      .fitExtent([[8, 8], [width - 8, height - 8]],
+        window.topojson.feature(land110m, land110m.objects.land));
+    const path = window.d3.geoPath(projection);
+
+    const land = document.createElementNS(svgNS, "path");
+    land.setAttribute("d", path(window.topojson.feature(land110m, land110m.objects.land)));
+    land.setAttribute("class", "map-land");
+    svg.appendChild(land);
+
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const total = origins.reduce((sum, o) => sum + o.count, 0);
+    const flyers = [];
+
+    function arcPath(from, to) {
+      const [x1, y1] = from, [x2, y2] = to;
+      const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
+      const dx = x2 - x1, dy = y2 - y1;
+      const dist = Math.hypot(dx, dy) || 1;
+      const lift = Math.min(dist * 0.28, 130);
+      // Control point offset perpendicular, biased upward.
+      const cx = mx - (dy / dist) * lift * 0.4;
+      const cy = my - Math.abs(lift) - (dx / dist) * lift * 0.15;
+      return "M" + x1 + "," + y1 + " Q" + cx + "," + cy + " " + x2 + "," + y2;
+    }
+
+    const serverXY = server ? projection([server.lon, server.lat]) : null;
+    if (server && serverXY && Number.isFinite(serverXY[0]) &&
+        Number.isFinite(serverXY[1])) {
+      for (const origin of origins) {
+        const originXY = projection([origin.lon, origin.lat]);
+        if (!originXY || !Number.isFinite(originXY[0]) ||
+            !Number.isFinite(originXY[1])) continue;
+        const arc = document.createElementNS(svgNS, "path");
+        arc.setAttribute("d", arcPath(originXY, serverXY));
+        arc.setAttribute("class", "map-arc");
+        svg.appendChild(arc);
+
+        const share = total > 0 ? origin.count / total : 0;
+        const dot = document.createElementNS(svgNS, "circle");
+        dot.setAttribute("cx", originXY[0]);
+        dot.setAttribute("cy", originXY[1]);
+        dot.setAttribute("r", String(3 + Math.round(share * 5)));
+        dot.setAttribute("class", "map-origin");
+        const title = document.createElementNS(svgNS, "title");
+        title.textContent = origin.country + "：" + origin.count + " 次攻击（24 小时）";
+        dot.appendChild(title);
+        svg.appendChild(dot);
+
+        if (!reducedMotion) {
+          // Flight frequency proportional to attack volume: busier
+          // origins keep more dots in the air.
+          const inFlight = Math.max(1, Math.min(6, Math.round(share * 12)));
+          // The overview section may be hash-hidden (display:none)
+          // when this runs; arc geometry can then measure as 0 or
+          // throw. Never let that abort the map: fall back to an
+          // estimated length and re-measure lazily once visible.
+          let arcLength = 0;
+          try { arcLength = arc.getTotalLength(); } catch (err) { arcLength = 0; }
+          if (!Number.isFinite(arcLength) || arcLength <= 0) arcLength = 0;
+          for (let i = 0; i < inFlight; i++) {
+            const flyer = document.createElementNS(svgNS, "circle");
+            flyer.setAttribute("r", "2.4");
+            flyer.setAttribute("cx", originXY[0]);
+            flyer.setAttribute("cy", originXY[1]);
+            flyer.setAttribute("class", "map-flyer");
+            svg.appendChild(flyer);
+            flyers.push({
+              el: flyer,
+              arc,
+              length: arcLength,
+              phase: i / inFlight,
+              duration: 2400 + (1 - share) * 1600,
+            });
+          }
+        }
+      }
+      const serverDot = document.createElementNS(svgNS, "circle");
+      serverDot.setAttribute("cx", serverXY[0]);
+      serverDot.setAttribute("cy", serverXY[1]);
+      serverDot.setAttribute("r", "5");
+      serverDot.setAttribute("class", "map-server");
+      const sTitle = document.createElementNS(svgNS, "title");
+      sTitle.textContent = "本机：" + server.label;
+      serverDot.appendChild(sTitle);
+      svg.appendChild(serverDot);
+      const label = document.createElementNS(svgNS, "text");
+      label.setAttribute("x", serverXY[0] + 9);
+      label.setAttribute("y", serverXY[1] + 4);
+      label.setAttribute("class", "map-label");
+      label.textContent = server.label;
+      svg.appendChild(label);
+    } else {
+      // No server location: origin dots only, no invented arcs.
+      for (const origin of origins) {
+        const xy = projection([origin.lon, origin.lat]);
+        if (!xy || !Number.isFinite(xy[0]) || !Number.isFinite(xy[1])) continue;
+        const dot = document.createElementNS(svgNS, "circle");
+        dot.setAttribute("cx", xy[0]);
+        dot.setAttribute("cy", xy[1]);
+        dot.setAttribute("r", "4");
+        dot.setAttribute("class", "map-origin");
+        svg.appendChild(dot);
+      }
+    }
+
+    if (flyers.length) {
+      let visible = true;
+      if ("IntersectionObserver" in window) {
+        new IntersectionObserver((entries) => {
+          visible = entries.some((e) => e.isIntersecting);
+        }).observe(host);
+      }
+      const tick = (now) => {
+        if (visible && !document.hidden) {
+          for (const f of flyers) {
+            if (!f.length) {
+              try { f.length = f.arc.getTotalLength(); } catch (err) { f.length = 0; }
+              if (!f.length) continue;
+            }
+            const t = ((now / f.duration) + f.phase) % 1;
+            let point;
+            try {
+              point = f.arc.getPointAtLength(t * f.length);
+            } catch (err) {
+              f.length = 0;
+              continue;
+            }
+            if (!point || !Number.isFinite(point.x) ||
+                !Number.isFinite(point.y)) continue;
+            f.el.setAttribute("cx", point.x);
+            f.el.setAttribute("cy", point.y);
+            f.el.setAttribute("opacity", String(Math.sin(t * Math.PI)));
+          }
+        }
+        window.requestAnimationFrame(tick);
+      };
+      window.requestAnimationFrame(tick);
+    }
+  })();
+
+  // Show when this snapshot was rendered, in the footer.
+  const footer = document.querySelector("footer p");
+  if (footer) {
+    const now = new Date();
+    const pad = (v) => String(v).padStart(2, "0");
+    const stamp =
+      now.getFullYear() + "-" + pad(now.getMonth() + 1) + "-" + pad(now.getDate()) +
+      " " + pad(now.getHours()) + ":" + pad(now.getMinutes()) + ":" + pad(now.getSeconds());
+    footer.appendChild(document.createTextNode(" · 页面生成于 " + stamp));
+  }
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", initPanel, { once: true });
+} else {
+  initPanel();
+}

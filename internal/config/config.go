@@ -15,6 +15,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/mc-yzy15/YingShield/internal/core"
 	zonepkg "github.com/mc-yzy15/YingShield/internal/zone"
@@ -59,6 +60,17 @@ const (
 	MaxBodyInspectLimitKB     = 1024
 )
 
+// Trusted-proxy hop bounds. Each hop trusts one more entry of
+// X-Forwarded-For counted from the right; a value larger than the
+// real proxy chain lets the client pick its own apparent IP from the
+// attacker-controlled left end of the header, so the cap stays small
+// and anything outside the range is a hard error rather than a
+// silently corrected value.
+const (
+	DefaultTrustedProxyHops = 1
+	MaxTrustedProxyHops     = 10
+)
+
 // Config is the Community Edition configuration file format (JSON).
 type Config struct {
 	// Listen is the proxy listen address, e.g. ":8080".
@@ -79,20 +91,27 @@ type Config struct {
 	Zones []core.ZoneConfig `json:"zones"`
 	// ChallengeSecret signs human-verification cookies. When empty the
 	// caller is expected to generate an ephemeral one; when set it must
-	// be at least 16 characters.
+	// be at least 16 characters and must not be a known public
+	// placeholder from the documentation/examples (Validate rejects
+	// those: copying one verbatim would sign cookies with a key
+	// anyone can read in the public repository).
 	ChallengeSecret string `json:"challenge_secret"`
 	// TrustProxy honours X-Forwarded-For for client IP. Enable only
 	// when YingShield sits behind a trusted proxy/CDN that appends it.
 	TrustProxy bool `json:"trust_proxy"`
 	// TrustedProxyHops is how many trusted proxies append to
-	// X-Forwarded-For (default 1 when TrustProxy is on).
+	// X-Forwarded-For. Zero means the default (1) when TrustProxy is
+	// on; the range is 0-MaxTrustedProxyHops, and setting it while
+	// TrustProxy is off is an error rather than a silently ignored
+	// no-op, so an operator cannot believe client IPs are being
+	// taken from X-Forwarded-For when they are not.
 	TrustedProxyHops int `json:"trusted_proxy_hops"`
 	// PanelToken, when set, requires bearer-token auth on the panel.
 	// Required when panel_listen is not loopback (Validate refuses to
 	// start otherwise); when set it must be at least 16 characters.
 	PanelToken string `json:"panel_token"`
 	// AIDefense is the coarse AI-defense preset. Estimated local
-	// classifier cost: ~100 MB download, ~300 MB memory, 1 CPU
+	// classifier cost: ~439 MB download, ~700 MB memory, 1 CPU
 	// core cap, tens of ms per triggered request (estimates, not
 	// measurements). See AIDefenseConfig.ResourceSummary.
 	AIDefense AIDefenseConfig `json:"ai_defense"`
@@ -150,6 +169,13 @@ func Load(path string) (*Config, error) {
 	}
 	if len(data) > maxConfigBytes {
 		return nil, fmt.Errorf("config: %s exceeds %d bytes", path, maxConfigBytes)
+	}
+	// Token-level strictness the standard decoder lacks: duplicate
+	// keys (incl. case/escape variants), case-variant spellings of
+	// known keys, explicit nulls and a non-object top level are all
+	// rejected instead of silently absorbed (see strict_json.go).
+	if err := scanStrictJSON(data); err != nil {
+		return nil, fmt.Errorf("config: parse %s: %w", path, err)
 	}
 	cfg := Defaults()
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -274,6 +300,12 @@ func (c *Config) normalize() {
 	if c.BodyInspectLimitKB == 0 {
 		c.BodyInspectLimitKB = DefaultBodyInspectLimitKB
 	}
+	// The trusted-proxy default lives here, not in callers: with
+	// trust_proxy on and no explicit hop count, exactly one proxy
+	// (the one directly in front) is trusted.
+	if c.TrustProxy && c.TrustedProxyHops == 0 {
+		c.TrustedProxyHops = DefaultTrustedProxyHops
+	}
 	for i := range c.Zones {
 		c.Zones[i].Zone = canonicalName(c.Zones[i].Zone)
 		for j := range c.Zones[i].Sites {
@@ -353,10 +385,16 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("config: body_inspect_limit_kb %d out of range (want 1-%d, or 0 for the %d KiB default)",
 			c.BodyInspectLimitKB, MaxBodyInspectLimitKB, DefaultBodyInspectLimitKB)
 	}
-	if c.ChallengeSecret != "" &&
-		(len(strings.TrimSpace(c.ChallengeSecret)) < 16 ||
-			c.ChallengeSecret != strings.TrimSpace(c.ChallengeSecret)) {
-		return fmt.Errorf("config: challenge_secret must be at least 16 non-whitespace characters without leading/trailing whitespace")
+	if err := validateChallengeSecret(c.ChallengeSecret); err != nil {
+		return err
+	}
+	if c.TrustedProxyHops < 0 || c.TrustedProxyHops > MaxTrustedProxyHops {
+		return fmt.Errorf("config: trusted_proxy_hops %d out of range (want 0-%d; a hop count beyond the real proxy chain lets clients forge their apparent IP via X-Forwarded-For)",
+			c.TrustedProxyHops, MaxTrustedProxyHops)
+	}
+	if c.TrustedProxyHops > 0 && !c.TrustProxy {
+		return fmt.Errorf("config: trusted_proxy_hops is set (%d) but trust_proxy is false, so it would be silently ignored (set trust_proxy to true if YingShield sits behind %d trusted proxies, or remove trusted_proxy_hops)",
+			c.TrustedProxyHops, c.TrustedProxyHops)
 	}
 	if len(c.Zones) > MaxZones {
 		return fmt.Errorf("config: community edition allows at most %d zone, got %d (multiple zones require a commercial edition)", MaxZones, len(c.Zones))
@@ -383,6 +421,78 @@ func (c *Config) Validate() error {
 		}
 	}
 	return nil
+}
+
+// validateChallengeSecret checks a configured challenge_secret. The
+// empty value is allowed (the caller generates an ephemeral secret);
+// a set value must be long enough, free of surrounding whitespace and
+// control characters, and must not be a known public placeholder or
+// a near-constant string. Errors never echo the secret value.
+func validateChallengeSecret(s string) error {
+	if s == "" {
+		return nil
+	}
+	if len(strings.TrimSpace(s)) < 16 || s != strings.TrimSpace(s) {
+		return fmt.Errorf("config: challenge_secret must be at least 16 non-whitespace characters without leading/trailing whitespace")
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("config: challenge_secret must not contain control characters")
+		}
+	}
+	if isPlaceholderSecret(s) {
+		return fmt.Errorf("config: challenge_secret is a known public placeholder from the documentation/examples; anyone could forge verified cookies with it (generate a random one instead, e.g. openssl rand -hex 32)")
+	}
+	// A repeated-character or two-symbol string passes a length
+	// check while carrying almost no entropy.
+	distinct := make(map[rune]bool)
+	for _, r := range s {
+		distinct[r] = true
+	}
+	if len(distinct) <= 2 {
+		return fmt.Errorf("config: challenge_secret has almost no variety (repeated characters); generate a random one instead, e.g. openssl rand -hex 32")
+	}
+	return nil
+}
+
+// placeholderSecretMarkers are matched against the secret after
+// lowercasing and stripping everything but [a-z0-9], so case,
+// separator and punctuation variants of the placeholders published
+// in this repository ("change-me-at-least-16-chars" in the READMEs,
+// "replace-with-a-long-random-secret" in examples/,
+// "replace-with-at-least-16-random-chars" in docs/DEPLOYMENT.md)
+// and the usual generic stand-ins are all caught. The markers are
+// long compounds a randomly generated secret will not contain.
+var placeholderSecretMarkers = []string{
+	"changeme",
+	"pleasechange",
+	"replacewith",
+	"placeholder",
+	"yoursecret",
+	"examplesecret",
+	"defaultsecret",
+	"secrethere",
+	"insertsecret",
+	"notasecret",
+	"fakesecret",
+	"dummysecret",
+	"testsecret",
+}
+
+func isPlaceholderSecret(s string) bool {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	normalized := b.String()
+	for _, marker := range placeholderSecretMarkers {
+		if strings.Contains(normalized, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // parseListen validates a host:port listen address and returns its

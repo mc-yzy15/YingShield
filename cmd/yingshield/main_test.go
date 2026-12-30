@@ -45,7 +45,10 @@ func TestBuildHandlersEndToEnd(t *testing.T) {
 		Zone:  "example.com",
 		Sites: []core.Site{{Host: "example.com", Upstream: upstream.URL}},
 	}}
-	proxyHandler, panelHandler := buildHandlers(cfg, []byte("test-secret-at-least-16-chars"))
+	proxyHandler, panelHandler, err := buildHandlers(cfg, []byte("test-secret-at-least-16-chars"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Normal request passes through to upstream.
 	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
@@ -111,7 +114,10 @@ func TestVerifiedCookieStillSubjectToRulesAndRateLimit(t *testing.T) {
 		Zone:  "example.com",
 		Sites: []core.Site{{Host: "example.com", Upstream: upstream.URL}},
 	}}
-	proxyHandler, _ := buildHandlers(cfg, secret)
+	proxyHandler, _, err := buildHandlers(cfg, secret, "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	cookie := challenge.MakeCookie(secret, "example.com", time.Hour)
 
 	do := func(path string) int {

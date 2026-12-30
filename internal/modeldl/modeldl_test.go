@@ -483,8 +483,11 @@ func TestBuiltinCandidates(t *testing.T) {
 	if !strings.HasPrefix(DefaultClassifier.URL, "https://huggingface.co/xxhama/bert-base-uncased-webattack") {
 		t.Errorf("DefaultClassifier URL = %q, want the xxhama Hugging Face repo", DefaultClassifier.URL)
 	}
-	if DefaultClassifier.Resources.DownloadMB != 100 || DefaultClassifier.Resources.MemoryMB != 300 {
-		t.Errorf("DefaultClassifier estimate = %+v, want ~100 MB download / ~300 MB memory", DefaultClassifier.Resources)
+	// Estimates track the pinned upstream snapshot (438,918,408
+	// bytes of FP32 safetensors; no quantized ONNX exists upstream),
+	// not the earlier assumed ~100 MB export.
+	if DefaultClassifier.Resources.DownloadMB != 439 || DefaultClassifier.Resources.MemoryMB != 700 {
+		t.Errorf("DefaultClassifier estimate = %+v, want ~439 MB download / ~700 MB memory", DefaultClassifier.Resources)
 	}
 	if OptionalSmallLLM.Resources.MemoryMB != 1024 {
 		t.Errorf("OptionalSmallLLM MemoryMB = %d, want ~1024", OptionalSmallLLM.Resources.MemoryMB)
@@ -499,5 +502,100 @@ func TestBuiltinCandidates(t *testing.T) {
 	// Unpinned built-ins are refused by Download without network.
 	if _, err := Download(context.Background(), DefaultClassifier, t.TempDir()); !errors.Is(err, ErrMissingSHA256) {
 		t.Fatalf("Download(DefaultClassifier) error = %v, want ErrMissingSHA256 until pinned", err)
+	}
+}
+
+// TestDefaultClassifierPin guards the pinned upstream snapshot:
+// exact revision, license findings, complete manifest with a hash
+// source per file, and the crucial negative fact that upstream has
+// no ONNX file — which is why DefaultClassifier itself must stay
+// unpinned and fail-closed (asserted in TestBuiltinCandidates).
+func TestDefaultClassifierPin(t *testing.T) {
+	pin := DefaultClassifierPin
+	if pin.Repo != "xxhama/bert-base-uncased-webattack" {
+		t.Errorf("pin repo = %q", pin.Repo)
+	}
+	if pin.Revision != "856ac73d78af600ec8005e5c6e52caedb6379484" {
+		t.Errorf("pin revision = %q, want the full commit SHA checked 2026-12-30", pin.Revision)
+	}
+	if len(pin.Revision) != 40 {
+		t.Errorf("pin revision %q is not a full 40-hex commit SHA (branches move, revisions must not)", pin.Revision)
+	}
+	if pin.License != "Apache-2.0" || pin.BaseLicense != "Apache-2.0" {
+		t.Errorf("pin licenses = %q / base %q, want Apache-2.0 for both (commercial use permitted)", pin.License, pin.BaseLicense)
+	}
+	if pin.BaseModel != "google-bert/bert-base-uncased" {
+		t.Errorf("pin base model = %q", pin.BaseModel)
+	}
+	if pin.CheckedAt == "" {
+		t.Error("pin must record when it was verified against upstream")
+	}
+
+	if len(pin.Files) != 8 {
+		t.Fatalf("pin manifest = %d files, want the complete 8-file snapshot", len(pin.Files))
+	}
+	seen := map[string]bool{}
+	var total int64
+	for _, f := range pin.Files {
+		if seen[f.Name] {
+			t.Errorf("duplicate manifest file %q", f.Name)
+		}
+		seen[f.Name] = true
+		if f.SizeBytes <= 0 {
+			t.Errorf("%s size = %d, want exact positive size", f.Name, f.SizeBytes)
+		}
+		total += f.SizeBytes
+		if len(f.SHA256) != 64 {
+			t.Errorf("%s SHA256 %q is not 64 hex characters", f.Name, f.SHA256)
+		}
+		for _, r := range f.SHA256 {
+			if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+				t.Errorf("%s SHA256 %q is not lowercase hex", f.Name, f.SHA256)
+				break
+			}
+		}
+		if f.SHA256Source != "hf-lfs-oid" && f.SHA256Source != "computed" {
+			t.Errorf("%s SHA256Source = %q, want hf-lfs-oid or computed (provenance must be recorded)", f.Name, f.SHA256Source)
+		}
+		if strings.HasSuffix(f.Name, ".onnx") {
+			t.Errorf("manifest contains %q: upstream publishes no ONNX file; if that changes, re-pin deliberately", f.Name)
+		}
+	}
+	if total != 438918408 {
+		t.Errorf("pin manifest total = %d bytes, want 438918408", total)
+	}
+
+	weights, ok := pin.File("model.safetensors")
+	if !ok {
+		t.Fatal("manifest missing model.safetensors")
+	}
+	if weights.SizeBytes != 437967876 {
+		t.Errorf("model.safetensors size = %d, want 437967876", weights.SizeBytes)
+	}
+	if weights.SHA256 != "efe43350974101d50868575914055be19e5c8c8a4043bdd3a6d88e9095b860e0" {
+		t.Errorf("model.safetensors SHA256 = %q, want the HF LFS oid at the pinned revision", weights.SHA256)
+	}
+	if weights.SHA256Source != "hf-lfs-oid" {
+		t.Errorf("model.safetensors hash source = %q, want hf-lfs-oid (obtained without downloading the weights)", weights.SHA256Source)
+	}
+	// Companion files the runtime needs must be pinned with the weights.
+	for _, name := range []string{"config.json", "tokenizer.json", "tokenizer_config.json", "vocab.txt", "special_tokens_map.json"} {
+		if _, ok := pin.File(name); !ok {
+			t.Errorf("manifest missing companion file %q", name)
+		}
+	}
+	if _, ok := pin.File("no-such-file"); ok {
+		t.Error("File(no-such-file) found, want not found")
+	}
+	wantURL := "https://huggingface.co/xxhama/bert-base-uncased-webattack/resolve/" +
+		"856ac73d78af600ec8005e5c6e52caedb6379484/model.safetensors"
+	if got := pin.ResolveURL(weights); got != wantURL {
+		t.Errorf("ResolveURL = %q, want %q", got, wantURL)
+	}
+	// The downloadable spec must not silently adopt the safetensors
+	// hash: that would enable fetching an artifact the ONNX engine
+	// cannot run. Fail-closed until a runnable artifact is pinned.
+	if DefaultClassifier.SHA256 == weights.SHA256 {
+		t.Error("DefaultClassifier.SHA256 must not be the safetensors hash")
 	}
 }

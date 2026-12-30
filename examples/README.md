@@ -1,7 +1,9 @@
 # YingShield example configurations
 
 Copy one of these, replace `example.com` and the upstream addresses
-with your own, then start YingShield with it:
+with your own, add your own `challenge_secret` for production (see
+the field table below — the examples omit it on purpose), then start
+YingShield with it:
 
 ```sh
 yingshield -config examples/minimal.json
@@ -27,7 +29,7 @@ server.
 | `listen` | Address the WAF proxy listens on, `host:port`. `:8080` means all interfaces. |
 | `panel_listen` | Management panel address. Keep it on `127.0.0.1` unless you deliberately expose it; it must differ from `listen`. |
 | `level` | Coarse protection preset: `low`, `medium`, `high` or `under_attack`. Fine-grained tuning is a commercial-edition feature. |
-| `challenge_secret` | Signs human-verification cookies; at least 16 characters. Optional: when omitted, an ephemeral secret is generated and verified cookies reset on restart. Set it in production so restarts do not re-challenge every visitor. The placeholder in these examples is public — replace it, e.g. `openssl rand -hex 32`. |
+| `challenge_secret` | Signs human-verification cookies; at least 16 characters. Optional: when omitted, an ephemeral secret is generated and verified cookies reset on restart. The shipped examples deliberately omit it — any value printed in documentation would be public, and known placeholder values (e.g. `replace-with-a-long-random-secret`) are rejected at load time so they cannot be shipped by accident. Set your own in production so restarts do not re-challenge every visitor, e.g. generate one with `openssl rand -hex 32` and add `"challenge_secret": "<that value>"`. Never copy a secret value from an example or document. |
 | `zones[].zone` | The registrable domain being protected, e.g. `example.com` or `example.com.cn`. A bare IP also works and occupies the zone slot. |
 | `zones[].sites[].host` | One protected hostname inside the zone (the apex or a subdomain). Bare hostname only: no scheme, port or path. |
 | `zones[].sites[].upstream` | Where clean traffic is proxied: an `http://` or `https://` URL with a host, no credentials, query or fragment. |

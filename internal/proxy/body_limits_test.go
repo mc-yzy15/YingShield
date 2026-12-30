@@ -258,12 +258,26 @@ func TestBodyLimitGzipPassthroughOverLimit(t *testing.T) {
 	if err != nil || !bytes.Equal(roundTrip, plaintext) {
 		t.Fatalf("gunzipped upstream body differs from plaintext (err=%v)", err)
 	}
-	// Inspection saw only the raw compressed prefix.
+	// Inspection saw bounded decompressed plaintext from the raw
+	// prefix, marked truncated and opaque: the full plaintext was
+	// never inspected, and that must carry a score signal.
 	if rc == nil || !rc.BodyTruncated {
 		t.Fatal("BodyTruncated = false for over-limit gzip body")
 	}
-	if !bytes.Equal(rc.Body, compressed[:limit]) {
-		t.Fatalf("rc.Body is not the first %d raw compressed bytes", limit)
+	if len(rc.Body) > limit {
+		t.Fatalf("rc.Body is %d bytes, want <= inspection limit %d", len(rc.Body), limit)
+	}
+	if !bytes.HasPrefix(plaintext, rc.Body) {
+		t.Fatal("rc.Body is not a prefix of the decompressed plaintext")
+	}
+	opaque := false
+	for _, d := range rc.Decisions {
+		if d.Module == "proxy" && d.Score > 0 {
+			opaque = true
+		}
+	}
+	if !opaque {
+		t.Fatalf("no opaque-body score signal in decisions %v", rc.Decisions)
 	}
 }
 

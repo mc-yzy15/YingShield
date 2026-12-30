@@ -1,10 +1,13 @@
 package crsimport
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/mc-yzy15/YingShield/internal/crs"
+	"github.com/mc-yzy15/YingShield/internal/crsdata"
+	"github.com/mc-yzy15/YingShield/internal/crsengine"
 )
 
 // baseRule is a valid PL1 CRITICAL detection rule that both Convert
@@ -437,5 +440,71 @@ func TestConvertTransformationAlias(t *testing.T) {
 	}
 	if len(got.Transformations) != 2 || got.Transformations[1] != "removetag" {
 		t.Errorf("Transformations = %v, want [none removetag]", got.Transformations)
+	}
+}
+
+// syntheticIncluded builds n structurally valid included rules.
+func syntheticIncluded(n int) []crsengine.Rule {
+	rules := make([]crsengine.Rule, n)
+	for i := range rules {
+		rules[i] = crsengine.Rule{ID: fmt.Sprintf("9%05d", i), Phase: 2, Score: 5}
+	}
+	return rules
+}
+
+// TestValidateIncludedRulesFailClosed is the import-side H4
+// regression test: an empty tree (zero included rules) or an
+// abnormally small result must be rejected before anything is
+// written over the embedded ruleset; the pinned size passes.
+func TestValidateIncludedRulesFailClosed(t *testing.T) {
+	cases := []struct {
+		name    string
+		rules   []crsengine.Rule
+		wantErr string // substring; empty means success
+	}{
+		{"nil from empty tree", nil, "no rules"},
+		{"empty slice", []crsengine.Rule{}, "no rules"},
+		{"one rule", syntheticIncluded(1), "below the fail-closed floor"},
+		{"just below floor", syntheticIncluded(MinIncludedRules - 1), "below the fail-closed floor"},
+		{"at floor", syntheticIncluded(MinIncludedRules), ""},
+		{"pinned subset size", syntheticIncluded(124), ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateIncludedRules(tc.rules)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("ValidateIncludedRules error: %v, want success", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("ValidateIncludedRules error = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+
+	// Structural corruption is rejected even at full size.
+	dup := syntheticIncluded(MinIncludedRules)
+	dup[1].ID = dup[0].ID
+	if err := ValidateIncludedRules(dup); err == nil ||
+		!strings.Contains(err.Error(), "duplicate top-level rule ID") {
+		t.Errorf("ValidateIncludedRules(duplicate ID) = %v, want duplicate-ID error", err)
+	}
+	zero := syntheticIncluded(MinIncludedRules)
+	zero[0].Score = 0
+	if err := ValidateIncludedRules(zero); err == nil ||
+		!strings.Contains(err.Error(), "non-positive score") {
+		t.Errorf("ValidateIncludedRules(zero score) = %v, want non-positive-score error", err)
+	}
+}
+
+// TestImportFloorMatchesLoadFloor keeps the import-side floor and
+// the load-side floor (crsdata.MinRules) from drifting apart: an
+// import the tool accepts must always be a set the loader accepts.
+func TestImportFloorMatchesLoadFloor(t *testing.T) {
+	if MinIncludedRules != crsdata.MinRules {
+		t.Errorf("MinIncludedRules = %d, crsdata.MinRules = %d; floors must match",
+			MinIncludedRules, crsdata.MinRules)
 	}
 }

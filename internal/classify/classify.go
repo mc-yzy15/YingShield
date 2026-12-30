@@ -217,7 +217,7 @@ func Classify(rc *core.RequestContext, known func(method, path string) bool) Res
 		f.add(25, false, "backslash path separator")
 		decoded = strings.ReplaceAll(decoded, "\\", "/")
 	}
-	decoded = foldUnicodeSeparators(decoded, &f)
+	decoded = foldUnicodeTricks(decoded, &f)
 
 	segments := splitSegments(decoded, &f)
 	canonical := canonicalPath(segments)
@@ -410,23 +410,57 @@ func overlongASCII(s string) (byte, int) {
 			return byte(v), 3
 		}
 	}
+	if len(s) >= 4 && s[0] == 0xF0 && s[1]&0xC0 == 0x80 &&
+		s[2]&0xC0 == 0x80 && s[3]&0xC0 == 0x80 {
+		v := int(s[1]&0x3F)<<12 | int(s[2]&0x3F)<<6 | int(s[3]&0x3F)
+		if v < 0x80 {
+			return byte(v), 4
+		}
+	}
 	return 0, 0
 }
 
-// foldUnicodeSeparators maps Unicode look-alikes of '/', '\' and '.'
-// to ASCII so "‥／.env" style tricks are seen by segment checks.
-func foldUnicodeSeparators(s string, f *finding) string {
-	if !strings.ContainsAny(s, "／＼∕⁄∖．․。‥") {
+// foldUnicodeTricks maps Unicode look-alikes of '/', '\' and '.'
+// to ASCII so "‥／.env" style tricks are seen by segment checks,
+// and strips invisible characters (zero-width space/joiner, BOM,
+// soft hyphen) that can split a sensitive stem past a token check
+// ("credentials<U+200B>.json") on origins that ignore them.
+// Bidirectional controls are filename-spoofing material and are
+// severe outright.
+func foldUnicodeTricks(s string, f *finding) string {
+	if !strings.ContainsAny(s, "／＼∕⁄∖．․。‥\u200b\u200c\u200d\ufeff\u00ad\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069") {
 		return s
 	}
-	f.add(25, false, "unicode separator look-alike in path")
 	r := strings.NewReplacer(
 		"／", "/", "∕", "/", "⁄", "/",
 		"＼", "/", "∖", "/",
 		"．", ".", "․", ".", "。", ".",
 		"‥", "..",
 	)
-	return r.Replace(s)
+	s = r.Replace(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	invisible, bidi := false, false
+	for _, c := range s {
+		switch {
+		case c == '\u200b' || c == '\u200c' || c == '\u200d' || c == '\ufeff' || c == '\u00ad':
+			invisible = true // dropped
+		case c >= '\u202a' && c <= '\u202e' || c >= '\u2066' && c <= '\u2069':
+			bidi = true // dropped
+		default:
+			b.WriteRune(c)
+		}
+	}
+	if invisible {
+		f.add(25, false, "invisible unicode character in path")
+	}
+	if bidi {
+		f.add(60, true, "bidirectional control character in path")
+	}
+	if !invisible && !bidi {
+		f.add(25, false, "unicode separator look-alike in path")
+	}
+	return b.String()
 }
 
 // splitSegments splits the decoded path, applying per-segment
@@ -506,24 +540,32 @@ func canonicalPath(segments []string) string {
 // inspectSegments is where static disguises are caught. It runs on the
 // decoded segments, so every encoding variant has already been folded.
 func inspectSegments(segments []string, base, ext string, f *finding) {
-	for _, seg := range segments {
-		lower := strings.ToLower(seg)
+	lowerSegs := make([]string, len(segments))
+	for i, seg := range segments {
+		lowerSegs[i] = strings.ToLower(seg)
 		switch {
 		case seg == "..":
 			f.add(80, true, "path traversal segment")
 		case seg == ".":
 			f.add(10, false, "dot segment in path")
-		case isSensitiveDir(lower):
+		case isSensitiveDir(lowerSegs[i]):
 			f.add(70, true, "sensitive directory in path")
-		case strings.HasPrefix(lower, ".env"):
+		case strings.HasPrefix(lowerSegs[i], ".env"):
 			// .env, .env.local, .env.css — any suffix, any depth.
 			f.add(70, true, "environment file in path")
-		case strings.HasPrefix(lower, ".") && lower != ".well-known":
+		case strings.HasPrefix(lowerSegs[i], ".") && lowerSegs[i] != ".well-known":
 			// Hidden directory or file at any depth (/.config/x.css).
 			// .well-known is the one legitimate public dot-directory.
 			f.add(50, true, "hidden path segment")
 		}
 	}
+	if hasSensitiveSequence(lowerSegs) {
+		// /etc/passwd, /proc/self/environ, /windows/system32/... —
+		// operating-system credential/process paths are never a
+		// page route, whatever client asks or suffix they wear.
+		f.add(70, true, "operating-system sensitive path")
+	}
+	inspectIntermediateSegments(lowerSegs, ext, f)
 	if base == "" {
 		return
 	}
@@ -541,7 +583,11 @@ func inspectSegments(segments []string, base, ext string, f *finding) {
 	// extension chain. A dangerous link anywhere in the chain means
 	// the final extension is a costume: shell.php.png, data.sql.css,
 	// config.js.bak (bak is the final link there, also dangerous).
+	// Tokens are space-trimmed before matching: "shell.php .css"
+	// and "credentials .json" resolve to the unspaced file on
+	// stacks that strip spaces around the dot.
 	for i, tok := range tokens[1:] {
+		tok = strings.TrimSpace(tok)
 		isFinal := i == len(tokens)-2
 		switch {
 		case isDangerousExt(tok) && !isFinal:
@@ -558,7 +604,7 @@ func inspectSegments(segments []string, base, ext string, f *finding) {
 	// file itself, not a disguise of it, and must not score less than
 	// credentials.css. A bare extensionless stem (/admin/credentials,
 	// a plausible management page) is left to the API-shape rules.
-	if len(tokens) >= 2 && isSoftSensitiveStem(tokens[0]) {
+	if len(tokens) >= 2 && isSoftSensitiveStem(strings.TrimSpace(tokens[0])) {
 		f.add(60, true, "credential-material file name")
 	}
 	// Hidden file that is not .well-known: /.hidden.css, /.config/x.
@@ -577,6 +623,129 @@ func inspectSegments(segments []string, base, ext string, f *finding) {
 	}
 }
 
+// hasSensitiveSequence matches operating-system paths that are
+// credential or process material on any host: /etc/passwd,
+// /etc/shadow, /proc/self/... (environ, cmdline, fd, maps),
+// /proc/<pid>/..., and the Windows system32 tree. These used to
+// score Page/0 for a browser-shaped request — exactly the shape a
+// scanner spoofs.
+func hasSensitiveSequence(lowerSegs []string) bool {
+	for i := 0; i+1 < len(lowerSegs); i++ {
+		a, b := lowerSegs[i], lowerSegs[i+1]
+		switch {
+		case a == "etc" && (b == "passwd" || b == "shadow" || b == "sudoers" || b == "gshadow"):
+			return true
+		case a == "proc" && (b == "self" || b == "thread-self" || isAllDigits(b)):
+			return true
+		case (a == "windows" || a == "winnt") && b == "system32":
+			return true
+		case a == "system32" && (b == "config" || b == "drivers"):
+			return true
+		}
+	}
+	return false
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// inspectIntermediateSegments closes the PATH_INFO disguise: a
+// dangerous or sensitive file as a NON-final segment wearing a
+// static final segment — /shell.php/foo.css, /wp-config.php/x.png,
+// /credentials.json/foo.css, /db.sql/foo.css — used to classify
+// Static/0 because only the basename's extension chain was
+// inspected. With a static final extension the intermediate file
+// is the target and the tail is the costume: severe. With an
+// extensionless/dynamic tail it is PATH_INFO execution shape
+// (/shell.php/foo), which legitimate PHP routing also produces
+// (/index.php/about), so it is scored, not condemned — lightly
+// for the conventional index/default entry points and for
+// archive/binary segments (/archive.zip/extract), harder for
+// everything else. A credential-material intermediate file is
+// severe whatever the tail: it is never a route prefix.
+func inspectIntermediateSegments(lowerSegs []string, ext string, f *finding) {
+	if len(lowerSegs) < 2 {
+		return
+	}
+	staticTail := isStaticExt(ext)
+	for _, seg := range lowerSegs[:len(lowerSegs)-1] {
+		if seg == "credentials" || seg == "secrets" {
+			// /secrets/app.css is a costume; /credentials/list is
+			// a plausible management page and stays clean.
+			if staticTail {
+				f.add(60, true, "credential directory with static tail")
+			}
+			continue
+		}
+		if isHardSensitiveFile(seg) {
+			f.add(70, true, "sensitive file as path prefix")
+			continue
+		}
+		if strings.HasSuffix(seg, "~") {
+			if staticTail {
+				f.add(60, true, "editor backup file as path prefix")
+			} else {
+				f.add(30, false, "editor backup file as path prefix")
+			}
+			continue
+		}
+		tokens := strings.Split(seg, ".")
+		if len(tokens) < 2 {
+			continue
+		}
+		stem := strings.TrimSpace(tokens[0])
+		if isSoftSensitiveStem(stem) {
+			f.add(60, true, "credential-material file as path prefix")
+			continue
+		}
+		for _, tok := range tokens[1:] {
+			tok = strings.TrimSpace(tok)
+			if tok == "com" {
+				// example.com as a redirect/proxy segment is a
+				// hostname, not a DOS executable.
+				continue
+			}
+			if isSoftSensitiveStem(tok) {
+				f.add(60, true, "sensitive file stem as path prefix")
+				break
+			}
+			if !isDangerousExt(tok) {
+				continue
+			}
+			switch {
+			case staticTail:
+				f.add(70, true, "dangerous file as path prefix with static tail ."+safeExt(tok))
+			case stem == "index" || stem == "default" || isArchiveOrBinaryExt(tok):
+				f.add(10, false, "file-extension path prefix ."+safeExt(tok))
+			default:
+				f.add(30, false, "dangerous file as path prefix ."+safeExt(tok))
+			}
+			break // one finding per segment is enough
+		}
+	}
+}
+
+// isArchiveOrBinaryExt is the subset of dangerous extensions that
+// legitimately appears as a path prefix in download/extraction
+// routes, so the non-static-tail score stays light.
+func isArchiveOrBinaryExt(ext string) bool {
+	switch ext {
+	case "zip", "tar", "gz", "tgz", "rar", "7z",
+		"exe", "dll", "so", "jar", "war", "com", "bat", "cmd", "ps1":
+		return true
+	}
+	return false
+}
+
 func isSensitiveDir(seg string) bool {
 	switch seg {
 	case ".git", ".svn", ".hg", ".aws", ".ssh", ".kube", ".docker",
@@ -593,18 +762,52 @@ func isHardSensitiveFile(lowerBase string) bool {
 	if i := strings.IndexByte(stem, '.'); i > 0 {
 		stem = stem[:i]
 	}
+	stem = strings.TrimSpace(stem)
+	tokens := strings.Split(lowerBase, ".")
+	hasSuffix := len(tokens) >= 2
 	switch stem {
 	case ".htpasswd", ".htaccess", ".npmrc", ".dockercfg", ".my",
 		"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+		"authorized_keys", "known_hosts",
 		"wp-config", "web", "appsettings", "phpinfo":
-		// "web"/"appsettings" only count with a config-ish suffix;
-		// handled below to avoid flagging web.css / appsettings.js.
+		// "web"/"appsettings" only count with a config token
+		// anywhere in the chain — appsettings.Production.json is
+		// the real ASP.NET leak, and the old prefix check
+		// (appsettings.json*) missed every environment variant.
+		// web.css / appsettings.js stay clean.
 		if stem == "web" || stem == "appsettings" || stem == ".my" {
-			return strings.HasPrefix(lowerBase, stem+".config") ||
-				strings.HasPrefix(lowerBase, stem+".json") ||
-				strings.HasPrefix(lowerBase, stem+".xml") ||
-				strings.HasPrefix(lowerBase, stem+".cnf")
+			for _, tok := range tokens[1:] {
+				switch strings.TrimSpace(tok) {
+				case "config", "json", "xml", "cnf":
+					return true
+				}
+			}
+			return false
 		}
+		return true
+	case "apikey", "api_key", "api-key",
+		"access_token", "access-token", "refresh_token", "refresh-token",
+		"private_key", "private-key", "keystore":
+		// Credential-material stems that used to score only as an
+		// unknown JSON API (30). A suffix is required: a bare
+		// extensionless route keeps the API-shape verdict.
+		return hasSuffix
+	case "auth", "wallet":
+		// auth.json (Composer credentials) and wallet.json are
+		// credential files; auth.js / wallet.js are ordinary
+		// frontend modules and stay clean.
+		if hasSuffix {
+			switch strings.TrimSpace(tokens[1]) {
+			case "json", "yml", "yaml", "toml", "txt":
+				return true
+			}
+		}
+		return false
+	}
+	if hasSuffix && (strings.Contains(stem, "service-account") ||
+		strings.Contains(stem, "service_account")) {
+		// GCP service-account key files: service-account.json,
+		// service_account_key.json, my-service-account-prod.json.
 		return true
 	}
 	return false
@@ -627,7 +830,8 @@ func isSoftSensitiveStem(tok string) bool {
 	for _, part := range strings.FieldsFunc(tok, func(r rune) bool {
 		return r == '-' || r == '_'
 	}) {
-		if part == "credentials" || part == "secrets" {
+		if part == "credentials" || part == "secrets" ||
+			part == "passwd" || part == "htpasswd" {
 			return true
 		}
 	}
@@ -645,16 +849,16 @@ func isDangerousExt(ext string) bool {
 	}
 	switch ext {
 	case // backup / editor artefacts
-		"bak", "old", "orig", "save", "swp", "swo", "tmp", "backup",
+		"bak", "bkp", "old", "orig", "save", "swp", "swo", "tmp", "backup",
 		// data / credential / config material
-		"sql", "db", "sqlite", "sqlite3", "mdb", "log", "ini", "conf",
+		"sql", "db", "sqlite", "sqlite3", "mdb", "rdb", "log", "ini", "conf",
 		"env", "pem", "key", "p12", "pfx", "keystore",
 		"yml", "yaml", "toml", "cfg", "cnf", "config", "properties",
 		"tfstate", "tfvars", "kdbx", "ovpn", "ppk",
 		// executable / server-side code, incl. the ASP.NET handler
 		// family (asa/asax/ascx/ashx/asmx/axd) and JSP/CF variants
 		"php", "phtml", "phar", "phps", "inc",
-		"asp", "aspx", "asa", "asax", "ascx", "ashx", "asmx", "axd",
+		"asp", "aspx", "asa", "asax", "ascx", "ashx", "asmx", "axd", "svc",
 		"jsp", "jspx", "jsw", "jsv", "jspa", "jhtml",
 		"cfm", "cfml", "cfc", "pl", "cgi", "py", "pyc", "pyo",
 		"rb", "rhtml", "erb", "shtml", "stm",
@@ -687,7 +891,7 @@ func isDynamicPageExt(ext string) bool {
 		return true
 	}
 	switch ext {
-	case "php", "phtml", "asp", "aspx", "asa", "asax", "ascx",
+	case "php", "phtml", "asp", "aspx", "asa", "asax", "ascx", "svc",
 		"jsp", "jspx", "cfm", "cfml", "pl",
 		"cgi", "py", "rb", "shtml":
 		return true
@@ -725,15 +929,19 @@ func isStaticExt(ext string) bool {
 // A full browser-UA + HTML-Accept spoof still reads as a page; UA is
 // a weak signal and the behaviour/inventory layers own that case.
 func looksLikeAPI(rc *core.RequestContext, method string, segments []string, ext string) (bool, string) {
-	ct := strings.ToLower(rc.ContentType)
+	ct := contentTypeOf(rc)
 	accept := ""
 	if rc.Headers != nil {
 		accept = strings.ToLower(rc.Headers.Get("Accept"))
 	}
-	jsonish := strings.Contains(ct, "json") || strings.Contains(accept, "application/json") ||
-		strings.Contains(accept, "+json")
+	// API media types beyond JSON: gRPC/protobuf/msgpack/CBOR
+	// bodies and SSE streams are never page navigations, and a
+	// JSON Content-Type that only exists in the header (parsed
+	// field unset) counts exactly like the parsed field.
+	jsonish := isAPIMediaSignal(ct) || isAPIMediaSignal(accept)
 	browserNav := isBrowserUA(userAgentOf(rc)) &&
-		strings.Contains(accept, "text/html") && !jsonish
+		strings.Contains(accept, "text/html") && !jsonish &&
+		!isFetchSignal(rc)
 
 	lower := make([]string, len(segments))
 	for i, s := range segments {
@@ -753,8 +961,9 @@ func looksLikeAPI(rc *core.RequestContext, method string, segments []string, ext
 			return true, "versioned API path segment /" + seg
 		}
 	}
-	if ext == "json" || ext == "jsonapi" {
-		return true, "JSON endpoint extension"
+	if ext == "json" || ext == "jsonapi" || ext == "ndjson" ||
+		ext == "jsonl" || ext == "graphql" || ext == "gql" {
+		return true, "JSON/API endpoint extension"
 	}
 	if strings.HasPrefix(strings.ToLower(rc.Host), "api.") && ext == "" {
 		return true, "api.* host with extensionless path"
@@ -768,7 +977,7 @@ func looksLikeAPI(rc *core.RequestContext, method string, segments []string, ext
 	switch {
 	case write:
 		if jsonish {
-			return true, "mutating method with JSON content negotiation"
+			return true, "mutating method with API media type"
 		}
 		if isFormContentType(ct) && !isStaticExt(ext) {
 			// A form submission to an unlisted endpoint is only a
@@ -789,7 +998,7 @@ func looksLikeAPI(rc *core.RequestContext, method string, segments []string, ext
 			// asks. Static/dynamic extensions never reach here
 			// as API shape; they keep their own buckets.
 			if jsonish {
-				return true, "JSON content negotiation on extensionless path"
+				return true, "API media type on extensionless path"
 			}
 			return true, "extensionless path from non-browser client"
 		}
@@ -841,12 +1050,63 @@ func isBrowserUA(ua string) bool {
 	return false
 }
 
-// hasAPIClientHeaders reports XHR / API-key / Bearer markers.
+// contentTypeOf prefers the parsed field, falling back to the
+// header, lower-cased. A pipeline that only fills Headers must
+// not lose the JSON/form signal.
+func contentTypeOf(rc *core.RequestContext) string {
+	ct := rc.ContentType
+	if ct == "" && rc.Headers != nil {
+		ct = rc.Headers.Get("Content-Type")
+	}
+	return strings.ToLower(ct)
+}
+
+// isAPIMediaSignal reports whether a Content-Type or Accept value
+// names an API media type: JSON (incl. +json), GraphQL, NDJSON,
+// gRPC/protobuf, MessagePack, CBOR or an SSE stream.
+func isAPIMediaSignal(v string) bool {
+	for _, marker := range []string{
+		"json", "graphql", "ndjson", "grpc", "protobuf",
+		"msgpack", "cbor", "event-stream",
+	} {
+		if strings.Contains(v, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// isFetchSignal reports fetch/XHR/WebSocket markers that a plain
+// browser navigation never sends, however HTML-shaped the Accept
+// claims to be: Sec-Fetch-Dest: empty (fetch/XHR), Sec-Fetch-Mode:
+// cors, a WebSocket Upgrade, or a method-override header.
+func isFetchSignal(rc *core.RequestContext) bool {
+	if rc.Headers == nil {
+		return false
+	}
+	if strings.EqualFold(rc.Headers.Get("Sec-Fetch-Dest"), "empty") {
+		return true
+	}
+	if strings.EqualFold(rc.Headers.Get("Sec-Fetch-Mode"), "cors") {
+		return true
+	}
+	if strings.Contains(strings.ToLower(rc.Headers.Get("Upgrade")), "websocket") {
+		return true
+	}
+	return rc.Headers.Get("X-HTTP-Method-Override") != "" ||
+		rc.Headers.Get("X-Method-Override") != ""
+}
+
+// hasAPIClientHeaders reports XHR / API-key / Bearer / fetch
+// markers.
 func hasAPIClientHeaders(rc *core.RequestContext) bool {
 	if rc.Headers == nil {
 		return false
 	}
 	if strings.EqualFold(rc.Headers.Get("X-Requested-With"), "XMLHttpRequest") {
+		return true
+	}
+	if isFetchSignal(rc) {
 		return true
 	}
 	for _, name := range []string{"X-Api-Key", "Api-Key", "X-Auth-Token", "X-Access-Token"} {
@@ -873,7 +1133,7 @@ func isFormPost(rc *core.RequestContext, method string) bool {
 	if method != "POST" {
 		return false
 	}
-	return isFormContentType(strings.ToLower(rc.ContentType))
+	return isFormContentType(contentTypeOf(rc))
 }
 
 func isFormContentType(ct string) bool {
@@ -928,8 +1188,8 @@ func safeExt(ext string) string {
 // excluded; they are scored, not condemned, in Classify.
 func isSensitiveFinalExt(ext string) bool {
 	switch ext {
-	case "bak", "old", "orig", "save", "swp", "swo", "tmp", "backup",
-		"sql", "db", "sqlite", "sqlite3", "mdb", "log", "ini", "conf",
+	case "bak", "bkp", "old", "orig", "save", "swp", "swo", "tmp", "backup",
+		"sql", "db", "sqlite", "sqlite3", "mdb", "rdb", "log", "ini", "conf",
 		"env", "pem", "key", "p12", "pfx", "keystore",
 		// config-file extensions: /config.yml, /settings.toml and
 		// friends are server configuration, never public resources

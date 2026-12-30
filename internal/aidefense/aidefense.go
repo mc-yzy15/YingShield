@@ -1,23 +1,34 @@
 // Package aidefense wires the AI-defense layers into one pipeline
 // module: endpoint inventory + request classification + schema
-// validation + AI inspection of unusual requests.
+// validation + AI inspection of unusual requests, plus
+// post-response pentest chain tracking fed by the data plane
+// through PostResponseHook (see postresponse.go).
 //
-// Honest status: the local BERT inference engine is not yet wired
-// (see internal/localmodel ENGINE.md); local mode currently runs
-// the labelled heuristic fallback, confidence-capped so it can
-// never block on its own. Cloud mode calls the Yingguang-provided
-// endpoint only; there is no user-supplied endpoint.
+// Honest status: local mode goes through
+// localmodel.NewOrHeuristic — a real ONNX-backed classifier only
+// when the binary was built with -tags yingshield_ort and a model
+// plus vocab are present at the configured paths; otherwise the
+// labelled heuristic fallback, confidence-capped so it can never
+// block on its own, with the degradation reason in the provider
+// name (see localClassifier). Cloud mode calls the
+// Yingguang-provided endpoint only; there is no user-supplied
+// endpoint. If the cloud provider cannot be constructed, the
+// module falls back to the same local path and reports itself
+// degraded — it never claims cloud while serving local.
 package aidefense
 
 import (
 	"context"
+	"os"
 	"strings"
+	"time"
 
 	"github.com/mc-yzy15/YingShield/internal/aicheck"
 	"github.com/mc-yzy15/YingShield/internal/classify"
 	"github.com/mc-yzy15/YingShield/internal/cloudmodel"
 	"github.com/mc-yzy15/YingShield/internal/config"
 	"github.com/mc-yzy15/YingShield/internal/core"
+	"github.com/mc-yzy15/YingShield/internal/detect"
 	"github.com/mc-yzy15/YingShield/internal/endpoint"
 	"github.com/mc-yzy15/YingShield/internal/localmodel"
 )
@@ -28,6 +39,53 @@ type Module struct {
 	registry *endpoint.Registry
 	ai       *aicheck.Module
 	provider string
+	// tracker + pentest implement post-response chain scoring
+	// (see postresponse.go). Both are always present on a
+	// constructed module; they simply stay empty until the data
+	// plane wires PostResponse.
+	tracker *detect.PentestTracker
+	pentest *pentestState
+	// now is the injectable time source for tests.
+	now func() time.Time
+}
+
+// cloudModelName is the vendor-issued model name on the
+// Yingguang-provided cloud channel. Like cloudmodel's endpoint
+// constant it is baked in by the vendor, not user-configurable:
+// Community Edition has no custom-model field, and a config naming
+// one is rejected as an unknown field. Replace together with the
+// endpoint when the real channel is issued.
+const cloudModelName = "yingshield-cloud-classifier"
+
+// Local model locations. config.AIDefenseConfig deliberately has
+// no model-path field (coarse Community preset), so the paths
+// follow the documented deployment convention
+// (docs/DEPLOYMENT-AI.md §3.1) with an environment override for
+// non-systemd layouts (containers, development). The override
+// only relocates YingShield's own model files; it cannot point
+// inspection at a third-party service.
+const (
+	defaultLocalModelPath = "/var/lib/yingshield/models/bert-base-uncased-webattack.onnx"
+	defaultLocalVocabPath = "/var/lib/yingshield/models/vocab.txt"
+	envLocalModelPath     = "YINGSHIELD_LOCAL_MODEL_PATH"
+	envLocalVocabPath     = "YINGSHIELD_LOCAL_MODEL_VOCAB_PATH"
+)
+
+// localClassifier builds the local inspection provider through
+// localmodel.NewOrHeuristic: the real ONNX classifier when it can
+// actually run (yingshield_ort build, model + vocab present,
+// shared library loadable), otherwise the labelled heuristic
+// fallback whose Name carries the degradation reason.
+func localClassifier() localmodel.Classifier {
+	modelPath := os.Getenv(envLocalModelPath)
+	if modelPath == "" {
+		modelPath = defaultLocalModelPath
+	}
+	vocabPath := os.Getenv(envLocalVocabPath)
+	if vocabPath == "" {
+		vocabPath = defaultLocalVocabPath
+	}
+	return localmodel.NewOrHeuristic(modelPath, localmodel.Options{VocabPath: vocabPath})
 }
 
 // New builds the module from config. Returns nil when disabled.
@@ -35,22 +93,44 @@ func New(cfg config.AIDefenseConfig) *Module {
 	if !cfg.Enabled || cfg.Mode == config.AIModeOff {
 		return nil
 	}
-	m := &Module{cfg: cfg, registry: endpoint.NewRegistry(endpoint.DefaultConfig())}
+	m := &Module{
+		cfg:      cfg,
+		registry: endpoint.NewRegistry(endpoint.DefaultConfig()),
+		tracker:  detect.NewPentestTracker(detect.PentestConfig{}),
+		pentest:  newPentestState(),
+		now:      time.Now,
+	}
 	var provider aicheck.Provider
 	switch cfg.Mode {
 	case config.AIModeCloud:
-		cp, err := cloudmodel.New(cloudmodel.Config{APIKey: cfg.CloudAPIKey})
+		cp, err := cloudmodel.New(cloudmodel.Config{
+			APIKey: cfg.CloudAPIKey,
+			Model:  cloudModelName,
+		})
 		if err != nil {
-			provider = &localAdapter{p: localmodel.NewHeuristicProvider()}
-			m.provider = "local heuristic fallback (cloud config invalid)"
+			// Degraded, and labelled as such in every surface
+			// (ProviderName, aicheck stats, panel): cloud was
+			// configured but is not what serves inspections.
+			local := localClassifier()
+			// aicheck truncates provider names to 64 runes in
+			// stats, so the adapter name is a short label with
+			// both markers up front; ProviderName keeps the
+			// full detail for logs and the panel.
+			serving := local.Name()
+			if strings.Contains(serving, "heuristic") {
+				serving = "local-heuristic-fallback"
+			}
+			provider = &localAdapter{p: local,
+				name: "degraded: cloud unavailable; serving " + serving}
+			m.provider = "degraded: cloud model unavailable (invalid cloud config); serving " + local.Name()
 		} else {
 			provider = &cloudAdapter{p: cp}
 			m.provider = "cloud (Yingguang-provided)"
 		}
-		m.provider = "cloud (Yingguang-provided)"
 	default:
-		provider = &localAdapter{p: localmodel.NewHeuristicProvider()}
-		m.provider = "local heuristic fallback (BERT engine not yet wired)"
+		local := localClassifier()
+		provider = &localAdapter{p: local}
+		m.provider = local.Name()
 	}
 	m.ai = aicheck.New(aicheck.Config{
 		Provider: provider,
@@ -78,9 +158,12 @@ func (m *Module) Inspect(ctx context.Context, rc *core.RequestContext) core.Deci
 		return m.registry.Match(method, path) != nil
 	}
 	res := classify.Classify(rc, known)
-	if m.cfg.EndpointDiscovery {
-		m.registry.Observe(rc)
-	}
+	// Endpoint learning deliberately does not happen here:
+	// Inspect is status-blind, so learning here would count
+	// 404/403 probes as endpoint samples. PostResponse learns
+	// via registry.ObserveWithStatus once the final status is
+	// known (the data plane wires it whenever this module
+	// exists; see postresponse.go).
 	// Severe disguise / sensitive file: block outright.
 	if res.RiskDelta >= 70 {
 		return core.Decision{Action: core.ActionBlock, Score: res.RiskDelta,
@@ -130,6 +213,14 @@ func (m *Module) Inspect(ctx context.Context, rc *core.RequestContext) core.Deci
 			reasons = append(reasons, d.Reason)
 		}
 	}
+	// Post-response chain score from this client's earlier
+	// requests (enumeration/retry/oracle behaviour). Capped by
+	// the tracker, so it can push a request to challenge
+	// territory in combination but never blocks alone.
+	if chain, reason := m.pentestContribution(rc); chain > 0 {
+		score += chain
+		reasons = append(reasons, reason)
+	}
 	if unknown && m.cfg.UnknownAPIPolicy == config.UnknownAPIChallenge {
 		return core.Decision{Action: core.ActionChallenge, Score: max(score, 60), Module: m.Name(),
 			Reason: "unknown API endpoint: " + strings.Join(reasons, "; ")}
@@ -145,11 +236,25 @@ func (m *Module) Inspect(ctx context.Context, rc *core.RequestContext) core.Deci
 	return core.Decision{Action: core.ActionAllow, Module: m.Name()}
 }
 
-// localAdapter caps heuristic confidence at 0.85 so the fallback
-// can trigger a challenge but never block alone.
-type localAdapter struct{ p *localmodel.HeuristicProvider }
+// localAdapter adapts a localmodel.Classifier (real ONNX model
+// or labelled heuristic degradation) to aicheck.Provider. Name
+// defaults to the classifier's own name so stats and the panel
+// report exactly what serves; the cloud-failure path overrides
+// it with a degraded label. Heuristic confidence is capped at
+// 0.85 so the fallback can trigger a challenge but never block
+// alone; a real model's confidence is passed through uncapped.
+type localAdapter struct {
+	p    localmodel.Classifier
+	name string // empty: use p.Name()
+}
 
-func (a *localAdapter) Name() string { return "local-heuristic-fallback" }
+func (a *localAdapter) Name() string {
+	if a.name != "" {
+		return a.name
+	}
+	return a.p.Name()
+}
+
 func (a *localAdapter) Classify(ctx context.Context, in aicheck.Input) (aicheck.Verdict, error) {
 	v, err := a.p.Classify(ctx, localmodel.Input{
 		Method: in.Method, Path: in.Path, Query: in.Query,
@@ -160,7 +265,7 @@ func (a *localAdapter) Classify(ctx context.Context, in aicheck.Input) (aicheck.
 		return aicheck.Verdict{}, err
 	}
 	conf := v.Confidence
-	if conf > 0.85 {
+	if conf > 0.85 && strings.Contains(a.p.Name(), "heuristic") {
 		conf = 0.85
 	}
 	return aicheck.Verdict{Malicious: v.Malicious, Confidence: conf,

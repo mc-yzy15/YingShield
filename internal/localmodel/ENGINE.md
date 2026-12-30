@@ -1,11 +1,79 @@
-# Local model engine selection (internal/localmodel)
+# Local model engine (internal/localmodel)
 
-Status: **no engine is compiled in yet.** `Provider.Classify` returns
-`ErrEngineUnavailable`; `HeuristicProvider` is the labelled no-model
-fallback. This file records the survey behind that decision so the
-engine can be wired in without re-litigating it. Surveyed 2026-12-30
-against upstream repositories/docs. No dependency was added to
-`go.mod` for this stage.
+Status: **engine wired in behind the opt-in build tag
+`yingshield_ort`** (`engine_ort.go`, via
+`github.com/yalue/onnxruntime_go`). The default build
+(`engine_none.go`) contains no cgo and no ONNX dependency, keeps
+the `CGO_ENABLED=0` single static binary, and
+`Provider.Classify` returns `ErrEngineUnavailable` there.
+`NewOrHeuristic` is the degradation entry point: whenever a real
+model cannot run (no tag, no model, no vocab, missing/unloadable
+shared library or model), it returns the heuristic provider with
+"not an AI model; degraded: <reason>" baked into its `Name()` and
+every `Verdict.Reason`. Heuristic output is never presented as
+model output.
+
+Verified 2026-12-30: default `go test ./internal/localmodel/`
+green (incl. `-race`); tag build compiles/vets/tests green
+against onnxruntime_go v1.38.1; real inference end-to-end with
+Microsoft ONNX Runtime 1.31.0 `libonnxruntime.so.1.31.0`
+(linux/amd64) on a tiny BERT-shaped ONNX graph
+(input_ids/attention_mask/token_type_ids -> logits) via
+`TestORTRealInference` env-gated test. No real YingShield
+classifier checkpoint exists yet — model choice/training/license
+remain open, and all latency/memory figures stay labelled
+estimates until measured on the real checkpoint.
+
+## Build / run (opt-in)
+
+```sh
+go get github.com/yalue/onnxruntime_go@v1.38.1   # one-time, adds the require to go.mod
+CGO_ENABLED=1 go build -tags yingshield_ort ./...
+```
+
+The tag build additionally needs, at runtime: a version-matched
+ONNX Runtime shared library (path via `Options.SharedLibraryPath`
+or `ONNXRUNTIME_SHARED_LIBRARY_PATH`; engine creation fails
+loudly if unset/missing — no guessing), the model `.onnx`, and
+its `vocab.txt` (`Options.VocabPath`). `Provider.New` loads the
+library and creates the session eagerly so misconfiguration is a
+startup error. Session: intra-op threads =
+`Options.IntraOpThreads` (default 1, the one-core budget),
+inter-op threads pinned to 1, sequential execution mode, graph
+optimization EnableAll, CPU execution provider only; plus the
+package semaphore admitting exactly one in-flight inference.
+Model inputs are discovered from the graph: `input_ids` required,
+`attention_mask`/`token_type_ids` fed when declared, any other
+declared input is a startup error. Output: `Options.OutputName`,
+else `logits`, else first float tensor output. `Provider.Close`
+destroys the session; the process-global runtime environment is
+left initialized for other providers.
+
+## Tokenizer
+
+Pure Go, own implementation, no third-party code or dependency
+(`tokenizer.go`): BERT-uncased basic tokenization (lowercase,
+accent strip, CJK isolation, punctuation split) + greedy
+longest-match WordPiece with `##` continuations, `[UNK]` for
+uncoverable/overlong words, `[CLS] ... [SEP]` wrapping with
+truncation. The only artifact is the model's `vocab.txt` (one
+token per line, id = line number), shipped/downloaded with the
+model, never embedded. Subset limits: no sentence-pair encoding,
+no added-token trie beyond the special tokens, accent folding
+covers Latin-1/Latin Extended-A (not full Unicode NFD).
+
+## Dependency licenses (checked 2026-12-30)
+
+| Dependency | Version | License | Notes |
+|---|---|---|---|
+| `github.com/yalue/onnxruntime_go` (Nathan Otterness, https://github.com/yalue/onnxruntime_go) | v1.38.1 | MIT (LICENSE in module: Copyright (c) 2023 Nathan Otterness) | Zero transitive Go dependencies (its go.mod requires nothing). cgo dlopen shim; headers pin ORT C API 1.31.0. Only imported under `yingshield_ort`, so default-build binaries contain none of it. Attribution/credits entry required when shipping tag builds. |
+| Microsoft ONNX Runtime (https://github.com/microsoft/onnxruntime) | 1.31.0 (must match binding headers) | MIT (Copyright (c) Microsoft Corporation) | Native shared library shipped beside the binary in tag builds (~29MB linux/amd64 `libonnxruntime.so.1.31.0`, measured); its release `ThirdPartyNotices.txt` must ship with it. Never embedded/downloaded silently. |
+| BERT vocab/model checkpoint | not chosen yet | must be permissive; non-commercial excluded | Record exact checkpoint + author on credits page at selection time (BERT base checkpoints are Apache-2.0). |
+| Tokenizer | in-tree | AGPL-3.0 (own code) | No third-party tokenizer library. |
+
+Both MIT dependencies are compatible with AGPL-3.0 CE and with
+the commercial edition, provided copyright/license notices are
+preserved (credits page + shipped notices).
 
 ## Requirements
 
@@ -35,7 +103,7 @@ against upstream repositories/docs. No dependency was added to
 | Hand-rolled BERT forward pass in pure Go | n/a (own code) | No | We would own correctness + performance | Naive matmul without SIMD/BLAS is far behind ORT; Go `simd` is still experimental (`GOEXPERIMENT=simd`) | Rejected: reinventing a runtime |
 | Sidecar process (llama-server / LocalAI / Ollama over HTTP) | varies (llama.cpp MIT) | Separate process | Mature | Extra hop + process management; breaks single-binary deployment story | Rejected for the synchronous BERT path; plausible for the async GGUF path |
 
-## Why not just take onnxruntime_go now
+## Why onnxruntime_go is opt-in, not default
 
 1. **It breaks the current build contract.** The repo builds with
    `CGO_ENABLED=0` into a single static binary. `onnxruntime_go`'s
@@ -50,31 +118,36 @@ against upstream repositories/docs. No dependency was added to
    adoption; the AI layer must be opt-in and degrade honestly
    (rules + heuristic) when absent.
 3. **No model exists yet.** There is no trained/fine-tuned YingShield
-   classifier checkpoint to run. Wiring an engine before the model,
-   its training data rendering (`Input.Text()`), and its license are
-   settled would be scaffolding around a guess.
+   classifier checkpoint to run. The engine seam is now wired and
+   verified against a synthetic BERT-shaped graph, but product
+   claims wait for the real checkpoint, its training data
+   rendering (`Input.Text()`), and its license.
 
-## Planned integration shape
+## Integration shape (implemented)
 
-- New file(s) in this package behind `//go:build yingshield_ort`
-  implementing the unexported `engine` interface via
-  `onnxruntime_go`; the default build keeps `eng == nil` and the
-  honest `ErrEngineUnavailable`.
-- Session options: `intra_op_num_threads = Options.IntraOpThreads`
-  (default 1), `inter_op_num_threads = 1`, graph optimization on,
-  CPU execution provider only.
-- Inputs `input_ids` + `attention_mask` (int64, batch=1) from this
-  package's WordPiece tokenizer; output logits → softmax → attack
-  probability (already implemented in `Provider.Classify`).
-- Release packaging: ORT-enabled builds ship `libonnxruntime.so`
-  beside the binary with its MIT license + attribution entry;
-  model + `vocab.txt` are downloaded on operator opt-in with
-  checksum verification, never silently.
-- Before committing: benchmark on a 1-core-capped container —
-  BERT-base seq 128/256 latency and RSS, fp32 vs int8 — and
-  re-evaluate hugot's pure-Go backend with the same harness. All
-  latency/memory numbers in product docs must be labelled estimates
-  until measured on the real checkpoint.
+- `engine_ort.go` (`//go:build yingshield_ort`) implements the
+  unexported `engine` interface via `onnxruntime_go`;
+  `engine_none.go` keeps the default build dependency-free.
+  `EngineCompiledIn()` / `Provider.EngineAvailable()` expose the
+  state for status surfaces.
+- Inputs `input_ids` (+ `attention_mask`/`token_type_ids` when
+  declared), int64 batch=1, from the in-tree WordPiece tokenizer;
+  output logits -> softmax -> attack probability in
+  `Provider.Classify`. For the candidate five-label head
+  (benign/sqli/xss/cmdi/path_traversal) the attack probability is
+  the sum of the non-benign softmax probabilities, with the most
+  probable attack class as the category; binary label sets keep
+  the malicious/last-label rule (see `attackProbability`).
+- Release packaging: ORT-enabled builds ship `libonnxruntime`
+  beside the binary with MIT license + `ThirdPartyNotices.txt` +
+  attribution entry; model + `vocab.txt` are downloaded on
+  operator opt-in with checksum verification, never silently.
+- Still to do before product claims: benchmark on a 1-core-capped
+  container — BERT-base seq 128/256 latency and RSS, fp32 vs
+  int8 — on the real checkpoint; re-evaluate hugot's pure-Go
+  backend with the same harness if a static binary with real
+  inference becomes mandatory. All latency/memory numbers in
+  product docs must be labelled estimates until then.
 
 ## Model licensing notes
 

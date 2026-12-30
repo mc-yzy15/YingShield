@@ -39,6 +39,16 @@ func TestExampleConfigsLoad(t *testing.T) {
 			if cfg.Listen == "" || cfg.PanelListen == "" || cfg.Listen == cfg.PanelListen {
 				t.Errorf("listen=%q panel_listen=%q must be set and differ", cfg.Listen, cfg.PanelListen)
 			}
+			// Shipped examples must not carry a challenge_secret:
+			// any printed value is public, placeholder values are
+			// rejected by config validation, and a random-looking
+			// example value would silently be forgeable by anyone
+			// who copied the example unchanged. Omitting it makes
+			// the loader generate an ephemeral secret instead;
+			// operators add their own for production.
+			if cfg.ChallengeSecret != "" {
+				t.Errorf("example must omit challenge_secret, got a configured value")
+			}
 		})
 	}
 }

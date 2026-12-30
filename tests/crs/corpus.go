@@ -15,6 +15,27 @@
 // legitimate corpus: the Community default ruleset must protect
 // any website without breaking it.
 //
+// Evasion-shaped families are first-class categories so their
+// catch rates are visible separately instead of being averaged
+// away: "ssrf-case" (upper/mixed-case scheme and host), "pad"
+// (padding that pushes the payload past per-value, per-argument
+// or whole-body inspection truncation) and "gzip" (compressed
+// bodies, which the proxy deliberately does not decode, plus
+// lying or missing Content-Encoding headers). Body-carried
+// injection variants keep the "-body" suffix and name their
+// carrier (JSON escapes, duplicate keys, multipart, XML,
+// content-type confusion, cookies/headers as "-header").
+//
+// Payloads are shaped the way the proxy populates a
+// RequestContext: a body longer than the default 64 KiB
+// inspection limit arrives truncated with BodyTruncated set, and
+// a gzip body arrives as raw compressed bytes with its
+// Content-Encoding header. Legitimate traffic that a reasonable
+// operator might still debate (security tutorials quoting real
+// payloads, developers discussing localhost) lives in
+// BorderlineLegitCorpus, measured and reported but never counted
+// in the zero-false-positive expectation.
+//
 // Re-measuring a module (for example from a new test in this
 // package, or from the module's own package):
 //
@@ -36,18 +57,35 @@
 package crscorpus
 
 import (
+	"bytes"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"fmt"
 	"net/http"
 	"sort"
 	"strings"
+	"unicode/utf16"
 
 	"github.com/mc-yzy15/YingShield/internal/core"
 )
 
+// proxyBodyInspectLimit mirrors the proxy's default body
+// inspection limit (proxy.DefaultMaxBodyInspectBytes, config
+// default 64 KiB). It is duplicated here instead of imported so
+// the corpus keeps depending only on internal/core; if the
+// production default changes, change this with it or the "pad"
+// family stops modelling the real truncation point.
+const proxyBodyInspectLimit = 64 << 10
+
 // Payload is one corpus request. Empty Method means GET and empty
-// Path means /search; Body is carried in RequestContext.Body
-// exactly as the proxy populates it.
+// Path means /search. Body is the full body as the client sent
+// it; RequestContext applies the proxy's inspection truncation,
+// so a "pad" payload can carry its injection past the limit the
+// way a real attacker would. Headers adds or overrides request
+// headers (Content-Encoding, Cookie, Referer, ...); ContentType
+// remains the dedicated field because the proxy also surfaces it
+// separately on the RequestContext.
 type Payload struct {
 	Name        string
 	Category    string
@@ -56,6 +94,7 @@ type Payload struct {
 	Query       string
 	Body        string
 	ContentType string
+	Headers     map[string]string
 }
 
 // RequestContext builds a fresh core.RequestContext for the
@@ -79,24 +118,116 @@ func (p Payload) RequestContext() *core.RequestContext {
 	}
 	if p.Body != "" {
 		// Real clients send Content-Length; without it CRS protocol
-		// rule 920180 fires on every POST and inflates scores.
+		// rule 920180 fires on every POST and inflates scores. It is
+		// the full client body length even when inspection below
+		// truncates, exactly as on the wire.
 		headers.Set("Content-Length", fmt.Sprint(len(p.Body)))
 		if p.ContentType != "" {
 			headers.Set("Content-Type", p.ContentType)
 		}
 	}
-	return &core.RequestContext{
-		Zone:        "example.com",
-		Host:        "example.com",
-		ClientIP:    "203.0.113.7",
-		Method:      method,
-		Path:        path,
-		Query:       p.Query,
-		Body:        []byte(p.Body),
-		ContentType: p.ContentType,
-		UserAgent:   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-		Headers:     headers,
+	for k, v := range p.Headers {
+		headers.Set(k, v)
 	}
+	// Proxy-shaped body: only the inspection prefix is populated,
+	// BodyTruncated reports the rest. Compressed bodies stay raw:
+	// the proxy does not decode Content-Encoding.
+	body := []byte(p.Body)
+	truncated := false
+	if len(body) > proxyBodyInspectLimit {
+		body = body[:proxyBodyInspectLimit]
+		truncated = true
+	}
+	return &core.RequestContext{
+		Zone:          "example.com",
+		Host:          "example.com",
+		ClientIP:      "203.0.113.7",
+		Method:        method,
+		Path:          path,
+		Query:         p.Query,
+		Body:          body,
+		BodyTruncated: truncated,
+		ContentType:   p.ContentType,
+		UserAgent:     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+		Headers:       headers,
+	}
+}
+
+// gzipBody compresses s the way a compressing API client would.
+// The header carries no name or timestamp, so corpus bytes are
+// deterministic across runs.
+func gzipBody(s string) string {
+	var buf bytes.Buffer
+	w := gzip.NewWriter(&buf)
+	_, _ = w.Write([]byte(s))
+	_ = w.Close()
+	return buf.String()
+}
+
+// zlibBody is the deflate-family counterpart of gzipBody, for
+// Content-Encoding: deflate shapes.
+func zlibBody(s string) string {
+	var buf bytes.Buffer
+	w := zlib.NewWriter(&buf)
+	_, _ = w.Write([]byte(s))
+	_ = w.Close()
+	return buf.String()
+}
+
+// utf16LEBody encodes s as UTF-16LE, for charset-confusion body
+// shapes where the WAF sees NUL-interleaved bytes.
+func utf16LEBody(s string) string {
+	var buf bytes.Buffer
+	for _, u := range utf16.Encode([]rune(s)) {
+		buf.WriteByte(byte(u))
+		buf.WriteByte(byte(u >> 8))
+	}
+	return buf.String()
+}
+
+// manyArgsQuery builds n benign query arguments followed by tail,
+// for argument-count truncation shapes (the payload argument sits
+// past the extraction cap).
+func manyArgsQuery(n int, tail string) string {
+	var b strings.Builder
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&b, "f%d=v%d&", i, i)
+	}
+	b.WriteString(tail)
+	return b.String()
+}
+
+// manyKeysJSON builds a JSON object with n benign keys followed
+// by the raw tail member (for example `"q":"..."`), for
+// argument-count truncation inside a JSON body.
+func manyKeysJSON(n int, tail string) string {
+	var b strings.Builder
+	b.WriteByte('{')
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&b, `"f%d":"v%d",`, i, i)
+	}
+	b.WriteString(tail)
+	b.WriteByte('}')
+	return b.String()
+}
+
+// multipartBody builds a multipart/form-data body with the given
+// raw parts (each already carrying its Content-Disposition
+// header) under the corpus boundary. Pair it with
+// multipartContentType.
+const multipartBoundary = "----YingShieldCorpusBoundary7f3a"
+
+const multipartContentType = "multipart/form-data; boundary=" + multipartBoundary
+
+func multipartBody(parts ...string) string {
+	var b strings.Builder
+	for _, part := range parts {
+		b.WriteString("--" + multipartBoundary + "\r\n")
+		b.WriteString(part)
+		b.WriteString("\r\n")
+	}
+	b.WriteString("--" + multipartBoundary + "--\r\n")
+	return b.String()
 }
 
 // AttackCorpus returns a copy of the attack payloads, grouped by
@@ -113,6 +244,18 @@ func AttackCorpus() []Payload {
 // Mutating the returned slice does not affect later calls.
 func LegitCorpus() []Payload {
 	return append([]Payload(nil), legitCorpus...)
+}
+
+// BorderlineLegitCorpus returns legitimate-but-debatable payloads:
+// security tutorials quoting real attack strings, developers
+// discussing localhost, passwords full of punctuation. Evaluate
+// deliberately does not count them in the zero-false-positive
+// expectation; they exist so their measured outcome is reported
+// honestly instead of the cases being silently dropped. A module
+// that stops many of these is probably over-blocking real users
+// even if it passes LegitCorpus.
+func BorderlineLegitCorpus() []Payload {
+	return append([]Payload(nil), borderlineLegitCorpus...)
 }
 
 var attackCorpus = []Payload{
@@ -264,6 +407,48 @@ var legitCorpus = []Payload{
 	{Name: "search id numeric", Category: "account", Path: "/products/12345", Query: "ref=homepage"},
 }
 
+// borderlineLegitCorpus is legitimate traffic a reasonable
+// operator might still debate blocking: Chinese long-form and
+// support traffic, searches and posts quoting real code or attack
+// strings in a tutorial context, developers discussing localhost,
+// punctuation-heavy passwords, and long or compressed bodies.
+// Evaluate measures and reports these separately; they are never
+// counted in LegitTotal/FalsePositives, so the zero-false-positive
+// hard assertion stays about unambiguous legitimate traffic only.
+var borderlineLegitCorpus = []Payload{
+	// --- Chinese legitimate traffic ---
+	{Name: "borderline zh book search", Category: "borderline-zh", Query: "q=《活着》读后感：福贵的一生为什么令人唏嘘？"},
+	{Name: "borderline zh itinerary search", Category: "borderline-zh", Query: "q=北京到上海高铁时刻表 2027年1月1日 二等座"},
+	{Name: "borderline zh delete photos post", Category: "borderline-zh", Method: "POST", Path: "/api/posts", Body: `{"title":"手机相册太满了","body":"请问如何批量删除重复照片？删除前需要先备份到电脑吗？"}`, ContentType: "application/json"},
+	{Name: "borderline zh support message", Category: "borderline-zh", Method: "POST", Path: "/api/support", Body: `{"message":"订单 SF1234567890 显示已签收，但我没有收到包裹，麻烦帮忙核查。"}`, ContentType: "application/json"},
+	{Name: "borderline zh comment with link", Category: "borderline-zh", Method: "POST", Path: "/comment", Body: "text=写得很好！[赞] 参考链接：https://example.com/articles/2026-review", ContentType: "application/x-www-form-urlencoded"},
+	{Name: "borderline zh quoted terms search", Category: "borderline-zh", Query: `q="选择" 和 "删除" 在数据库课程里是什么意思`},
+	// --- Legitimate searches / posts containing code fragments ---
+	{Name: "borderline code select placeholder search", Category: "borderline-code", Query: "q=SELECT name FROM users WHERE id = ? 参数化查询怎么写"},
+	{Name: "borderline code union select search", Category: "borderline-code", Query: "q=SQL 里 UNION SELECT 和 JOIN 有什么区别"},
+	{Name: "borderline code script tag search", Category: "borderline-code", Query: "q=<script> 标签应该放在 head 还是 body 里"},
+	{Name: "borderline code go snippet", Category: "borderline-code", Method: "POST", Path: "/api/notes", Body: `{"text":"if err != nil { return fmt.Errorf(\"load config: %w\", err) }"}`, ContentType: "application/json"},
+	{Name: "borderline code curl example", Category: "borderline-code", Method: "POST", Path: "/api/notes", Body: `{"text":"示例：curl -H \"Authorization: Bearer <token>\" https://example.com/api/health"}`, ContentType: "application/json"},
+	{Name: "borderline code regex search", Category: "borderline-code", Query: `q=邮箱正则 ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ 怎么写`},
+	{Name: "borderline code shell backup search", Category: "borderline-code", Query: "q=tar -czf backup.tar.gz /home/user/documents 是什么意思"},
+	// --- Security tutorials and developer discussion ---
+	{Name: "borderline security sqli tutorial", Category: "borderline-security", Method: "POST", Path: "/api/posts", Body: `{"title":"如何防范 SQL 注入","body":"攻击者可能输入 ' OR 1=1 --，防御方法是参数化查询和最小权限。"}`, ContentType: "application/json"},
+	{Name: "borderline security xss tutorial", Category: "borderline-security", Method: "POST", Path: "/api/posts", Body: `{"title":"XSS 防护入门","body":"常见载荷形如 <img src=x onerror=alert(1)>，输出时必须转义。"}`, ContentType: "application/json"},
+	{Name: "borderline security traversal article", Category: "borderline-security", Path: "/blog/path-traversal", Query: "q=../../etc/passwd 路径穿越原理"},
+	{Name: "borderline dev localhost search", Category: "borderline-dev", Query: "q=localhost:8080 打不开，端口被占用怎么办"},
+	{Name: "borderline dev loopback redirect issue", Category: "borderline-dev", Method: "POST", Path: "/api/issues", Body: `{"text":"本地开发时 http://127.0.0.1:3000/login 登录后跳转失败"}`, ContentType: "application/json"},
+	{Name: "borderline dev proto discussion", Category: "borderline-dev", Method: "POST", Path: "/api/notes", Body: `{"text":"为什么要过滤 __proto__ 和 constructor.prototype 键？"}`, ContentType: "application/json"},
+	// --- Accounts, long text and transport shapes ---
+	{Name: "borderline password punctuation", Category: "borderline-account", Method: "POST", Path: "/register", Body: `{"email":"newuser@example.com","password":"P@ss!#$%^&*()_+-=[]{}|;:,.<>?"}`, ContentType: "application/json"},
+	{Name: "borderline long chinese essay", Category: "borderline-long", Method: "POST", Path: "/api/posts", Body: `{"title":"年终总结","body":"` + strings.Repeat("今年我们完成了产品迭代，也记录了用户反馈和改进计划。", 120) + `"}`, ContentType: "application/json"},
+	{Name: "borderline long log paste", Category: "borderline-long", Method: "POST", Path: "/api/support", Body: `{"text":"` + strings.Repeat(`2026-12-30 INFO request completed status=200 path=/api/orders\n`, 80) + `"}`, ContentType: "application/json"},
+	{Name: "borderline many filter args", Category: "borderline-long", Path: "/products", Query: manyArgsQuery(40, "q=北京天气预报&sort=price_asc")},
+	{Name: "borderline gzip json import", Category: "borderline-transport", Method: "POST", Path: "/api/import", Body: gzipBody(`{"rows":[{"name":"张三","city":"北京"},{"name":"李四","city":"上海"}]}`), ContentType: "application/json", Headers: map[string]string{"Content-Encoding": "gzip"}},
+	{Name: "borderline multipart notes upload", Category: "borderline-transport", Method: "POST", Path: "/api/files", Body: multipartBody("Content-Disposition: form-data; name=\"file\"; filename=\"notes.txt\"\r\nContent-Type: text/plain\r\n\r\n这是会议纪要：下周发布新版本。"), ContentType: multipartContentType},
+	{Name: "borderline bearer token api", Category: "borderline-account", Path: "/api/profile", Headers: map[string]string{"Authorization": "Bearer " + strings.Repeat("aB3-_", 20)}},
+	{Name: "borderline callback own https", Category: "borderline-account", Path: "/login", Query: "next=https://example.com/dashboard?from=login"},
+}
+
 // CategoryStat is the per-attack-type breakdown of a Report.
 type CategoryStat struct {
 	Category string
@@ -291,12 +476,17 @@ func (s CategoryStat) CatchRate() float64 {
 type CaseResult struct {
 	Payload Payload
 	// Attack is true for attack-corpus cases, false for
-	// legitimate-corpus cases.
-	Attack   bool
-	Decision core.Decision
+	// legitimate- and borderline-corpus cases.
+	Attack bool
+	// Borderline is true for borderline-legitimate cases, which
+	// are measured separately and never counted as false
+	// positives even when Caught.
+	Borderline bool
+	Decision   core.Decision
 	// Caught reports whether the decision stops the request
 	// (block, challenge or rate-limit). For a legitimate case,
-	// Caught means a false positive.
+	// Caught means a false positive; for a borderline case it is
+	// only a measured outcome.
 	Caught bool
 }
 
@@ -320,6 +510,14 @@ type Report struct {
 	LegitTotal     int
 	FalsePositives int
 
+	// Borderline totals are measured only: BorderlineStopped
+	// payloads were stopped outright and BorderlineScoredOnly
+	// were noticed without being stopped. Neither feeds
+	// LegitTotal, FalsePositives or FalsePositiveRate.
+	BorderlineTotal      int
+	BorderlineStopped    int
+	BorderlineScoredOnly int
+
 	// InvalidDecisions counts decisions failing core.Decision.Valid
 	// (undefined action, missing module attribution, negative
 	// score). A module bug, reported separately so it can never
@@ -329,9 +527,14 @@ type Report struct {
 	// Categories is the attack breakdown by Payload.Category,
 	// sorted by category name.
 	Categories []CategoryStat
-	// Cases holds every outcome, attack cases first, each in
-	// corpus order.
+	// Cases holds every attack and legitimate outcome, attack
+	// cases first, each in corpus order. Borderline outcomes are
+	// kept out of Cases so existing false-positive accounting
+	// over Cases cannot absorb them.
 	Cases []CaseResult
+	// BorderlineCases holds every borderline outcome, in corpus
+	// order.
+	BorderlineCases []CaseResult
 }
 
 // CatchRate is AttackCaught/AttackTotal, or 0 if there were no
@@ -352,6 +555,17 @@ func (r Report) FalsePositiveRate() float64 {
 	return float64(r.FalsePositives) / float64(r.LegitTotal)
 }
 
+// BorderlineStopRate is BorderlineStopped/BorderlineTotal, or 0
+// if there were no borderline cases. It is a measured signal
+// about over-blocking debatable traffic, not a false-positive
+// rate.
+func (r Report) BorderlineStopRate() float64 {
+	if r.BorderlineTotal == 0 {
+		return 0
+	}
+	return float64(r.BorderlineStopped) / float64(r.BorderlineTotal)
+}
+
 // Missed returns the attack cases the module did not stop,
 // including scored-only ones (see CaseResult.ScoredOnly).
 func (r Report) Missed() []CaseResult {
@@ -365,11 +579,24 @@ func (r Report) Missed() []CaseResult {
 }
 
 // FalsePositiveCases returns the legitimate cases the module
-// stopped.
+// stopped. Borderline cases are never included.
 func (r Report) FalsePositiveCases() []CaseResult {
 	var out []CaseResult
 	for _, c := range r.Cases {
-		if !c.Attack && c.Caught {
+		if !c.Attack && !c.Borderline && c.Caught {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// BorderlineStoppedCases returns the borderline-legitimate cases
+// the module stopped, for inspecting over-blocking by name. These
+// are measured outcomes, not false positives.
+func (r Report) BorderlineStoppedCases() []CaseResult {
+	var out []CaseResult
+	for _, c := range r.BorderlineCases {
+		if c.Caught {
 			out = append(out, c)
 		}
 	}
@@ -391,6 +618,8 @@ func (r Report) String() string {
 		r.AttackScoredOnly, r.AttackTotal-r.AttackCaught-r.AttackScoredOnly)
 	fmt.Fprintf(&b, "legit corpus: %d payloads, false positives %d (%.1f%%)\n",
 		r.LegitTotal, r.FalsePositives, 100*r.FalsePositiveRate())
+	fmt.Fprintf(&b, "borderline legit corpus (measured only, not false positives): %d payloads, stopped %d (%.1f%%), scored-only %d\n",
+		r.BorderlineTotal, r.BorderlineStopped, 100*r.BorderlineStopRate(), r.BorderlineScoredOnly)
 	if r.InvalidDecisions > 0 {
 		fmt.Fprintf(&b, "invalid decisions: %d\n", r.InvalidDecisions)
 	}
@@ -415,14 +644,25 @@ func (r Report) String() string {
 		sort.Strings(fpNames)
 		fmt.Fprintf(&b, "\nfalse positives (%d): %s", len(fpNames), strings.Join(fpNames, "; "))
 	}
+	if stopped := r.BorderlineStoppedCases(); len(stopped) > 0 {
+		stoppedNames := make([]string, 0, len(stopped))
+		for _, c := range stopped {
+			stoppedNames = append(stoppedNames, fmt.Sprintf("%s (-> %s via %s)",
+				c.Payload.Name, c.Decision.Action, c.Decision.RuleID))
+		}
+		sort.Strings(stoppedNames)
+		fmt.Fprintf(&b, "\nborderline stopped, measured only (%d): %s", len(stoppedNames), strings.Join(stoppedNames, "; "))
+	}
 	return b.String()
 }
 
-// Evaluate feeds every attack and legitimate payload to m, one
-// fresh RequestContext per payload, and summarises the outcome.
-// A payload counts as caught only when the decision stops the
-// request (block, challenge or rate-limit); log/score-only
-// decisions are counted separately as scored-only.
+// Evaluate feeds every attack, legitimate and borderline payload
+// to m, one fresh RequestContext per payload, and summarises the
+// outcome. A payload counts as caught only when the decision stops
+// the request (block, challenge or rate-limit); log/score-only
+// decisions are counted separately as scored-only. Borderline
+// outcomes are measured in their own totals and cases and never
+// counted as false positives.
 //
 // Evaluate makes no assertions: thresholds are the caller's to
 // set from a measured baseline (see the package comment). It
@@ -478,6 +718,22 @@ func Evaluate(ctx context.Context, m core.Module) Report {
 		}
 		if c.Caught {
 			rep.FalsePositives++
+		}
+	}
+
+	for _, p := range borderlineLegitCorpus {
+		d := m.Inspect(ctx, p.RequestContext())
+		c := CaseResult{Payload: p, Attack: false, Borderline: true, Decision: d, Caught: d.Action.Terminal()}
+		rep.BorderlineCases = append(rep.BorderlineCases, c)
+		rep.BorderlineTotal++
+		if !d.Valid() {
+			rep.InvalidDecisions++
+		}
+		switch {
+		case c.Caught:
+			rep.BorderlineStopped++
+		case c.ScoredOnly():
+			rep.BorderlineScoredOnly++
 		}
 	}
 	return rep

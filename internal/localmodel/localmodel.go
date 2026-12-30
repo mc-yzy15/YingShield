@@ -1,8 +1,13 @@
 // Package localmodel is the local small-model classifier for
 // YingShield's AI defense layer: by default a BERT-class (~110M
-// parameter, ~100MB ONNX) sequence classifier running synchronously
-// on CPU capped at one core, with an optional Qwen2.5-0.5B GGUF model
+// parameter) sequence classifier running synchronously on CPU
+// capped at one core, with an optional Qwen2.5-0.5B GGUF model
 // reserved for asynchronous deep inspection (not implemented here).
+// Resource estimates for the default classifier are ~439MB download
+// and ~700MB memory (estimates, not measurements; basis: the pinned
+// upstream FP32 safetensors snapshot — upstream publishes no ONNX
+// file, so no runnable ONNX artifact is pinned yet and model
+// download is not enabled; see internal/modeldl).
 //
 // Engine selection (see ENGINE.md in this directory for the full
 // survey, licenses and rationale):
@@ -24,8 +29,10 @@
 //     (gonnx measured ~8x slower than ONNX Runtime on a BERT-based
 //     sentence encoder by the GoMLX project).
 //
-// Until an engine is wired in behind that build tag, Provider.Classify
-// returns ErrEngineUnavailable. It never fabricates a verdict.
+// The engine is wired in behind the opt-in build tag
+// "yingshield_ort" (engine_ort.go); the default build contains no
+// cgo and no ONNX dependency, so Provider.Classify then returns
+// ErrEngineUnavailable. It never fabricates a verdict.
 // HeuristicProvider is the explicit no-model fallback: a lightweight
 // payload-shape scorer that is NOT an AI model and says so in every
 // verdict it returns.
@@ -62,7 +69,7 @@ import (
 // inference engine is compiled in / configured. Callers must treat
 // it as "no AI verdict", never as "benign": fall back to rules,
 // HeuristicProvider, or a cloud provider according to policy.
-var ErrEngineUnavailable = errors.New("localmodel: inference engine unavailable (no ONNX engine compiled in; see ENGINE.md)")
+var ErrEngineUnavailable = errors.New("localmodel: inference engine unavailable (build without -tags yingshield_ort, or no model/vocab configured; use the labelled heuristic fallback, see ENGINE.md)")
 
 // Input mirrors aicheck.Input field-for-field (see package comment).
 // Body is a copy the provider may retain; Signals are the trigger's
@@ -131,17 +138,35 @@ type Options struct {
 	// MaxSeqLen caps tokenized sequence length including [CLS]/[SEP].
 	// Default 256; BERT hard limit is 512.
 	MaxSeqLen int
-	// Labels are the model's class names in logit order. The attack
-	// probability is taken from the label named "malicious" if
-	// present, otherwise from the last label (binary benign/attack
+	// Labels are the model's class names in logit order. Attack
+	// probability aggregation (see attackProbability): when a
+	// "benign" label is present it is the sum of the softmax
+	// probabilities of every non-benign label — the candidate
+	// classifier's five labels are benign/sqli/xss/cmdi/
+	// path_traversal, so no single attack class carries the whole
+	// attack probability. Without "benign", a "malicious" label
+	// carries it alone; with neither, the last label does (binary
 	// heads conventionally put attack last). Default:
 	// [benign malicious].
 	Labels []string
-	// IntraOpThreads is passed to the future engine session
+	// IntraOpThreads is passed to the engine session
 	// (ONNX Runtime intra_op_num_threads). Values < 1 mean 1.
 	// The product budget is one core: raising this is a deliberate
-	// operator decision, not a default.
+	// operator decision, not a default. Inter-op threads are
+	// always pinned to 1 and execution mode to sequential.
 	IntraOpThreads int
+	// SharedLibraryPath is the path to the ONNX Runtime shared
+	// library (libonnxruntime.so / .dylib / onnxruntime.dll),
+	// version-matched to the onnxruntime_go binding headers
+	// (see ENGINE.md). Only used in yingshield_ort builds.
+	// Empty falls back to the ONNXRUNTIME_SHARED_LIBRARY_PATH
+	// environment variable; if neither is set, engine creation
+	// fails loudly instead of guessing a library location.
+	SharedLibraryPath string
+	// OutputName selects the model output holding class logits.
+	// Empty means: "logits" if the model has one, otherwise its
+	// first float tensor output.
+	OutputName string
 }
 
 func (o Options) withDefaults() Options {
@@ -160,14 +185,21 @@ func (o Options) withDefaults() Options {
 	return o
 }
 
-// engine is the seam where a real ONNX runtime will plug in (behind
-// an opt-in build tag; see ENGINE.md). run receives token ids plus
-// attention mask and returns raw class logits. It is nil in the
-// default build, which is exactly why Classify then returns
-// ErrEngineUnavailable instead of guessing.
+// engine is the seam where the ONNX runtime plugs in (behind the
+// opt-in yingshield_ort build tag; see ENGINE.md). run receives
+// the tokenized encoding and returns raw class logits. It is nil
+// in the default build, which is exactly why Classify then
+// returns ErrEngineUnavailable instead of guessing.
 type engine interface {
-	run(ctx context.Context, ids, attentionMask []int64) (logits []float32, err error)
+	run(ctx context.Context, enc Encoding) (logits []float32, err error)
+	close() error
 }
+
+// EngineCompiledIn reports whether this binary was built with
+// -tags yingshield_ort (real ONNX inference available, given a
+// model, vocab and shared library). False in the default
+// single-static-binary build.
+func EngineCompiledIn() bool { return engineCompiledIn }
 
 // Provider is the local-model implementation of the aicheck.Provider
 // contract (mirrored types; see package comment). It is safe for
@@ -178,15 +210,19 @@ type Provider struct {
 	modelPath string
 	opts      Options
 	tokenizer *Tokenizer // nil when Options.VocabPath was empty
-	eng       engine     // nil until an engine build tag wires one in
+	eng       engine     // nil in default build / without vocab
 	sem       chan struct{}
 }
 
 // New validates the model file (and vocab, when given) and returns a
 // Provider. A missing/unreadable model or vocab is a startup error.
-// Note: a successful New does NOT mean inference works — without an
-// engine compiled in, Classify returns ErrEngineUnavailable. Check
-// EngineAvailable to decide at startup whether to fall back.
+// In a yingshield_ort build with a vocab configured, New also loads
+// the ONNX Runtime shared library and creates the inference session
+// eagerly, so a missing library or unloadable model fails at
+// startup, not on the first request. In the default build (or
+// without a vocab) a successful New does NOT mean inference works:
+// Classify returns ErrEngineUnavailable. Check EngineAvailable to
+// decide at startup whether to fall back (see NewOrHeuristic).
 func New(modelPath string, opts Options) (*Provider, error) {
 	if modelPath == "" {
 		return nil, errors.New("localmodel: model path is empty")
@@ -209,8 +245,27 @@ func New(modelPath string, opts Options) (*Provider, error) {
 			return nil, err
 		}
 		p.tokenizer = tok
+		eng, err := newEngine(modelPath, p.opts)
+		if err != nil {
+			return nil, err
+		}
+		p.eng = eng // nil in the default (no-tag) build
 	}
 	return p, nil
+}
+
+// Close releases the inference session, if any. The process-global
+// ONNX Runtime environment is intentionally left initialized: other
+// providers in the process may still use it, and the runtime is
+// reclaimed at process exit. Safe to call more than once; Classify
+// after Close returns ErrEngineUnavailable.
+func (p *Provider) Close() error {
+	if p.eng == nil {
+		return nil
+	}
+	eng := p.eng
+	p.eng = nil
+	return eng.close()
 }
 
 // EngineAvailable reports whether a real inference engine is wired
@@ -246,7 +301,7 @@ func (p *Provider) Classify(ctx context.Context, in Input) (Verdict, error) {
 		return Verdict{}, ctx.Err()
 	}
 
-	logits, err := p.eng.run(ctx, enc.IDs, enc.AttentionMask)
+	logits, err := p.eng.run(ctx, enc)
 	if err != nil {
 		return Verdict{}, fmt.Errorf("localmodel: inference: %w", err)
 	}
@@ -254,27 +309,71 @@ func (p *Provider) Classify(ctx context.Context, in Input) (Verdict, error) {
 		return Verdict{}, fmt.Errorf("localmodel: model returned %d logits for %d configured labels", len(logits), len(p.opts.Labels))
 	}
 	probs := softmax(logits)
-	attack := attackIndex(p.opts.Labels)
-	score := float64(probs[attack])
+	score, category := attackProbability(p.opts.Labels, probs)
 	top := 0
 	for i := range probs {
 		if probs[i] > probs[top] {
 			top = i
 		}
 	}
-	return verdictFromAttackProb(score, p.opts.Labels[top],
-		fmt.Sprintf("localmodel:bert-onnx top class %q p=%.3f", p.opts.Labels[top], probs[top])), nil
+	return verdictFromAttackProb(score, category,
+		fmt.Sprintf("localmodel:bert-onnx attack p=%.3f category %q top class %q p=%.3f",
+			score, category, p.opts.Labels[top], probs[top])), nil
 }
 
-// attackIndex picks which logit is the attack probability: the label
-// named "malicious" if present, else the last label.
-func attackIndex(labels []string) int {
+// attackProbability aggregates softmax probabilities into a single
+// attack probability plus the category to report.
+//
+// The candidate classifier is a mutually exclusive five-class head
+// (benign/sqli/xss/cmdi/path_traversal): the probability that the
+// request is an attack at all is the sum of the non-benign class
+// probabilities (= 1 - P(benign)), not any one attack class. Taking
+// a single class (e.g. the last label, path_traversal) would call a
+// confident sqli verdict benign. The reported category is then the
+// most probable attack class when the aggregate reaches the
+// malicious threshold, and "benign" below it — note the aggregate
+// can cross 0.5 while benign remains the single most probable
+// class (benign 0.4, sqli 0.3, xss 0.3), which is exactly the case
+// a max/top-class rule would miss.
+//
+// Fallbacks for label sets without "benign" preserve the earlier
+// binary behaviour: a "malicious" label carries the attack
+// probability alone, and with neither label the last class does
+// (binary heads conventionally put attack last); the category is
+// the most probable class. Label matching is case-insensitive.
+func attackProbability(labels []string, probs []float64) (score float64, category string) {
+	benign, malicious, top := -1, -1, 0
 	for i, l := range labels {
-		if l == "malicious" {
-			return i
+		switch {
+		case strings.EqualFold(strings.TrimSpace(l), "benign"):
+			benign = i
+		case strings.EqualFold(strings.TrimSpace(l), "malicious"):
+			malicious = i
+		}
+		if probs[i] > probs[top] {
+			top = i
 		}
 	}
-	return len(labels) - 1
+	if benign >= 0 {
+		topAttack := -1
+		for i := range labels {
+			if i == benign {
+				continue
+			}
+			score += probs[i]
+			if topAttack < 0 || probs[i] > probs[topAttack] {
+				topAttack = i
+			}
+		}
+		if score >= 0.5 && topAttack >= 0 {
+			return score, labels[topAttack]
+		}
+		return score, labels[benign]
+	}
+	if malicious >= 0 {
+		return probs[malicious], labels[top]
+	}
+	return probs[len(labels)-1], labels[top]
 }
 
 func softmax(logits []float32) []float64 {

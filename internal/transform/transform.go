@@ -29,8 +29,48 @@ import (
 
 // MaxBase64Decoded bounds Base64Decode output. A transformation runs
 // on attacker-controlled values; unbounded decoding is a memory
-// amplification vector. Inputs decoding past the cap are truncated.
+// amplification vector. Inputs decoding past the cap are truncated —
+// and that truncation is perceivable via Base64DecodeWithSignal /
+// ApplyWithSignal, never silent (CRS review H2): a payload parked
+// past the cap, or after padding/an invalid character, must score
+// even when it cannot be inspected.
 const MaxBase64Decoded = 1 << 20
+
+// Signal reports input a transformation could not fully process.
+// The zero Signal means the whole input was transformed. Callers
+// on an inspection path are expected to score a non-zero Signal
+// (see Score) instead of treating the output as the whole value.
+type Signal struct {
+	// CapTruncated: output hit a size cap; the tail of the input
+	// was not transformed at all.
+	CapTruncated bool
+	// TailDropped: decodable-looking data remained after the
+	// point where decoding stopped (padding or an invalid
+	// character), or a partial final quantum was discarded. The
+	// dropped tail could contain a second payload a more lenient
+	// downstream decoder would see.
+	TailDropped bool
+}
+
+// Truncated reports whether any input was left unprocessed.
+func (s Signal) Truncated() bool { return s.CapTruncated || s.TailDropped }
+
+// Score returns an anomaly-score signal on a CRS-like scale
+// (critical rule hit = 5): cap truncation, which hides an
+// unbounded tail, scores like a critical hit; a dropped tail
+// scores lower because plain-text values fed to t:base64decode
+// also produce one. Combine with rule hits; do not block on it
+// alone.
+func (s Signal) Score() int {
+	score := 0
+	if s.CapTruncated {
+		score += 5
+	}
+	if s.TailDropped {
+		score += 2
+	}
+	return score
+}
 
 // Func is a single transformation.
 type Func func(string) string
@@ -86,6 +126,41 @@ func ApplyAll(names []string, value string) (string, error) {
 		}
 	}
 	return value, nil
+}
+
+// ApplyWithSignal is Apply plus the truncation Signal of the
+// transformation. Only base64decode can truncate today; every
+// other transformation processes its whole input and returns the
+// zero Signal. (Semantic shortening — t:removeComments ending a
+// value at "--", say — is the transformation's defined behaviour,
+// not truncation, and is not signalled.)
+func ApplyWithSignal(name, value string) (string, Signal, error) {
+	normalised := strings.TrimPrefix(
+		strings.ToLower(strings.TrimSpace(name)), "t:")
+	if normalised == "base64decode" {
+		out, sig := Base64DecodeWithSignal(value)
+		return out, sig, nil
+	}
+	out, err := Apply(name, value)
+	return out, Signal{}, err
+}
+
+// ApplyAllWithSignal is ApplyAll plus the OR of every step's
+// Signal: if any step truncated, the chain's output does not
+// represent the whole input.
+func ApplyAllWithSignal(names []string, value string) (string, Signal, error) {
+	var combined Signal
+	for _, name := range names {
+		var sig Signal
+		var err error
+		value, sig, err = ApplyWithSignal(name, value)
+		if err != nil {
+			return "", combined, err
+		}
+		combined.CapTruncated = combined.CapTruncated || sig.CapTruncated
+		combined.TailDropped = combined.TailDropped || sig.TailDropped
+	}
+	return value, combined, nil
 }
 
 // Names returns the supported SecLang transformation names, sorted
@@ -485,29 +560,57 @@ func MD5Hex(s string) string {
 // decoded as far as it goes. Undecodable input yields "" rather
 // than the raw value, so a rule matching decoded content cannot be
 // fed the encoded form by accident.
+//
+// Stopping early discards input; use Base64DecodeWithSignal on an
+// inspection path so the discard is scored, not silent.
 func Base64Decode(s string) string {
+	out, _ := Base64DecodeWithSignal(s)
+	return out
+}
+
+// Base64DecodeWithSignal is Base64Decode plus a Signal describing
+// any input that was not decoded: CapTruncated when the output cap
+// cut the value (filler in front, payload behind it), TailDropped
+// when decodable-looking data followed the padding or invalid
+// character where decoding stopped.
+func Base64DecodeWithSignal(s string) (string, Signal) {
+	var sig Signal
 	// Collect the longest decodable prefix.
 	var clean strings.Builder
 	clean.Grow(len(s))
-	for i := 0; i < len(s); i++ {
+	i := 0
+	for ; i < len(s); i++ {
 		c := s[i]
 		switch {
 		case c == '\r' || c == '\n':
 			continue
 		case c == '=':
-			// Padding: include up to two, then stop.
+			// Padding: include up to two, then stop. Anything
+			// decodable after the padding is a dropped tail.
 			clean.WriteByte(c)
-			if i+1 < len(s) && s[i+1] == '=' {
+			i++
+			if i < len(s) && s[i] == '=' {
 				clean.WriteByte('=')
+				i++
+			}
+			if hasDecodableTail(s[i:]) {
+				sig.TailDropped = true
 			}
 			goto decode
 		case ('A' <= c && c <= 'Z') || ('a' <= c && c <= 'z') ||
 			('0' <= c && c <= '9') || c == '+' || c == '/':
 			clean.WriteByte(c)
 			if clean.Len() > (MaxBase64Decoded/3+1)*4 {
+				// More decodable input than the cap can hold.
+				// Whether the remainder is filler or payload, it
+				// will not be inspected: signal it.
+				sig.CapTruncated = true
 				goto decode
 			}
 		default:
+			if hasDecodableTail(s[i:]) {
+				sig.TailDropped = true
+			}
 			goto decode
 		}
 	}
@@ -515,6 +618,9 @@ decode:
 	enc := clean.String()
 	// Trim to a multiple-of-4 quantum, re-padding a partial tail.
 	if rem := len(enc) % 4; rem == 1 {
+		// A lone trailing character cannot decode; it is dropped
+		// input and must not vanish silently.
+		sig.TailDropped = true
 		enc = enc[:len(enc)-1]
 	} else if rem > 0 && !strings.Contains(enc, "=") {
 		enc += strings.Repeat("=", 4-rem)
@@ -525,17 +631,36 @@ decode:
 		// decoding of the alphabet-only prefix.
 		raw := strings.TrimRight(enc, "=")
 		if rem := len(raw) % 4; rem == 1 {
+			sig.TailDropped = true
 			raw = raw[:len(raw)-1]
 		}
 		decoded, err = base64.RawStdEncoding.DecodeString(raw)
 		if err != nil {
-			return ""
+			return "", sig
 		}
 	}
 	if len(decoded) > MaxBase64Decoded {
 		decoded = decoded[:MaxBase64Decoded]
+		sig.CapTruncated = true
 	}
-	return string(decoded)
+	return string(decoded), sig
+}
+
+// hasDecodableTail reports whether s contains anything a lenient
+// base64 decoder could still turn into bytes: alphabet characters
+// or padding. Pure garbage ("!!!") is not a hidden payload.
+func hasDecodableTail(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if ('A' <= c && c <= 'Z') || ('a' <= c && c <= 'z') ||
+			('0' <= c && c <= '9') || c == '+' || c == '/' || c == '=' {
+			// Excess padding alone carries no payload.
+			if c != '=' {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // UTF8ToUnicode converts non-ASCII UTF-8 characters to %uXXXX form

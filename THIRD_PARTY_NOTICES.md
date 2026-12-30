@@ -35,6 +35,20 @@ vendored.
   (released 2026-12-22); the exact CRS version imported must be
   re-pinned and recorded here (and in release notes) whenever the
   bundled ruleset is updated.
+- License text locations: `third_party/crs/LICENSE` and
+  `internal/crsdata/LICENSE.crs` in the source tree (Apache-2.0
+  full text); in the release tarball as `Apache-2.0.txt`,
+  alongside YingShield's own AGPL-3.0 `LICENSE` and this file
+  (`THIRD_PARTY_NOTICES.md`); in the Docker image,
+  `/usr/local/share/doc/yingshield/Apache-2.0.txt`, alongside
+  YingShield's own AGPL-3.0 `LICENSE`, this file
+  (`THIRD_PARTY_NOTICES.md`) and `CREDITS.md` in the same
+  directory.
+- NOTICE check: the fetched upstream CRS 4.32.0 package contains
+  no NOTICE file (checked 2026-12-30), so there is currently no
+  upstream NOTICE content to reproduce. Re-check for a NOTICE
+  file on every CRS upgrade; if one appears, reproduce its
+  contents here and in the image.
 
 ## Referenced (ideas studied, implemented independently)
 
@@ -70,6 +84,93 @@ vendored.
   (SHA-256 challenge, signed cookie after solving) against AI
   crawlers. YingShield does not use Anubis branding or mascot
   artwork, which remain Techaro's.
+
+## Used (opt-in build tag only)
+
+### Inference engine: onnxruntime_go + ONNX Runtime
+
+- Authors / organizations: yalue (Nathan Otterness, Go binding);
+  Microsoft (ONNX Runtime)
+- Repositories: https://github.com/yalue/onnxruntime_go and
+  https://github.com/microsoft/onnxruntime
+- Licenses: MIT (binding; Copyright (c) 2023 Nathan Otterness)
+  and MIT (ONNX Runtime; Copyright (c) Microsoft Corporation)
+- Used as: the local-model inference engine code is integrated
+  in `internal/localmodel/engine_ort.go` behind the opt-in build
+  tag `yingshield_ort`, verified against onnxruntime_go v1.38.1
+  with ONNX Runtime 1.31.0 headers (see
+  `internal/localmodel/ENGINE.md`). It is not in `go.mod` and the
+  default `CGO_ENABLED=0` build contains none of it; a builder
+  opting in adds the require explicitly. Tag builds require cgo
+  and a version-matched `libonnxruntime` shared library shipped
+  beside the binary together with its MIT license text and ONNX
+  Runtime's `ThirdPartyNotices.txt`; the library is never
+  embedded or downloaded silently. Until a runnable model
+  artifact is pinned (see below), the default build reports the
+  engine as unavailable and falls back honestly. Pure-Go
+  alternatives (knights-analytics/hugot + GoMLX, both
+  Apache-2.0) remain a fallback candidate; neither is integrated.
+
+## Candidates (not integrated, not enabled)
+
+The model entries below are recorded for attribution planning
+only. Neither model is integrated, vendored, downloaded, or
+enabled in the current build: no model file ships in the binary
+or the Docker image, and the local-model path currently runs a
+labelled heuristic fallback. Listing a candidate here does not
+mean it is used; each entry states the conditions that must be
+met before it may be enabled, at which point it moves to a
+"Used" section above with its pinned artifact and license text
+shipped alongside.
+
+### Local model candidate: xxhama/bert-base-uncased-webattack
+
+- Author / organization: xxhama (Hugging Face)
+- Repository: https://huggingface.co/xxhama/bert-base-uncased-webattack
+- License: Apache-2.0, as declared in the model-card metadata;
+  the declared base model google-bert/bert-base-uncased is
+  likewise Apache-2.0. The upstream repository contains no
+  LICENSE or NOTICE file of its own, so any redistribution must
+  ship the Apache-2.0 text and attribution ourselves; the
+  training-data sources listed on the card (ODC-By, CC-BY-4.0,
+  Apache-2.0 and MIT terms) must likewise be attributed here
+  before any distribution.
+- Candidate role: default local classifier — BERT-class
+  (~110M parameters) sequence classifier, run synchronously on
+  CPU within a one-core budget for requests escalated by the
+  rules layer, via an ONNX export produced from the pinned
+  upstream weights (upstream publishes no ONNX file).
+- Status / enabling conditions: the upstream snapshot is pinned
+  (revision `856ac73d78af600ec8005e5c6e52caedb6379484`, verified
+  2026-12-30; complete file manifest with sizes and SHA-256 in
+  `internal/modeldl` `DefaultClassifierPin`; 438,918,408 bytes
+  total, FP32 `model.safetensors` the only weights file). The
+  runnable ONNX artifact is not pinned yet — the downloadable
+  spec's SHA-256 and size are deliberately empty/zero, so
+  download fails closed and is not enabled. Enabling requires:
+  a pinned runnable artifact with checksum verification,
+  operator opt-in download (never embedded in the binary or
+  image, never fetched silently), the attribution above, and
+  the opt-in inference engine. Resource figures are estimates:
+  ~439 MB download, ~700 MB memory. Non-commercial-license
+  models are excluded outright.
+
+### Local model candidate: Qwen2.5-0.5B-Instruct (GGUF)
+
+- Author / organization: Qwen (Alibaba Cloud)
+- Repository: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF
+- License: Apache-2.0 (to be re-verified against the exact
+  pinned checkpoint card before enabling)
+- Candidate role: optional second opinion only — asynchronous
+  re-check of sampled/escalated traffic, never on the synchronous
+  request path. Qwen3-0.6B (GGUF, Apache-2.0) is an alternate of
+  the same class; at most one of the two would be adopted, after
+  a measured comparison.
+- Status / enabling conditions: candidate registered in code but
+  not pinned and not downloaded by default. Enabling requires
+  the same pinning, checksum, opt-in download, and license
+  re-verification as above, plus a separate GGUF engine decision
+  (llama.cpp family); no GGUF engine is integrated either.
 
 ## Not used
 

@@ -149,7 +149,7 @@ func TestNoBody(t *testing.T) {
 	}
 }
 
-func TestGzipBodyInspectedRawAndPreserved(t *testing.T) {
+func TestGzipBodyInspectedDecompressedAndPreserved(t *testing.T) {
 	var rc *core.RequestContext
 	h := New(zones(echoUpstream(t).URL), captureInspect(&rc, core.ActionAllow))
 	var buf bytes.Buffer
@@ -168,9 +168,14 @@ func TestGzipBodyInspectedRawAndPreserved(t *testing.T) {
 	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), compressed) {
 		t.Fatalf("status %d, upstream body not byte-exact compressed bytes", rec.Code)
 	}
-	// Inspection sees the raw compressed bytes, not decompressed.
-	if !bytes.Equal(rc.Body, compressed) {
-		t.Fatal("rc.Body should be raw (still gzip-compressed) bytes")
+	// Inspection sees the decompressed plaintext an upstream
+	// decoder would see; restoration above stayed byte-exact.
+	if string(rc.Body) != "hello gzip world" {
+		t.Fatalf("rc.Body = %q, want decompressed plaintext", rc.Body)
+	}
+	if rc.BodyTruncated || len(rc.Decisions) != 0 {
+		t.Fatalf("truncated=%v decisions=%v, want clean fully-inspected gzip",
+			rc.BodyTruncated, rc.Decisions)
 	}
 }
 

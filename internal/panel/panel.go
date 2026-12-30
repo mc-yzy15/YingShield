@@ -6,10 +6,11 @@
 // events/statistics implementation can evolve (or be replaced by a
 // commercial module) without import cycles. Standard library only.
 //
-// Security model: the panel is read-only (GET only, no state-changing
-// routes, so there is no CSRF surface to token-protect), but it does
-// disclose operational data (client IPs, probed paths, block reasons,
-// zone, version). Two modes:
+// Security model: the panel discloses operational data (client IPs,
+// probed paths, block reasons, zone, version) and, when a ConfigStore
+// is wired, accepts coarse configuration changes on POST /api/config
+// behind a per-process CSRF token plus Origin/Sec-Fetch checks (see
+// api.go). Two modes:
 //
 //   - Deps.AuthToken set: every route except /healthz requires the
 //     token (Authorization: Bearer or X-YingShield-Panel-Token).
@@ -30,12 +31,15 @@ package panel
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"html/template"
 	"net"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -52,6 +56,10 @@ type Stats struct {
 	Challenged    int64 `json:"challenged"`
 	RateLimited   int64 `json:"rate_limited"`
 	Logged        int64 `json:"logged"`
+	// UniqueIPs is the cumulative distinct client IP count when
+	// the provider tracks it; zero means unknown and the panel
+	// derives a labelled sample count instead.
+	UniqueIPs int64 `json:"unique_ips,omitempty"`
 }
 
 // Event is one recorded request decision, for the recent-events list.
@@ -66,6 +74,10 @@ type Event struct {
 	RuleID   string    `json:"rule_id,omitempty"`
 	Reason   string    `json:"reason,omitempty"`
 	Score    int       `json:"score,omitempty"`
+	// StatusCode is the upstream response status when recorded;
+	// zero means not recorded (the response-status distribution
+	// is then honestly absent rather than synthesized).
+	StatusCode int `json:"status_code,omitempty"`
 }
 
 // StatsProvider supplies current counters. Implementations must be
@@ -81,12 +93,80 @@ type EventLister interface {
 	Events(limit int) []Event
 }
 
+// AIStatus is a point-in-time snapshot of the AI-defense stage, for
+// display. It mirrors the aicheck counters plus the coarse config
+// preset (mode/provider/model), but is defined here so the panel
+// keeps depending only on its own small interfaces; the wiring layer
+// adapts aicheck.Stats + config into this shape.
+//
+// State is derived by the panel, never trusted from the provider:
+// "not_wired" (no provider), "off", "degraded" (e.g. heuristic
+// fallback while the local model engine is unavailable) or
+// "running". Keeping not_wired distinct from off/running matters:
+// an unwired or missing AI stage must not look like "all normal,
+// zero triggers".
+type AIStatus struct {
+	Configured          bool   `json:"configured"`
+	State               string `json:"state"`
+	Enabled             bool   `json:"enabled"`
+	Mode                string `json:"mode"` // off / local / cloud / unknown
+	Provider            string `json:"provider,omitempty"`
+	Model               string `json:"model,omitempty"`
+	ModelPinned         bool   `json:"model_pinned"`
+	Degraded            bool   `json:"degraded"`
+	DegradedReason      string `json:"degraded_reason,omitempty"`
+	FailMode            string `json:"fail_mode,omitempty"`
+	UnknownAPIPolicy    string `json:"unknown_api_policy,omitempty"`
+	EndpointCount       int    `json:"endpoint_count"`
+	ShadowEndpointCount int    `json:"shadow_endpoint_count"`
+	// ResourceSummary is the operator-facing resource estimate
+	// (download/memory/1-core cap, or cloud billing). Figures in it
+	// are estimates and the panel labels them as such.
+	ResourceSummary string `json:"resource_summary,omitempty"`
+	Triggered       uint64 `json:"triggered"`
+	Calls           uint64 `json:"calls"`
+	CacheHits       uint64 `json:"cache_hits"`
+	BudgetRejected  uint64 `json:"budget_rejected"`
+	Errors          uint64 `json:"errors"` // includes ai_unavailable outcomes
+	Timeouts        uint64 `json:"timeouts"`
+	Blocks          uint64 `json:"blocks"`
+	Challenges      uint64 `json:"challenges"`
+	CacheEntries    int    `json:"cache_entries"`
+}
+
+// AIStatusProvider supplies the AI-defense snapshot.
+// Implementations must be safe for concurrent use.
+type AIStatusProvider interface {
+	AIStatus() AIStatus
+}
+
 // Deps wires the panel to the rest of the system. Stats and Events
 // may be nil; the panel then serves zero values instead of failing,
 // which keeps first-boot (no traffic yet) and tests simple.
 type Deps struct {
 	Stats  StatsProvider
 	Events EventLister
+	// AI supplies AI-defense status. Nil is shown explicitly as
+	// "not wired" rather than as a healthy zero: the operator must
+	// be able to tell "AI off / not integrated" from "AI running".
+	AI AIStatusProvider
+	// Series supplies trend buckets; nil derives labelled hourly
+	// buckets from the recent-events sample.
+	Series SeriesProvider
+	// Geo supplies the 24h attack-map aggregation; nil renders
+	// the basemap with an explicit not-wired note and no points.
+	Geo GeoProvider
+	// Endpoints supplies the API endpoint inventory; nil is
+	// shown as not wired.
+	Endpoints EndpointProvider
+	// System supplies runtime/module status; nil is shown as
+	// not wired.
+	System SystemProvider
+	// Config is the coarse-configuration store. Nil makes the
+	// panel read-only: configuration forms are disabled and
+	// POST /api/config refuses, rather than pretending a change
+	// took effect.
+	Config ConfigStore
 	// Zone is the protected registrable domain, shown on the dashboard.
 	Zone string
 	// Level is the current coarse protection level.
@@ -107,24 +187,48 @@ type Deps struct {
 
 type handler struct {
 	deps Deps
+	// csrfToken guards the one state-changing route
+	// (POST /api/config). It is random per process, embedded in
+	// the dashboard, and required as a header, so a cross-site
+	// form/fetch cannot forge a configuration change even in
+	// loopback no-token mode. Empty (rand failure) disables
+	// configuration changes entirely: fail closed.
+	csrfToken string
 }
 
 // New returns the panel HTTP handler.
 //
 // Routes:
 //
-//	GET /           HTML dashboard
-//	GET /api/stats  JSON statistics snapshot
-//	GET /api/events JSON recent events (?limit=N, default 50, max 200)
-//	GET /credits    open-source credits page （开源致谢）
-//	GET /healthz    health check
+//	GET  /              HTML dashboard (all module sections)
+//	GET  /api/stats     JSON statistics + AI + geo + system snapshot
+//	GET  /api/events    JSON recent events (?limit&q&action&module&host&ip)
+//	GET  /api/config    JSON coarse configuration snapshot (no secrets)
+//	POST /api/config    apply a coarse configuration patch (CSRF-guarded)
+//	GET  /api/endpoints JSON endpoint inventory
+//	GET  /credits       open-source credits page （开源致谢）
+//	GET  /static/...    embedded frontend + vendored map assets
+//	GET  /healthz       health check
 func New(deps Deps) http.Handler {
 	h := &handler{deps: deps}
+	if raw := make([]byte, 32); true {
+		if _, err := rand.Read(raw); err == nil {
+			h.csrfToken = hex.EncodeToString(raw)
+		}
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", h.dashboard)
 	mux.HandleFunc("GET /api/stats", h.apiStats)
 	mux.HandleFunc("GET /api/events", h.apiEvents)
+	mux.HandleFunc("GET /api/config", h.apiConfig)
+	mux.HandleFunc("POST /api/config", h.apiConfigApply)
+	mux.HandleFunc("GET /api/endpoints", h.apiEndpoints)
 	mux.HandleFunc("GET /credits", h.credits)
+	mux.HandleFunc("GET /static/panel.css", staticAsset("text/css; charset=utf-8", panelCSS))
+	mux.HandleFunc("GET /static/panel.js", staticAsset("text/javascript; charset=utf-8", panelJS))
+	for name, body := range vendorAssets {
+		mux.HandleFunc("GET /static/vendor/"+name, staticAsset(vendorContentType(name), body))
+	}
 	mux.HandleFunc("GET /healthz", h.healthz)
 	return securityHeaders(h.guard(mux))
 }
@@ -135,17 +239,20 @@ func securityHeaders(next http.Handler) http.Handler {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("X-Frame-Options", "DENY")
-		// The panel ships no scripts, images, fonts or forms; the
-		// only inline content is the <style> block.
+		// The frontend is separate embedded files served from
+		// /static/ (see web.go); nothing inline, no external
+		// origins, no images/fonts/forms.
 		h.Set("Content-Security-Policy",
-			"default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'")
+			"default-src 'none'; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'")
 		h.Set("Cross-Origin-Resource-Policy", "same-origin")
 		h.Set("Cross-Origin-Opener-Policy", "same-origin")
 		h.Set("X-Permitted-Cross-Domain-Policies", "none")
-		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), display-capture=()")
 		h.Set("Cache-Control", "no-store")
 		if r.TLS != nil {
-			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+			// No includeSubDomains: the panel may sit on a shared
+			// subdomain and must not pin HSTS onto siblings.
+			h.Set("Strict-Transport-Security", "max-age=31536000")
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -260,7 +367,50 @@ func (h *handler) stats() Stats {
 	if h.deps.Stats == nil {
 		return Stats{}
 	}
-	return h.deps.Stats.Stats()
+	s := h.deps.Stats.Stats()
+	// A buggy provider must not render negative counters.
+	s.TotalRequests = max(s.TotalRequests, 0)
+	s.Allowed = max(s.Allowed, 0)
+	s.Blocked = max(s.Blocked, 0)
+	s.Challenged = max(s.Challenged, 0)
+	s.RateLimited = max(s.RateLimited, 0)
+	s.Logged = max(s.Logged, 0)
+	s.UniqueIPs = max(s.UniqueIPs, 0)
+	return s
+}
+
+// aiStatus returns the sanitized AI-defense snapshot. With no
+// provider wired it reports Configured=false / State="not_wired"
+// so the dashboard and API say so explicitly instead of presenting
+// healthy-looking zeros.
+func (h *handler) aiStatus() AIStatus {
+	if h.deps.AI == nil {
+		return AIStatus{Configured: false, State: "not_wired", Mode: "unknown"}
+	}
+	s := h.deps.AI.AIStatus()
+	s.Configured = true
+	s.Mode = strings.ToLower(cleanField(s.Mode, 16))
+	if s.Mode == "" {
+		s.Mode = "unknown"
+	}
+	s.Provider = cleanRedacted(s.Provider, 128)
+	s.Model = cleanRedacted(s.Model, 128)
+	s.DegradedReason = cleanRedacted(s.DegradedReason, 256)
+	s.FailMode = cleanField(s.FailMode, 32)
+	s.UnknownAPIPolicy = cleanField(s.UnknownAPIPolicy, 32)
+	s.ResourceSummary = cleanRedacted(s.ResourceSummary, 512)
+	s.EndpointCount = max(s.EndpointCount, 0)
+	s.ShadowEndpointCount = max(s.ShadowEndpointCount, 0)
+	s.CacheEntries = max(s.CacheEntries, 0)
+	switch {
+	case !s.Enabled || s.Mode == "off":
+		s.State = "off"
+	case s.Degraded:
+		s.State = "degraded"
+	default:
+		s.State = "running"
+	}
+	return s
 }
 
 func (h *handler) events(limit int) []Event {
@@ -284,28 +434,126 @@ func (h *handler) events(limit int) []Event {
 // request data). html/template and encoding/json escape them, but
 // control/bidi characters and unbounded lengths still enable display
 // spoofing and response bloat, so fields are cleaned and capped.
+// Path and Reason additionally pass credential redaction: a probed
+// /reset/<token> or a reason quoting a matched value must not turn
+// the panel into a credential display case for whoever can read it.
 func sanitizeEvent(e Event) Event {
 	e.Host = cleanField(e.Host, 255)
 	e.ClientIP = cleanField(e.ClientIP, 64)
 	e.Method = cleanField(e.Method, 16)
-	e.Path = cleanField(e.Path, 512)
+	e.Path = cleanRedacted(e.Path, 512)
 	e.Action = cleanField(e.Action, 32)
 	e.Module = cleanField(e.Module, 64)
 	e.RuleID = cleanField(e.RuleID, 64)
-	e.Reason = cleanField(e.Reason, 256)
+	e.Reason = cleanRedacted(e.Reason, 256)
+	e.Score = min(max(e.Score, 0), 100)
+	if e.StatusCode < 100 || e.StatusCode > 599 {
+		e.StatusCode = 0
+	}
+	if e.Time.IsZero() || e.Time.Year() < 2000 || e.Time.Year() > 2100 {
+		e.Time = time.Time{}
+	} else {
+		// One timezone everywhere: dashboard and JSON both UTC.
+		e.Time = e.Time.UTC()
+	}
 	return e
 }
 
 func cleanField(s string, maxRunes int) string {
-	s = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
-			return -1
+	return truncateRunes(cleanRunes(s), maxRunes)
+}
+
+// cleanRedacted cleans, redacts credential-shaped substrings, then
+// truncates — in that order, so a secret straddling the length cap
+// is removed whole rather than shown in part.
+func cleanRedacted(s string, maxRunes int) string {
+	return truncateRunes(redactSecrets(cleanRunes(s)), maxRunes)
+}
+
+func cleanRunes(s string) string {
+	s = strings.ToValidUTF8(s, "�")
+	var b strings.Builder
+	b.Grow(len(s))
+	combining := 0
+	for _, r := range s {
+		// Control, format (bidi/zero-width) and line/paragraph
+		// separators enable row spoofing in the operator's table.
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+			unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
+			continue
 		}
-		return r
-	}, s)
-	if runes := []rune(s); len(runes) > maxRunes {
-		s = string(runes[:maxRunes]) + "…"
+		// Cap stacked combining marks (zalgo) at two per base
+		// character; legitimate accents need at most that.
+		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
+			combining++
+			if combining > 2 {
+				continue
+			}
+		} else {
+			combining = 0
+		}
+		b.WriteRune(r)
 	}
+	return b.String()
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if runes := []rune(s); len(runes) > maxRunes {
+		return string(runes[:maxRunes]) + "…"
+	}
+	return s
+}
+
+var (
+	// scheme://user:pass@host — password in URL userinfo.
+	reURLUserinfo = regexp.MustCompile(`(?i)(://[^/\s:@]+:)[^/\s@]+(@)`)
+	// key=value / key: value for credential-shaped keys, including
+	// "Authorization: Bearer <token>" as one value.
+	reCredentialKV = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|token|secret|password|passwd|session(?:id)?|credential)s?\b(\s*[:=]\s*)((?:bearer|basic)\s+\S+|"[^"]*"|'[^']*'|[^\s&;,]+)`)
+	reBearer       = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	reJWT          = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+	// Well-known token shapes.
+	reKnownToken = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b`)
+	// Path segment after a credential-bearing segment name:
+	// /reset/<token>, /api/keys/<key>, /invite/<code> …
+	reSensitiveSegment = regexp.MustCompile(`(?i)(/(?:password-reset|reset|api/keys|keys|tokens?|secrets?|invite|verify|confirm)/)[^/\s?#]+`)
+	reEmail            = regexp.MustCompile(`\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b`)
+	reLongHex          = regexp.MustCompile(`\b[0-9a-fA-F]{32,}\b`)
+	reLongToken        = regexp.MustCompile(`[A-Za-z0-9+/_=-]{40,}`)
+)
+
+// redactSecrets replaces credential-shaped substrings with
+// "[redacted]". It is a display-layer safety net, not a parser:
+// upstream modules should still avoid quoting request data in
+// reasons, but if one does, the panel does not republish it.
+func redactSecrets(s string) string {
+	s = reURLUserinfo.ReplaceAllString(s, "${1}[redacted]${2}")
+	s = reCredentialKV.ReplaceAllString(s, "${1}${2}[redacted]")
+	s = reBearer.ReplaceAllString(s, "${1} [redacted]")
+	s = reJWT.ReplaceAllString(s, "[redacted]")
+	s = reKnownToken.ReplaceAllString(s, "[redacted]")
+	s = reSensitiveSegment.ReplaceAllString(s, "${1}[redacted]")
+	s = reEmail.ReplaceAllString(s, "[redacted]")
+	s = reLongHex.ReplaceAllString(s, "[redacted]")
+	// Long mixed-case alphanumeric runs are token-shaped; a long
+	// single-case slug is left alone to keep paths readable.
+	s = reLongToken.ReplaceAllStringFunc(s, func(m string) string {
+		var upper, lower, digit bool
+		for _, r := range m {
+			switch {
+			case unicode.IsUpper(r):
+				upper = true
+			case unicode.IsLower(r):
+				lower = true
+			case unicode.IsDigit(r):
+				digit = true
+			}
+		}
+		if upper && lower && digit {
+			return "[redacted]"
+		}
+		return m
+	})
 	return s
 }
 
@@ -326,30 +574,41 @@ func (h *handler) apiStats(w http.ResponseWriter, r *http.Request) {
 		"protection_level": cleanField(string(h.deps.Level), 32),
 		"version":          cleanField(h.deps.Version, 64),
 		"stats":            h.stats(),
+		"ai":               h.aiStatus(),
+		"geo":              h.geoSnapshot(),
+		"system":           h.systemStatus(),
+		"config":           h.configSnapshot(),
 		"generated_at":     time.Now().UTC().Format(time.RFC3339),
 	})
 }
 
 func (h *handler) apiEvents(w http.ResponseWriter, r *http.Request) {
-	limit := 50
-	if raw := r.URL.Query().Get("limit"); raw != "" {
-		n, err := strconv.Atoi(raw)
-		if err != nil || n < 0 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{
-				"error": "limit must be a non-negative integer",
-			})
-			return
-		}
-		limit = n
+	limit, ok := parseLimit(w, r)
+	if !ok {
+		return
 	}
-	if limit > 200 {
-		limit = 200
+	// With search filters, fetch the widest sample the API allows,
+	// filter it, then cut to the requested limit, so search covers
+	// more than the page being returned. Without filters, fetch
+	// exactly the requested limit. The scope is reported honestly.
+	fetch := limit
+	q := r.URL.Query()
+	if q.Get("q") != "" || q.Get("action") != "" || q.Get("module") != "" ||
+		q.Get("host") != "" || q.Get("ip") != "" {
+		fetch = 200
 	}
-	events := h.events(limit)
-	if events == nil {
-		events = []Event{}
+	sample := h.events(fetch)
+	filtered := filterEvents(sample, r.URL.Query())
+	if len(filtered) > limit {
+		filtered = filtered[:limit]
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+	if filtered == nil {
+		filtered = []Event{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"events":       filtered,
+		"sample_scope": len(sample),
+	})
 }
 
 // credit is one third-party project listed on the credits page.
@@ -362,18 +621,24 @@ type credit struct {
 	Author  string
 	Repo    string
 	License string
-	Kind    string // 规则底座 / 设计参照 / 功能参照 / 机制参照
+	Kind    string // 规则底座 / 设计参照 / 功能参照 / 机制参照 / 模型候选（未整合）/ 引擎（opt-in 标签）/ 引擎候选（未整合）
 	Note    string
 }
 
+// crsVersion is the single panel-side source for the embedded CRS
+// version; docs/CREDITS.md and THIRD_PARTY_NOTICES.md carry the same
+// version and must be updated together when the ruleset is bumped.
+// TestCredits locks the rendered page to this version.
+const crsVersion = "4.32.0"
+
 var credits = []credit{
 	{
-		Name:    "OWASP CRS (Core Rule Set) 4.32.0",
-		Author:  "OWASP Foundation / CRS project",
+		Name:    "OWASP CRS (Core Rule Set) " + crsVersion,
+		Author:  "OWASP Foundation / CRS project (Copyright (c) 2006-2020 Trustwave and contributors; Copyright (c) 2021-2026 CRS project)",
 		Repo:    "https://github.com/coreruleset/coreruleset",
 		License: "Apache-2.0",
 		Kind:    "规则底座",
-		Note:    "检测规则集底座：基于 OWASP CRS 4.32.0（2026-12-22 发布）筛选转换的高置信子集，筛选/转换已标注修改；不是完整的 CRS。",
+		Note:    "检测规则集底座：基于 OWASP CRS " + crsVersion + "（2026-12-22 发布）筛选转换的高置信子集，筛选/转换已标注修改；不是完整的 CRS。Apache-2.0 归属义务见随附 THIRD_PARTY_NOTICES.md 与 docs/CREDITS.md。",
 	},
 	{
 		Name:    "ALTCHA",
@@ -381,7 +646,7 @@ var credits = []credit{
 		Repo:    "https://github.com/altcha-org/altcha",
 		License: "MIT",
 		Kind:    "设计参照",
-		Note:    "自部署 PoW 人机验证的设计参照；瀛盾的人机验证为原创实现，未整合其代码。",
+		Note:    "自部署 PoW 人机验证的设计参照（签名挑战、无状态校验、难度成本模型）；瀛盾的人机验证为原创实现，未整合其代码。",
 	},
 	{
 		Name:    "Cap",
@@ -389,7 +654,7 @@ var credits = []credit{
 		Repo:    "https://github.com/tiagozip/cap",
 		License: "Apache-2.0",
 		Kind:    "功能参照",
-		Note:    "浏览器环境检测、siteverify 兼容接口、站点密钥与面板等思路参照，自行实现。",
+		Note:    "浏览器环境检测、siteverify 兼容接口、站点密钥管理、抗 GPU PoW 与挑战难度自适应等思路参照，自行实现。",
 	},
 	{
 		Name:    "Anubis",
@@ -397,7 +662,73 @@ var credits = []credit{
 		Repo:    "https://github.com/TecharoHQ/anubis",
 		License: "MIT",
 		Kind:    "机制参照",
-		Note:    "全站 PoW 挑战页机制参照；不使用其品牌形象。",
+		Note:    "全站 PoW 挑战页机制参照；不使用其品牌与吉祥物形象。",
+	},
+	// Model candidates and the inference engine are listed for
+	// transparency before any model is enabled, so enabling one
+	// can never silently skip attribution. The BERT upstream
+	// snapshot is pinned but its runnable ONNX artifact is not,
+	// and no model is downloaded or enabled; the onnxruntime_go
+	// engine code is integrated behind the opt-in build tag
+	// yingshield_ort only (absent from the default build). The
+	// wording must track those facts exactly; when a runnable
+	// artifact is pinned (fixed revision + checksum) and
+	// verified, Kind/Note must be updated again.
+	{
+		Name:    "bert-base-uncased-webattack",
+		Author:  "xxhama",
+		Repo:    "https://huggingface.co/xxhama/bert-base-uncased-webattack",
+		License: "Apache-2.0",
+		Kind:    "模型候选（未整合）",
+		Note:    "本地 AI 检查默认分类模型候选（BERT 级，约 1.1 亿参数，Apache-2.0）：上游快照已钉版（revision 856ac73d78af600ec8005e5c6e52caedb6379484，FP32 safetensors，上游无 ONNX）；可运行 ONNX 产物尚未钉版（unpinned）、未下载、未整合，下载尚未启用（估算下载约 439 MB、内存约 700 MB）；启用前须钉版可运行产物并校验和，届时更新本条为实际整合口径。",
+	},
+	{
+		Name:    "Qwen2.5-0.5B-Instruct-GGUF",
+		Author:  "Qwen",
+		Repo:    "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+		License: "Apache-2.0",
+		Kind:    "模型候选（未整合）",
+		Note:    "可选本地小 LLM 候选（GGUF Q4，仅异步第二意见）：尚未钉版（unpinned）、未下载、未整合；启用前须固定上游版本并校验和，届时更新本条为实际整合口径。",
+	},
+	{
+		Name:    "onnxruntime_go",
+		Author:  "yalue (Nathan Otterness)",
+		Repo:    "https://github.com/yalue/onnxruntime_go",
+		License: "MIT",
+		Kind:    "引擎（opt-in 标签）",
+		Note:    "本地模型推理引擎绑定（MIT）：引擎代码位于 opt-in build tag yingshield_ort 之后（按 v1.38.1 核实，internal/localmodel/engine_ort.go），默认构建不含、未随附；标签构建须自备版本匹配的 libonnxruntime 并随附 MIT 许可证全文。当前默认本地模式为启发式降级。",
+	},
+	{
+		Name:    "ONNX Runtime",
+		Author:  "Microsoft",
+		Repo:    "https://github.com/microsoft/onnxruntime",
+		License: "MIT",
+		Kind:    "引擎候选（未整合）",
+		Note:    "本地模型推理运行时（MIT）：仅 opt-in 标签构建需要版本匹配的 libonnxruntime 共享库（按 1.31.0 核实）随二进制分发并附 MIT 全文与 ThirdPartyNotices.txt；默认构建未整合、未随附、永不静默下载。",
+	},
+	{
+		Name:    "d3-geo 3.1.1 / d3-array 3.2.4",
+		Author:  "Mike Bostock",
+		Repo:    "https://github.com/d3/d3-geo",
+		License: "ISC",
+		Kind:    "面板地图库（vendor）",
+		Note:    "攻击地图的地图投影与路径生成。minified 构建原样 vendor 在 internal/panel/web/vendor/，由面板同源静态路由离线服务，不依赖 CDN；ISC 许可证全文随附（LICENSE-d3-geo.txt / LICENSE-d3-array.txt）。d3-geo 含 GeographicLib 派生代码，其通知在同一许可证文件中。",
+	},
+	{
+		Name:    "topojson-client 3.1.0",
+		Author:  "Michael Bostock",
+		Repo:    "https://github.com/topojson/topojson-client",
+		License: "ISC",
+		Kind:    "面板地图库（vendor）",
+		Note:    "把 TopoJSON 底图数据解码为 GeoJSON。minified 构建原样 vendor 在 internal/panel/web/vendor/，离线同源服务；ISC 许可证全文随附（LICENSE-topojson-client.txt）。",
+	},
+	{
+		Name:    "world-atlas 2.0.2（Natural Earth 4.1.0 底图数据）",
+		Author:  "Michael Bostock（打包）；Natural Earth（数据）",
+		Repo:    "https://github.com/topojson/world-atlas",
+		License: "ISC（打包）/ 公有领域（Natural Earth 数据）",
+		Kind:    "面板地图底图（vendor）",
+		Note:    "攻击地图世界底图：land-110m（1:110m 陆地轮廓）。Natural Earth 地图数据为公有领域，可自由使用与再分发；world-atlas 打包为 ISC，许可证全文随附（LICENSE-world-atlas.txt）。文件经一处修改 vendor：包装为脚本赋值（land-110m.js），使面板可在 script-src 'self' 下同源离线服务，不放宽 CSP、不依赖地图瓦片服务。",
 	},
 }
 
@@ -406,18 +737,61 @@ type pageData struct {
 	Level   string
 	Version string
 	Stats   Stats
-	Events  []Event
+	AI      AIStatus
+	Events  []Event // recent events for the overview table
+	Attacks []Event // non-allow subset for the attack-events section
+	Logs    []Event // initial log rows; search goes through the API
 	Credits []credit
+	// Module sections.
+	Overview  overviewView
+	Geo       GeoSnapshot
+	Endpoints EndpointSnapshot
+	System    SystemStatus
+	Config    ConfigSnapshot
+	// CSRFToken guards POST /api/config; embedded only in the
+	// dashboard, never in JSON responses.
+	CSRFToken string
+	// SampleData marks preview renders with sample data so they
+	// can never be mistaken for live traffic. Always false in
+	// production rendering.
+	SampleData bool
 }
 
 func (h *handler) data() pageData {
+	sample := h.events(200)
+	recent := sample
+	if len(recent) > 8 {
+		recent = recent[:8]
+	}
+	logs := sample
+	if len(logs) > 20 {
+		logs = logs[:20]
+	}
+	attacks := make([]Event, 0, 8)
+	for _, e := range sample {
+		if e.Action != "allow" && e.Action != "" {
+			attacks = append(attacks, e)
+			if len(attacks) >= 8 {
+				break
+			}
+		}
+	}
 	return pageData{
-		Zone:    cleanField(h.deps.Zone, 255),
-		Level:   cleanField(string(h.deps.Level), 32),
-		Version: cleanField(h.deps.Version, 64),
-		Stats:   h.stats(),
-		Events:  h.events(20),
-		Credits: credits,
+		Zone:      cleanField(h.deps.Zone, 255),
+		Level:     cleanField(string(h.deps.Level), 32),
+		Version:   cleanField(h.deps.Version, 64),
+		Stats:     h.stats(),
+		AI:        h.aiStatus(),
+		Events:    recent,
+		Attacks:   attacks,
+		Logs:      logs,
+		Credits:   credits,
+		Overview:  h.overview(sample),
+		Geo:       h.geoSnapshot(),
+		Endpoints: h.endpointSnapshot(),
+		System:    h.systemStatus(),
+		Config:    h.configSnapshot(),
+		CSRFToken: h.csrfToken,
 	}
 }
 
@@ -441,117 +815,3 @@ func render(w http.ResponseWriter, tmpl *template.Template, data pageData) {
 	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
 	_, _ = w.Write(buf.Bytes())
 }
-
-// Flat ink plus one accent; adapts to the system appearance via
-// prefers-color-scheme, with no in-page toggle and no gradients.
-const pageCSS = `
-:root { color-scheme: light dark; --accent: #0a64d8; }
-body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-  background: #ffffff; color: #16181d; line-height: 1.55; }
-main { max-width: 880px; margin: 0 auto; padding: 32px 20px 16px; }
-h1 { font-size: 24px; margin: 0 0 4px; }
-h2 { font-size: 17px; margin: 28px 0 10px; }
-.sub { color: #5b6068; margin: 0 0 8px; }
-a { color: var(--accent); text-decoration: none; }
-a:hover { text-decoration: underline; }
-.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
-  gap: 12px; margin: 18px 0 4px; }
-.card { border: 1px solid #e2e4e8; border-radius: 12px; padding: 14px 16px; }
-.card .n { font-size: 26px; font-weight: 650; }
-.card .l { color: #5b6068; font-size: 13px; }
-table { border-collapse: collapse; width: 100%; font-size: 14px; }
-th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #e2e4e8;
-  vertical-align: top; word-break: break-all; }
-th { color: #5b6068; font-weight: 600; }
-.empty { color: #5b6068; }
-footer { max-width: 880px; margin: 0 auto; padding: 18px 20px 36px;
-  color: #5b6068; font-size: 14px; border-top: 1px solid #e2e4e8; }
-nav { margin: 10px 0 0; font-size: 14px; }
-nav a { margin-right: 16px; }
-@media (prefers-color-scheme: dark) {
-  body { background: #101216; color: #eceef2; }
-  .sub, .card .l, th, .empty, footer { color: #9aa0aa; }
-  .card { border-color: #2a2e36; }
-  th, td { border-bottom-color: #2a2e36; }
-  footer { border-top-color: #2a2e36; }
-  :root { --accent: #5ea2f0; }
-}
-`
-
-const pageHead = `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{template "title" .}} · YingShield 瀛盾</title>
-<style>` + pageCSS + `</style>
-</head>
-<body>
-<main>
-`
-
-const pageFoot = `</main>
-<footer>
-<p><a href="https://ai.yzy15.dpdns.org">本项目由瀛光 AI 赞助</a>{{if .Version}} · YingShield {{.Version}}{{end}}</p>
-</footer>
-</body>
-</html>
-`
-
-var dashboardTemplate = template.Must(template.New("dashboard").Parse(
-	pageHead + `
-{{define "title"}}管理面板{{end}}
-<h1>YingShield 瀛盾</h1>
-<p class="sub">防御 AI 自动化探测、扫描与攻击{{if .Zone}} · Zone: {{.Zone}}{{end}}{{if .Level}} · 保护等级: {{.Level}}{{end}}</p>
-<nav><a href="/">概览</a><a href="/credits">开源致谢</a><a href="/api/stats">API</a></nav>
-
-<div class="cards">
-  <div class="card"><div class="n">{{.Stats.TotalRequests}}</div><div class="l">总请求</div></div>
-  <div class="card"><div class="n">{{.Stats.Allowed}}</div><div class="l">放行</div></div>
-  <div class="card"><div class="n">{{.Stats.Blocked}}</div><div class="l">拦截</div></div>
-  <div class="card"><div class="n">{{.Stats.Challenged}}</div><div class="l">人机验证</div></div>
-  <div class="card"><div class="n">{{.Stats.RateLimited}}</div><div class="l">限流</div></div>
-  <div class="card"><div class="n">{{.Stats.Logged}}</div><div class="l">仅记录</div></div>
-</div>
-
-<h2>最近事件</h2>
-{{if .Events}}
-<table>
-<tr><th>时间</th><th>主机</th><th>客户端</th><th>请求</th><th>动作</th><th>原因</th></tr>
-{{range .Events}}
-<tr>
-  <td>{{.Time.Format "2006-01-02 15:04:05"}}</td>
-  <td>{{.Host}}</td>
-  <td>{{.ClientIP}}</td>
-  <td>{{.Method}} {{.Path}}</td>
-  <td>{{.Action}}</td>
-  <td>{{.Reason}}</td>
-</tr>
-{{end}}
-</table>
-{{else}}
-<p class="empty">暂无事件。</p>
-{{end}}
-` + pageFoot))
-
-var creditsTemplate = template.Must(template.New("credits").Parse(
-	pageHead + `
-{{define "title"}}开源致谢{{end}}
-<h1>开源致谢</h1>
-<p class="sub">YingShield 使用与参照了以下开源项目，在此致谢。
-检测规则集以 OWASP CRS 为底座筛选转换；瀛盾的人机验证为原创实现，设计/功能/机制参照均为学习思路后自行实现，未整合其代码。</p>
-<nav><a href="/">概览</a><a href="/credits">开源致谢</a><a href="/api/stats">API</a></nav>
-
-<table>
-<tr><th>项目</th><th>作者</th><th>许可证</th><th>使用方式</th><th>说明</th></tr>
-{{range .Credits}}
-<tr>
-  <td><a href="{{.Repo}}">{{.Name}}</a><br>{{.Repo}}</td>
-  <td>{{.Author}}</td>
-  <td>{{.License}}</td>
-  <td>{{.Kind}}</td>
-  <td>{{.Note}}</td>
-</tr>
-{{end}}
-</table>
-` + pageFoot))
