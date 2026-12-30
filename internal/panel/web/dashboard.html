@@ -23,12 +23,12 @@
        first; everything zone-scoped lives behind a zone. -->
   <nav id="nav-account" aria-label="账户导航">
     <div class="nav-group">账户</div>
-    <a href="#overview" data-page="overview" aria-current="page">概览</a>
-    <a href="#zones" data-page="zones">站点</a>
+    <a href="#overview" data-page="overview" aria-current="page"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>概览</a>
+    <a href="#zones" data-page="zones"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3z"/></svg>站点</a>
     <div class="nav-group">系统</div>
-    <a href="#system" data-page="system">系统状态</a>
-    <a href="#settings" data-page="settings">设置</a>
-    <a href="/credits">开源致谢</a>
+    <a href="#system" data-page="system"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l2.5-6 4 12L16 12h5"/></svg>系统状态</a>
+    <a href="#settings" data-page="settings"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1"/></svg>设置</a>
+    <a href="/credits"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 21s-7-4.6-9.5-9C1 8.5 3 5 6.5 5c2 0 3.5 1 5.5 3 2-2 3.5-3 5.5-3C21 5 23 8.5 21.5 12 19 16.4 12 21 12 21z"/></svg>开源致谢</a>
   </nav>
 
   <!-- Zone scope: replaces the account nav once a zone is opened,
@@ -39,20 +39,20 @@
       <div class="nav-zone-name">{{if $zone}}{{$zone}}{{else}}未设置 Zone{{end}}</div>
       <div class="nav-zone-sub"><span class="dot ok" aria-hidden="true"></span>保护中 · {{levelLabel .Level}}</div>
     </div>
-    <a href="#zone-overview" data-page="zone-overview">概览</a>
-    <a href="#zone-sites" data-page="zone-sites">子域名</a>
-    <a href="#certificates" data-page="certificates">证书管理</a>
+    <a href="#zone-overview" data-page="zone-overview"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>概览</a>
+    <a href="#zone-sites" data-page="zone-sites"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>子域名</a>
+    <a href="#certificates" data-page="certificates"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>证书管理</a>
     <div class="nav-group">防护</div>
-    <a href="#rules" data-page="rules">规则</a>
-    <a href="#ai" data-page="ai">AI 防御</a>
-    <a href="#endpoints" data-page="endpoints">端点清单</a>
-    <a href="#ratelimit" data-page="ratelimit">限流</a>
-    <a href="#challenge" data-page="challenge">人机验证</a>
+    <a href="#rules" data-page="rules"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 2.5V11c0 4.6-3 8.1-7 10-4-1.9-7-5.4-7-10V5.5z"/><path d="M9 11.5l2 2 4-4.5"/></svg>规则</a>
+    <a href="#ai" data-page="ai"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>AI 防御</a>
+    <a href="#endpoints" data-page="endpoints"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 6l-5 6 5 6M16 6l5 6-5 6"/></svg>端点清单</a>
+    <a href="#ratelimit" data-page="ratelimit"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14a8 8 0 1 1 16 0"/><path d="M12 14l4-4"/><path d="M2 20h20"/></svg>限流</a>
+    <a href="#challenge" data-page="challenge"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-3.5 4.5-5 8-5s6.5 1.5 8 5"/></svg>人机验证</a>
     <div class="nav-group">观测</div>
-    <a href="#attacks" data-page="attacks">攻击事件</a>
-    <a href="#logs" data-page="logs">日志</a>
+    <a href="#attacks" data-page="attacks"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2L4 14h6l-1 8 9-12h-6z"/></svg>攻击事件</a>
+    <a href="#logs" data-page="logs"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2h8l5 5v15H6z"/><path d="M14 2v5h5M9 13h6M9 17h6"/></svg>日志</a>
     <div class="nav-group">配置</div>
-    <a href="#zone-settings" data-page="zone-settings">Zone 设置</a>
+    <a href="#zone-settings" data-page="zone-settings"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>Zone 设置</a>
   </nav>
 
   <div class="sidebar-foot">
