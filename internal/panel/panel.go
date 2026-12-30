@@ -162,6 +162,9 @@ type Deps struct {
 	// System supplies runtime/module status; nil is shown as
 	// not wired.
 	System SystemProvider
+	// Certificates supplies the TLS certificate inventory; nil is
+	// shown as not wired (no invented certificate rows).
+	Certificates CertificateProvider
 	// Config is the coarse-configuration store. Nil makes the
 	// panel read-only: configuration forms are disabled and
 	// POST /api/config refuses, rather than pretending a change
@@ -223,6 +226,7 @@ func New(deps Deps) http.Handler {
 	mux.HandleFunc("GET /api/config", h.apiConfig)
 	mux.HandleFunc("POST /api/config", h.apiConfigApply)
 	mux.HandleFunc("GET /api/endpoints", h.apiEndpoints)
+	mux.HandleFunc("GET /api/certificates", h.apiCertificates)
 	mux.HandleFunc("GET /credits", h.credits)
 	mux.HandleFunc("GET /static/panel.css", staticAsset("text/css; charset=utf-8", panelCSS))
 	mux.HandleFunc("GET /static/panel.js", staticAsset("text/javascript; charset=utf-8", panelJS))
@@ -748,6 +752,10 @@ type pageData struct {
 	Endpoints EndpointSnapshot
 	System    SystemStatus
 	Config    ConfigSnapshot
+	// Certificates is the TLS certificate inventory; CertCoverage
+	// maps each protected hostname to its covering certificate.
+	Certificates CertificateSnapshot
+	CertCoverage []certCoverageRow
 	// CSRFToken guards POST /api/config; embedded only in the
 	// dashboard, never in JSON responses.
 	CSRFToken string
@@ -776,22 +784,26 @@ func (h *handler) data() pageData {
 			}
 		}
 	}
+	cfg := h.configSnapshot()
+	certs := h.certificateSnapshot()
 	return pageData{
-		Zone:      cleanField(h.deps.Zone, 255),
-		Level:     cleanField(string(h.deps.Level), 32),
-		Version:   cleanField(h.deps.Version, 64),
-		Stats:     h.stats(),
-		AI:        h.aiStatus(),
-		Events:    recent,
-		Attacks:   attacks,
-		Logs:      logs,
-		Credits:   credits,
-		Overview:  h.overview(sample),
-		Geo:       h.geoSnapshot(),
-		Endpoints: h.endpointSnapshot(),
-		System:    h.systemStatus(),
-		Config:    h.configSnapshot(),
-		CSRFToken: h.csrfToken,
+		Zone:         cleanField(h.deps.Zone, 255),
+		Level:        cleanField(string(h.deps.Level), 32),
+		Version:      cleanField(h.deps.Version, 64),
+		Stats:        h.stats(),
+		AI:           h.aiStatus(),
+		Events:       recent,
+		Attacks:      attacks,
+		Logs:         logs,
+		Credits:      credits,
+		Overview:     h.overview(sample),
+		Geo:          h.geoSnapshot(),
+		Endpoints:    h.endpointSnapshot(),
+		System:       h.systemStatus(),
+		Config:       cfg,
+		Certificates: certs,
+		CertCoverage: certCoverage(cfg.Sites, certs),
+		CSRFToken:    h.csrfToken,
 	}
 }
 

@@ -90,7 +90,7 @@ func TestDashboard(t *testing.T) {
 		"/credits",
 		// AI status section is always present; with no provider
 		// wired it must say so instead of showing healthy zeros.
-		"AI 防御状态", "未接线",
+		"AI 防御", "未接线",
 		// Events distinguish module/rule/score, time labelled UTC.
 		"时间 (UTC)", "rules", "probe-dotenv", "80",
 	} {
@@ -159,7 +159,7 @@ func TestAIStatusDisplay(t *testing.T) {
 	}}})
 	body := get(t, h, "/").Body.String()
 	for _, want := range []string{
-		"AI 防御状态", "降级运行", "cloud", "bert-base-uncased-webattack", "未钉版",
+		"AI 防御", "降级运行", "cloud", "bert-base-uncased-webattack", "未钉版",
 		"fail_challenge", "42", "离开本机", "按次计费", "资源估算",
 		"AI 触发", "预算拒绝", "超时",
 	} {

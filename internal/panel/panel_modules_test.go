@@ -217,9 +217,9 @@ func TestDashboardSections(t *testing.T) {
 	h, _ := testHandler()
 	body := get(t, h, "/").Body.String()
 	for _, want := range []string{
-		"概览", "站点与 Zone", "攻击事件", "规则", "AI 防御", "端点清单",
+		"概览", "站点", "Zone 列表", "子域名", "证书管理", "攻击事件", "规则", "AI 防御", "端点清单",
 		"限流", "人机验证", "日志", "系统状态", "设置", "开源致谢",
-		"总请求", "独立 IP", "请求趋势", "攻击地图", "攻击类型 TOP",
+		"总请求", "独立 IP", "请求趋势", "攻击地图", "攻击类型",
 		"最近事件", "付费版",
 		"/static/vendor/d3-geo.min.js", "/static/vendor/land-110m.js",
 	} {
@@ -297,5 +297,43 @@ func TestEventSearchFilters(t *testing.T) {
 	}
 	if len(out.Events) != 1 || out.Events[0].Path != "/login" {
 		t.Errorf("host+ip filter = %+v", out.Events)
+	}
+}
+
+func TestCertificateStatusAndCoverage(t *testing.T) {
+	now := time.Now().UTC()
+	if got := certStatus(time.Time{}, now); got != "unknown" {
+		t.Errorf("zero expiry = %q, want unknown", got)
+	}
+	if got := certStatus(now.Add(-time.Hour), now); got != "expired" {
+		t.Errorf("past expiry = %q, want expired", got)
+	}
+	if got := certStatus(now.Add(10*24*time.Hour), now); got != "expiring" {
+		t.Errorf("10d expiry = %q, want expiring", got)
+	}
+	if got := certStatus(now.Add(90*24*time.Hour), now); got != "valid" {
+		t.Errorf("90d expiry = %q, want valid", got)
+	}
+	if !certCovers("*.example.com", "www.example.com") ||
+		certCovers("*.example.com", "a.b.example.com") ||
+		certCovers("*.example.com", "example.com") ||
+		!certCovers("API.example.com", "api.example.com") {
+		t.Error("wildcard/exact coverage matching wrong")
+	}
+	sites := []SiteView{{Host: "www.example.com"}, {Host: "blog.example.com"}}
+	rows := certCoverage(sites, CertificateSnapshot{})
+	if rows[0].Status != "unknown" || rows[1].Status != "unknown" {
+		t.Errorf("unwired coverage must be unknown, got %+v", rows)
+	}
+	rows = certCoverage(sites, CertificateSnapshot{Configured: true, Certificates: []CertificateView{
+		{Domains: []string{"*.example.com"}, Issuer: "CA", Status: "valid",
+			NotAfter: now.Add(60 * 24 * time.Hour)},
+	}})
+	if rows[0].Status != "valid" || rows[1].Status != "valid" {
+		t.Errorf("wildcard coverage = %+v, want valid", rows)
+	}
+	rows = certCoverage(sites, CertificateSnapshot{Configured: true})
+	if rows[0].Status != "uncovered" {
+		t.Errorf("wired but no cert = %q, want uncovered", rows[0].Status)
 	}
 }

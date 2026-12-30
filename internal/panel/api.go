@@ -42,6 +42,10 @@ func (h *handler) apiEndpoints(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, h.endpointSnapshot())
 }
 
+func (h *handler) apiCertificates(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, h.certificateSnapshot())
+}
+
 const maxConfigPatchBytes = 64 << 10
 
 func (h *handler) apiConfigApply(w http.ResponseWriter, r *http.Request) {

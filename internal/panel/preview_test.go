@@ -115,6 +115,12 @@ func TestGeneratePreview(t *testing.T) {
 			RateLimitPerWindow: 300, RateWindowSeconds: 60, ChallengeDifficulty: 18,
 			EventCapacity: 10000, EventRetained: 6420, EventDropped: 0,
 		}},
+		Certificates: fakeCertificates{CertificateSnapshot{Certificates: []CertificateView{
+			{Domains: []string{"example.com", "www.example.com"}, Issuer: "Sample CA", Source: "acme",
+				NotBefore: now.Add(-30 * 24 * time.Hour), NotAfter: now.Add(60 * 24 * time.Hour)},
+			{Domains: []string{"api.example.com"}, Issuer: "Sample CA", Source: "acme",
+				NotBefore: now.Add(-80 * 24 * time.Hour), NotAfter: now.Add(10 * 24 * time.Hour)},
+		}}},
 		Config:  store,
 		Zone:    "example.com",
 		Level:   "medium",
@@ -166,6 +172,10 @@ func (f fakeSeries) Series() []SeriesBucket { return f.buckets }
 type fakeEndpoints struct{ snap EndpointSnapshot }
 
 func (f fakeEndpoints) EndpointSnapshot() EndpointSnapshot { return f.snap }
+
+type fakeCertificates struct{ snap CertificateSnapshot }
+
+func (f fakeCertificates) CertificateSnapshot() CertificateSnapshot { return f.snap }
 
 type fakeSystem struct{ status SystemStatus }
 

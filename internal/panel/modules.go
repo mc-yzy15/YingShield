@@ -146,6 +146,85 @@ type SystemProvider interface {
 	SystemStatus() SystemStatus
 }
 
+// ---- Certificates ----
+
+// CertificateView is one TLS certificate known to the deployment,
+// with the hostnames it covers. The panel never receives private
+// keys; only public certificate metadata crosses this interface.
+type CertificateView struct {
+	// Domains are the covered hostnames (SANs); a wildcard entry
+	// covers one label under it, as in TLS itself.
+	Domains   []string  `json:"domains"`
+	Issuer    string    `json:"issuer,omitempty"`
+	NotBefore time.Time `json:"not_before,omitempty"`
+	NotAfter  time.Time `json:"not_after,omitempty"`
+	// Status is derived by the panel from NotAfter:
+	// valid / expiring (<=30 days) / expired / unknown.
+	Status string `json:"status"`
+	// Source says where the certificate came from, e.g. "acme" or
+	// "manual", when the provider knows.
+	Source string `json:"source,omitempty"`
+}
+
+// CertificateSnapshot is the certificate inventory for display.
+type CertificateSnapshot struct {
+	// Configured reports whether a certificate source is wired.
+	// When false the panel says so instead of inventing rows.
+	Configured   bool              `json:"configured"`
+	Certificates []CertificateView `json:"certificates"`
+}
+
+// CertificateProvider supplies the certificate inventory. Nil until
+// a certificate source (ACME store, manual uploads, upstream TLS
+// termination) is wired in cmd; the panel then renders the module
+// with an explicit not-wired note.
+type CertificateProvider interface {
+	CertificateSnapshot() CertificateSnapshot
+}
+
+// certCoverageRow maps one protected hostname to the certificate
+// covering it, so the panel can show domain -> subdomain ->
+// certificate correspondence per hostname.
+type certCoverageRow struct {
+	Host    string
+	Status  string // valid / expiring / expired / uncovered / unknown
+	Issuer  string
+	Expires time.Time
+}
+
+// certStatus derives display status from expiry. Zero expiry is
+// unknown, never presented as valid.
+func certStatus(notAfter, now time.Time) string {
+	if notAfter.IsZero() {
+		return "unknown"
+	}
+	if !notAfter.After(now) {
+		return "expired"
+	}
+	if notAfter.Sub(now) <= 30*24*time.Hour {
+		return "expiring"
+	}
+	return "valid"
+}
+
+// certCovers reports whether a certificate domain entry covers a
+// hostname: exact match, or a single-label wildcard.
+func certCovers(entry, host string) bool {
+	entry = strings.ToLower(strings.TrimSpace(entry))
+	host = strings.ToLower(strings.TrimSpace(host))
+	if entry == host {
+		return true
+	}
+	if strings.HasPrefix(entry, "*.") {
+		suffix := entry[1:] // ".example.com"
+		if strings.HasSuffix(host, suffix) {
+			label := strings.TrimSuffix(host, suffix)
+			return label != "" && !strings.Contains(label, ".")
+		}
+	}
+	return false
+}
+
 // ---- Coarse configuration ----
 
 // SiteView is one protected hostname.
@@ -353,6 +432,65 @@ func (h *handler) systemStatus() SystemStatus {
 	s.EventCapacity = max(s.EventCapacity, 0)
 	s.EventRetained = max(s.EventRetained, 0)
 	return s
+}
+
+func (h *handler) certificateSnapshot() CertificateSnapshot {
+	if h.deps.Certificates == nil {
+		return CertificateSnapshot{Configured: false, Certificates: []CertificateView{}}
+	}
+	s := h.deps.Certificates.CertificateSnapshot()
+	s.Configured = true
+	now := time.Now().UTC()
+	certs := make([]CertificateView, 0, min(len(s.Certificates), 64))
+	for _, c := range s.Certificates {
+		if len(certs) >= 64 {
+			break
+		}
+		domains := make([]string, 0, min(len(c.Domains), 32))
+		for _, d := range c.Domains {
+			if len(domains) >= 32 {
+				break
+			}
+			if d = cleanField(strings.ToLower(d), 255); d != "" {
+				domains = append(domains, d)
+			}
+		}
+		c.Domains = domains
+		c.Issuer = cleanField(c.Issuer, 128)
+		c.Source = cleanField(c.Source, 32)
+		c.Status = certStatus(c.NotAfter, now)
+		certs = append(certs, c)
+	}
+	sort.Slice(certs, func(i, j int) bool {
+		return certs[i].NotAfter.Before(certs[j].NotAfter)
+	})
+	s.Certificates = certs
+	return s
+}
+
+// certCoverage maps each protected hostname to its covering
+// certificate (the latest-expiring one when several cover it).
+// Without a wired provider every row is "unknown": the panel must
+// not claim coverage it cannot see.
+func certCoverage(sites []SiteView, snap CertificateSnapshot) []certCoverageRow {
+	rows := make([]certCoverageRow, 0, len(sites))
+	for _, site := range sites {
+		row := certCoverageRow{Host: site.Host, Status: "unknown"}
+		if snap.Configured {
+			row.Status = "uncovered"
+			for _, c := range snap.Certificates {
+				for _, d := range c.Domains {
+					if certCovers(d, site.Host) && c.NotAfter.After(row.Expires) {
+						row.Status = c.Status
+						row.Issuer = c.Issuer
+						row.Expires = c.NotAfter
+					}
+				}
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows
 }
 
 // configSnapshot returns the sanitized config snapshot. Without a

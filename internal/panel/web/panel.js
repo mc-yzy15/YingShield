@@ -14,12 +14,34 @@
 function initPanel() {
   document.body.classList.add("js");
 
-  // ---- Section navigation (hash routing over the sidebar) ----
+  // ---- Two-scope navigation (hash routing) ----
+  // Account scope lists zones; opening a zone swaps the sidebar to
+  // the zone scope (subdomains, certificates, protection modules),
+  // the same information hierarchy as mature cloud consoles.
+  // Legacy hashes keep working: #sites -> zone list.
+  const ALIASES = { sites: "zones", zone: "zone-overview" };
+  const ZONE_PAGES = new Set([
+    "zone-overview", "zone-sites", "certificates", "rules", "ai",
+    "endpoints", "ratelimit", "challenge", "attacks", "logs",
+    "zone-settings",
+  ]);
+  const PAGE_TITLES = {
+    overview: "概览", zones: "站点", system: "系统状态",
+    settings: "设置", "zone-overview": "概览", "zone-sites": "子域名",
+    certificates: "证书管理", rules: "规则", ai: "AI 防御",
+    endpoints: "端点清单", ratelimit: "限流", challenge: "人机验证",
+    attacks: "攻击事件", logs: "日志", "zone-settings": "Zone 设置",
+  };
   const pages = document.querySelectorAll(".page");
-  const navLinks = document.querySelectorAll(".sidebar nav a[data-page]");
-  const pageTitle = document.getElementById("page-title");
+  const navAccount = document.getElementById("nav-account");
+  const navZone = document.getElementById("nav-zone");
+  const crumbPage = document.getElementById("crumb-page");
+  const crumbSep1 = document.getElementById("crumb-sep-1");
+  const crumbSep2 = document.getElementById("crumb-sep-2");
+  const crumbZone = document.getElementById("crumb-zone");
 
-  function showPage(id) {
+  function showPage(rawId) {
+    const id = ALIASES[rawId] || rawId;
     let found = false;
     for (const page of pages) {
       const active = page.id === "page-" + id;
@@ -33,14 +55,27 @@ function initPanel() {
       if (id !== "overview") return showPage("overview");
       return;
     }
-    for (const link of navLinks) {
-      if (link.dataset.page === id) {
+    const inZone = ZONE_PAGES.has(id);
+    if (navAccount) navAccount.hidden = inZone;
+    if (navZone) navZone.hidden = !inZone;
+    for (const link of document.querySelectorAll(".sidebar nav a[data-page]")) {
+      if (link.dataset.page === id && !link.classList.contains("nav-back")) {
         link.setAttribute("aria-current", "page");
-        if (pageTitle) pageTitle.textContent = link.textContent.trim();
       } else {
         link.removeAttribute("aria-current");
       }
     }
+    if (crumbSep1) crumbSep1.hidden = !inZone;
+    if (crumbZone) crumbZone.hidden = !inZone;
+    if (crumbPage && crumbSep2) {
+      const showCrumb = inZone && id !== "zone-overview";
+      crumbPage.hidden = !showCrumb;
+      crumbSep2.hidden = !showCrumb;
+      if (showCrumb) crumbPage.textContent = PAGE_TITLES[id] || id;
+    }
+    document.title = (PAGE_TITLES[id] || "管理面板") +
+      " · YingShield 瀛盾";
+    window.scrollTo(0, 0);
   }
 
   function routeFromHash() {
@@ -149,6 +184,24 @@ function initPanel() {
     });
   }
 
+  // First zone creation from the zone list: zone + first subdomain
+  // in one patch. Community Edition allows exactly one zone; the
+  // form only renders while no zone exists.
+  const addZoneForm = document.getElementById("add-zone-form");
+  if (addZoneForm) {
+    addZoneForm.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const data = new FormData(addZoneForm);
+      applyConfig({
+        zone: String(data.get("zone") || "").trim(),
+        sites: [{
+          host: String(data.get("host") || "").trim(),
+          upstream: String(data.get("upstream") || "").trim(),
+        }],
+      }, addZoneForm.querySelector(".form-msg"));
+    });
+  }
+
   for (const btn of document.querySelectorAll("[data-remove-site]")) {
     btn.addEventListener("click", () => {
       const sites = currentSites().filter((s) => s.host !== btn.dataset.removeSite);
@@ -193,7 +246,7 @@ function initPanel() {
       return;
     }
     const wrap = document.createElement("div");
-    wrap.className = "table-wrap flat";
+    wrap.className = "table-wrap";
     const table = document.createElement("table");
     const head = document.createElement("thead");
     const hrow = document.createElement("tr");

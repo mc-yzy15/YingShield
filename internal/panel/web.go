@@ -128,6 +128,20 @@ var templateFuncs = template.FuncMap{
 	},
 	"eq":  func(a, b string) bool { return a == b },
 	"i64": func(v int) int64 { return int64(v) },
+	// pct is a quota usage percentage for usage bars, clamped.
+	"pct": func(used, max int) int {
+		if max <= 0 {
+			return 0
+		}
+		p := used * 100 / max
+		if p > 100 {
+			p = 100
+		}
+		if p < 0 {
+			p = 0
+		}
+		return p
+	},
 }
 
 var dashboardTemplate = template.Must(
