@@ -101,6 +101,7 @@ type siteHandler struct {
 // siteCompiler holds per-site shared state while compiling:
 // limit zones (shared by name), log files, and the response cache.
 type siteCompiler struct {
+	dialGuard      UpstreamDialGuard
 	cache          *responseCache
 	limitReqZones  map[string]*limitReqState
 	limitConnZones map[string]*limitConnState
@@ -108,8 +109,9 @@ type siteCompiler struct {
 	valid          bool
 }
 
-func compileSite(site core.Site) *siteHandler {
+func compileSite(site core.Site, dialGuard UpstreamDialGuard) *siteHandler {
 	c := &siteCompiler{
+		dialGuard:      dialGuard,
 		cache:          newResponseCache(),
 		limitReqZones:  make(map[string]*limitReqState),
 		limitConnZones: make(map[string]*limitConnState),
@@ -303,7 +305,7 @@ func (c *siteCompiler) compileOptions(opts core.SiteOptions, pool *upstreamPool)
 	}
 	eff.accessLog = c.logger(opts.AccessLog)
 	eff.errorLog = c.logger(opts.ErrorLog)
-	transport, ok := buildTransport(eff)
+	transport, ok := buildTransport(eff, c.dialGuard)
 	if !ok {
 		c.valid = false
 	}

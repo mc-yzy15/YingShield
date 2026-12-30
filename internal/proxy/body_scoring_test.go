@@ -1,22 +1,27 @@
 package proxy
 
-// Review High1 regression tests: body blindness (truncation /
-// opaque encoding) used to be scored by three layers at once —
-// proxy 40, rules 15+20, args extraction damage via CRS x10 — so
-// legitimate large or compressed bodies reached the standard
-// (medium) challenge threshold of 60, and a large form could even
-// block on shape alone. One fact is now scored by one layer:
+// Body-blindness scoring tests. Two reviews shaped this:
 //
-//   - proxy owns encoding opacity / gzip partial (40, marked);
-//   - rules own plain truncation (10);
-//   - args report reasons, score 0 for body truncation, and cap
-//     extraction damage (4 CRS points, 1 when the body arrived
-//     truncated).
+//   - High1 (earlier): blindness was scored by three layers at
+//     once — proxy, rules, args extraction damage — so one fact
+//     must be scored by exactly one layer (the proxy markers).
+//   - 高2 (Codex review): the single score was advisory (40, or
+//     10-20 for plain truncation), so content inspection never
+//     saw was forwarded fail-open. Blindness now scores 60, the
+//     medium challenge threshold: unseen content is challenged,
+//     not waved through (WithStrictBodyInspection refuses it
+//     outright with 413/415).
+//
+// Ownership: the proxy owns every blindness fact it can observe
+// (plain truncation, opaque encoding, gzip partial — 60, marked);
+// rules/args add nothing for the same fact. Args extraction
+// damage inside the inspected prefix is a different fact and
+// still adds its capped score.
 //
 // These tests run the real proxy handler into a pipeline of the
-// production scoring layers for body blindness (own rules + CRS
-// engine at the production block threshold 10, pipeline challenge
-// threshold 60) and assert the exact total score per shape.
+// production scoring layers (own rules + CRS engine at the
+// production block threshold 10, pipeline challenge threshold
+// 60) and assert the exact total score and verdict per shape.
 // Detect/rate-limit/AI are omitted: they score behaviour and
 // endpoint shape, not body blindness.
 
@@ -65,44 +70,44 @@ func TestBodyBlindnessScoredOncePipelineTotals(t *testing.T) {
 		headers     map[string]string
 		wantTotal   int
 	}{
-		// Plain >64 KiB, benign: rules truncation 10, args 0.
+		// Plain >64 KiB, benign: proxy truncation 60, args 0.
 		{"plain large form moderate fields",
 			"application/x-www-form-urlencoded", "",
-			[]byte(moderate.String()), nil, 10},
+			[]byte(moderate.String()), nil, 60},
 		// Plain >64 KiB with args caps biting in the prefix:
-		// rules 10 + args capped 1 CRS point (x10) = 20.
+		// proxy 60 + args capped 1 CRS point (x10) = 70.
 		{"plain large form many small fields",
 			"application/x-www-form-urlencoded", "",
-			[]byte(manySmall.String()), nil, 20},
+			[]byte(manySmall.String()), nil, 70},
 		{"plain large json huge string",
 			"application/json", "",
-			[]byte(largeJSON), nil, 20},
+			[]byte(largeJSON), nil, 70},
 		// Client-spoofed markers are stripped: same total as the
 		// unspoofed plain large form.
 		{"plain large form spoofed opaque marker",
 			"application/x-www-form-urlencoded", "",
 			[]byte(moderate.String()),
-			map[string]string{bodyOpaqueHeader: "unsupported_content_encoding"}, 10},
+			map[string]string{bodyOpaqueHeader: "unsupported_content_encoding"}, 60},
 		// Large form under the inspection limit: no truncation,
 		// args damage capped at 4 CRS points (x10) = 40 — below
 		// the challenge threshold and the CRS block threshold.
 		{"large form under limit many fields",
 			"application/x-www-form-urlencoded", "",
 			[]byte(manySmallUnderLimit.String()), nil, 40},
-		// Small br body: proxy opacity 40 only; rules and args
-		// must not re-score it into a challenge.
+		// Small br body: proxy opacity 60 only; rules and args
+		// must not re-score the same fact on top.
 		{"small br body",
 			"application/json", "br",
-			[]byte("\x1b\xf3\x9ccompressed-bytes-not-json{{{"), nil, 40},
+			[]byte("\x1b\xf3\x9ccompressed-bytes-not-json{{{"), nil, 60},
 		// Fully decompressed gzip: complete plaintext, score 0
 		// despite the Content-Encoding header.
 		{"small gzip fully decompressed",
 			"application/x-www-form-urlencoded", "gzip",
 			gzipBytes(t, []byte("name=alice&city=beijing")), nil, 0},
-		// Gzip plaintext past the limit: proxy partial 40 only.
+		// Gzip plaintext past the limit: proxy partial 60 only.
 		{"large gzip plaintext truncated",
 			"application/x-www-form-urlencoded", "gzip",
-			gzipBytes(t, []byte(moderate.String())), nil, 40},
+			gzipBytes(t, []byte(moderate.String())), nil, 60},
 	}
 
 	for _, tc := range cases {
@@ -149,19 +154,30 @@ func TestBodyBlindnessScoredOncePipelineTotals(t *testing.T) {
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 
-			if rec.Code != http.StatusOK {
-				t.Fatalf("status = %d, want 200 (verdict %+v, decisions %v)",
-					rec.Code, verdict, gotRC.Decisions)
-			}
-			if verdict.Action == core.ActionChallenge || verdict.Action == core.ActionBlock {
-				t.Fatalf("verdict = %+v, want no challenge/block", verdict)
+			// Blindness at/over the 60 threshold challenges
+			// (503 here: no challenge handler wired); fully
+			// inspected shapes pass through.
+			if tc.wantTotal >= 60 {
+				if verdict.Action != core.ActionChallenge {
+					t.Fatalf("verdict = %+v, want challenge at total %d (decisions %v)",
+						verdict, tc.wantTotal, gotRC.Decisions)
+				}
+				if rec.Code != http.StatusServiceUnavailable {
+					t.Fatalf("status = %d, want 503 challenge (verdict %+v)",
+						rec.Code, verdict)
+				}
+			} else {
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status = %d, want 200 (verdict %+v, decisions %v)",
+						rec.Code, verdict, gotRC.Decisions)
+				}
+				if verdict.Action == core.ActionChallenge || verdict.Action == core.ActionBlock {
+					t.Fatalf("verdict = %+v, want no challenge/block", verdict)
+				}
 			}
 			if total := gotRC.TotalScore(); total != tc.wantTotal {
 				t.Fatalf("total score = %d, want %d (decisions %v)",
 					total, tc.wantTotal, gotRC.Decisions)
-			}
-			if tc.wantTotal > 20 && strings.HasPrefix(tc.name, "plain large") {
-				t.Fatalf("plain large body total %d exceeds target 20", tc.wantTotal)
 			}
 		})
 	}

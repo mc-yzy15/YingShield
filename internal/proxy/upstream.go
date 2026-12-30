@@ -20,6 +20,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -364,10 +365,12 @@ func isTimeoutErr(err error) bool {
 // buildTransport clones the shared upstream transport when the
 // site/location overrides timeouts or proxy_* transport knobs;
 // otherwise the shared transport is returned so connection pooling
-// is not fragmented for the common case. ok=false means the
-// configuration is unusable (e.g. unreadable CA bundle) and the
-// site must fail closed with 502.
-func buildTransport(eff *compiledOptions) (http.RoundTripper, bool) {
+// is not fragmented for the common case. A dial guard also forces
+// a clone: the guard is per-Handler and must not leak into the
+// shared transport other handlers dial through. ok=false means
+// the configuration is unusable (e.g. unreadable CA bundle) and
+// the site must fail closed with 502.
+func buildTransport(eff *compiledOptions, guard UpstreamDialGuard) (http.RoundTripper, bool) {
 	o := &eff.opts
 	p := o.Proxy
 	overrides := o.ProxyTimeouts != (core.ProxyTimeouts{}) ||
@@ -376,8 +379,14 @@ func buildTransport(eff *compiledOptions) (http.RoundTripper, bool) {
 			len(p.SSLCiphers) > 0 || p.SSLSessionReuse != nil || p.Bind != "" ||
 			boolVal(p.Protocol, false) || p.SocketKeepalive != nil || p.Keepalive > 0 ||
 			p.KeepaliveTimeoutSecs > 0 || p.HTTPVersion != ""))
-	if !overrides {
+	if !overrides && guard == nil {
 		return upstreamTransport, true
+	}
+	if !overrides {
+		tr := upstreamTransport.Clone()
+		dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+		tr.DialContext = guardedDialContext(dialer, guard)
+		return tr, true
 	}
 	tr := upstreamTransport.Clone()
 	connect := time.Duration(o.ProxyTimeouts.ConnectSeconds) * time.Second
@@ -403,8 +412,16 @@ func buildTransport(eff *compiledOptions) (http.RoundTripper, bool) {
 	}
 	sendTimeout := time.Duration(o.ProxyTimeouts.SendSeconds) * time.Second
 	protocol := p != nil && boolVal(p.Protocol, false)
+	// The guard wraps the innermost dial: it resolves, checks
+	// every candidate IP, and dials the checked IP itself, so
+	// no second resolution can rebind past the check. PROXY
+	// protocol and send-deadline wrapping stay outside it.
+	dial := dialer.DialContext
+	if guard != nil {
+		dial = guardedDialContext(dialer, guard)
+	}
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		conn, err := dialer.DialContext(ctx, network, addr)
+		conn, err := dial(ctx, network, addr)
 		if err != nil {
 			return nil, err
 		}
@@ -473,6 +490,79 @@ func buildTransport(eff *compiledOptions) (http.RoundTripper, bool) {
 		}
 	}
 	return tr, true
+}
+
+// errUpstreamDialDenied is returned when the dial guard refuses
+// every address an upstream hostname resolves to.
+var errUpstreamDialDenied = errors.New("proxy: upstream dial denied by guard")
+
+// guardedDialContext returns a DialContext that resolves the
+// upstream host itself, asks guard about every candidate IP, and
+// dials only an approved IP literal (review 中1). Dialing the
+// checked IP — rather than checking and then dialing by name —
+// closes the DNS-rebinding window between check and connect.
+// The transport still sees the original host:port as the dial
+// address, so TLS SNI/verification keep using the configured
+// hostname. Candidates are tried in resolver order; a denied or
+// unreachable candidate falls through to the next, and the dial
+// fails only when no approved candidate connects.
+func guardedDialContext(dialer *net.Dialer, guard UpstreamDialGuard) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, portStr, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil {
+			return nil, fmt.Errorf("proxy: upstream port %q: %w", portStr, err)
+		}
+		var candidates []net.IPAddr
+		if ip := net.ParseIP(host); ip != nil {
+			candidates = []net.IPAddr{{IP: ip}}
+		} else {
+			candidates, err = net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+		}
+		var lastErr error
+		denied := 0
+		for _, candidate := range candidates {
+			ip, ok := netip.AddrFromSlice(candidate.IP)
+			if !ok {
+				continue
+			}
+			ip = ip.Unmap() // one canonical shape for guard checks
+			// Honour tcp4/tcp6 restriction if the transport
+			// asked for one family.
+			if network == "tcp4" && !ip.Is4() || network == "tcp6" && ip.Is4() {
+				continue
+			}
+			if !guard(ip, port) {
+				denied++
+				continue
+			}
+			target := net.JoinHostPort(ip.String(), portStr)
+			if candidate.Zone != "" {
+				target = net.JoinHostPort(ip.String()+"%"+candidate.Zone, portStr)
+			}
+			conn, err := dialer.DialContext(ctx, network, target)
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+			if ctx.Err() != nil {
+				return nil, err
+			}
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		if denied > 0 {
+			return nil, fmt.Errorf("%w: %s resolves only to denied addresses", errUpstreamDialDenied, addr)
+		}
+		return nil, fmt.Errorf("proxy: no addresses for upstream %s", addr)
+	}
 }
 
 // buildUpstreamTLSConfig returns nil when no TLS knob is set

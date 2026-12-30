@@ -12,6 +12,7 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -22,6 +23,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -65,6 +67,136 @@ func WithTrustedProxyHops(hops int) Option {
 	return func(h *Handler) {
 		h.trustedHops = hops
 		h.trustProxy = hops >= 1
+	}
+}
+
+// WithTrustedProxyCIDRs restricts forwarded-header trust to direct
+// peers inside the given prefixes (review 高4). Hop-count trust
+// alone assumes the listen port is unreachable except through the
+// trusted proxies; if a client can reach YingShield directly, it
+// can write its own X-Forwarded-For and spoof the identity rate
+// limits and audit logs key on. With CIDRs set, X-Forwarded-For
+// (and X-Forwarded-Proto) are honoured only when the immediate
+// peer is inside one of them, and the chain forwarded upstream is
+// rebuilt from the trusted suffix only — client-written entries
+// left of the trusted hops never propagate. Setting a non-empty
+// list also enables trust (one hop unless WithTrustedProxyHops
+// says otherwise, in either option order); an empty list clears
+// the restriction, leaving hop-count trust as configured.
+// Prefixes are masked; invalid prefixes are dropped.
+func WithTrustedProxyCIDRs(cidrs []netip.Prefix) Option {
+	return func(h *Handler) {
+		h.trustedProxyCIDRs = nil
+		for _, p := range cidrs {
+			if !p.IsValid() {
+				continue
+			}
+			// Unmap 4-in-6 so Contains matches the unmapped
+			// peer address form used at request time.
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()).Masked()
+			h.trustedProxyCIDRs = append(h.trustedProxyCIDRs, p)
+		}
+		if len(h.trustedProxyCIDRs) > 0 {
+			h.trustProxy = true
+			if h.trustedHops < 1 {
+				h.trustedHops = 1
+			}
+		}
+	}
+}
+
+// WithStrictBodyInspection makes body-inspection blindness a hard
+// rejection instead of a challenge-level score (review 高2):
+// a body past the inspection limit is answered 413 and a body in
+// an encoding inspection cannot decode (or claiming gzip it does
+// not decode as) is answered 415, before the pipeline runs.
+// The default (off) keeps large/compressed uploads working: the
+// same blindness scores opaqueBodyScore (60, the medium challenge
+// threshold), so the request must pass human verification — or
+// accumulate no other signal and be challenged on this alone —
+// rather than being refused outright. Strict mode suits routes
+// whose legitimate bodies always fit the inspection limit; it
+// requires body inspection to be enabled (a non-nil inspect func
+// and WithMaxBodyInspectBytes > 0), otherwise there is no
+// inspection to be strict about.
+func WithStrictBodyInspection(strict bool) Option {
+	return func(h *Handler) { h.strictBodyInspection = strict }
+}
+
+// UpstreamDialGuard decides whether an upstream dial to the given
+// resolved IP and port may proceed. It is consulted for every
+// address DNS returns, after resolution and before connecting, so
+// a hostname that resolves (or rebinds) to a denied address is
+// refused at dial time — the check config-time hostname comparison
+// cannot make (review 中1). Returning false for every resolved
+// address fails the dial (502 upstream).
+type UpstreamDialGuard func(ip netip.Addr, port int) bool
+
+// WithUpstreamDialGuard installs the dial guard for all upstream
+// transports. The intended use is denying YingShield's own
+// listeners (panel and data-plane ports on loopback/local
+// addresses) so a misconfigured or DNS-rebound upstream cannot
+// loop back into the WAF or reach the panel through it. There is
+// deliberately no built-in default denial: an upstream on
+// 127.0.0.1:8080 is a legitimate, common deployment, and only the
+// caller knows which local ports are YingShield's own. A nil
+// guard allows every dial.
+func WithUpstreamDialGuard(guard UpstreamDialGuard) Option {
+	return func(h *Handler) { h.dialGuard = guard }
+}
+
+// DefaultMaxConcurrentForwards bounds requests being forwarded
+// (proxied or served) at once across all sites. The prefix-read
+// cap bounds inspection memory, but the forwarding phase —
+// streaming responses, slow-reading clients, long-lived LLM/SSE
+// connections — otherwise pins a goroutine and two connections
+// per request without limit (review 中3). Excess requests are
+// rejected 503 immediately rather than queued.
+const DefaultMaxConcurrentForwards = 1024
+
+// DefaultMaxConcurrentForwardsPerIP is one client IP's share of
+// the forwarding slots, so a single source cannot saturate the
+// global cap and 503 every other client. It is generous for NAT
+// egress (many humans behind one address) while still bounding
+// one source's connection pinning.
+const DefaultMaxConcurrentForwardsPerIP = 128
+
+// WithMaxConcurrentForwards overrides the global forwarding
+// concurrency cap. A value <= 0 keeps the default.
+func WithMaxConcurrentForwards(n int) Option {
+	return func(h *Handler) {
+		if n > 0 {
+			h.maxConcurrentForwards = n
+		}
+	}
+}
+
+// WithMaxConcurrentForwardsPerIP overrides one client IP's share
+// of the forwarding slots. A value <= 0 keeps the default.
+func WithMaxConcurrentForwardsPerIP(n int) Option {
+	return func(h *Handler) {
+		if n > 0 {
+			h.maxConcurrentForwardsPerIP = n
+		}
+	}
+}
+
+// DefaultForwardWriteIdleTimeout bounds how long a single
+// downstream write may block (client not reading) during
+// forwarding. It is re-armed before every write/flush, so a
+// streaming response that keeps producing — or pauses between
+// tokens, however long — is unaffected; only a write that makes
+// no progress for the whole window fails and frees the
+// connection (review 中3).
+const DefaultForwardWriteIdleTimeout = 60 * time.Second
+
+// WithForwardWriteIdleTimeout overrides the downstream write
+// idle bound. A value <= 0 keeps the default.
+func WithForwardWriteIdleTimeout(d time.Duration) Option {
+	return func(h *Handler) {
+		if d > 0 {
+			h.forwardWriteIdleTimeout = d
+		}
 	}
 }
 
@@ -173,13 +305,17 @@ type route struct {
 // Handler routes by Host to per-site reverse proxies. It is safe for
 // concurrent use; the route table is immutable after New.
 type Handler struct {
-	routes         map[string]*route // normalised hostname -> route
-	inspect        InspectFunc
-	trustProxy     bool
-	trustedHops    int
-	challenge      http.Handler
-	postResponse   PostResponseFunc // nil: no reporting, w unwrapped
-	maxBodyInspect int64
+	routes            map[string]*route // normalised hostname -> route
+	inspect           InspectFunc
+	trustProxy        bool
+	trustedHops       int
+	trustedProxyCIDRs []netip.Prefix // nil: peer not checked
+	challenge         http.Handler
+	postResponse      PostResponseFunc // nil: no reporting, w unwrapped
+	maxBodyInspect    int64
+
+	strictBodyInspection bool
+	dialGuard            UpstreamDialGuard
 
 	bodyPrefixTimeout      time.Duration
 	maxConcurrentBodyReads int
@@ -190,6 +326,41 @@ type Handler struct {
 	bodyReadMu   sync.Mutex
 	bodyInFlight int
 	bodyByIP     map[string]int
+
+	// Forwarding concurrency accounting (review 中3), same shape
+	// as the prefix-read accounting above.
+	maxConcurrentForwards      int
+	maxConcurrentForwardsPerIP int
+	forwardWriteIdleTimeout    time.Duration
+	forwardMu                  sync.Mutex
+	forwardInFlight            int
+	forwardByIP                map[string]int
+}
+
+// acquireForwardSlot takes a forwarding slot for clientIP, or
+// reports false when the global cap or the IP's share is full.
+// The caller must releaseForwardSlot exactly once on success.
+func (h *Handler) acquireForwardSlot(clientIP string) bool {
+	h.forwardMu.Lock()
+	defer h.forwardMu.Unlock()
+	if h.forwardInFlight >= h.maxConcurrentForwards ||
+		h.forwardByIP[clientIP] >= h.maxConcurrentForwardsPerIP {
+		return false
+	}
+	h.forwardInFlight++
+	h.forwardByIP[clientIP]++
+	return true
+}
+
+func (h *Handler) releaseForwardSlot(clientIP string) {
+	h.forwardMu.Lock()
+	defer h.forwardMu.Unlock()
+	h.forwardInFlight--
+	if h.forwardByIP[clientIP] <= 1 {
+		delete(h.forwardByIP, clientIP)
+	} else {
+		h.forwardByIP[clientIP]--
+	}
 }
 
 // acquireBodyReadSlot takes a prefix-read slot for clientIP, or
@@ -225,11 +396,14 @@ func (h *Handler) releaseBodyReadSlot(clientIP string) {
 // 502, so misconfiguration is visible instead of silently 404ing.
 func New(zones []core.ZoneConfig, inspect InspectFunc, opts ...Option) http.Handler {
 	h := &Handler{
-		routes:                 make(map[string]*route),
-		inspect:                inspect,
-		maxBodyInspect:         DefaultMaxBodyInspectBytes,
-		bodyPrefixTimeout:      DefaultBodyPrefixTimeout,
-		maxConcurrentBodyReads: DefaultMaxConcurrentBodyReads,
+		routes:                     make(map[string]*route),
+		inspect:                    inspect,
+		maxBodyInspect:             DefaultMaxBodyInspectBytes,
+		bodyPrefixTimeout:          DefaultBodyPrefixTimeout,
+		maxConcurrentBodyReads:     DefaultMaxConcurrentBodyReads,
+		maxConcurrentForwards:      DefaultMaxConcurrentForwards,
+		maxConcurrentForwardsPerIP: DefaultMaxConcurrentForwardsPerIP,
+		forwardWriteIdleTimeout:    DefaultForwardWriteIdleTimeout,
 	}
 	for _, opt := range opts {
 		opt(h)
@@ -238,6 +412,7 @@ func New(zones []core.ZoneConfig, inspect InspectFunc, opts ...Option) http.Hand
 	// not something option ordering should be able to defeat.
 	h.maxBodyInspect = clampBodyInspectBytes(h.maxBodyInspect)
 	h.bodyByIP = make(map[string]int)
+	h.forwardByIP = make(map[string]int)
 	for _, z := range zones {
 		for _, site := range z.Sites {
 			host := normaliseHost(site.Host)
@@ -248,7 +423,7 @@ func New(zones []core.ZoneConfig, inspect InspectFunc, opts ...Option) http.Hand
 			if zone == "" {
 				zone = zoneFallback(host)
 			}
-			h.routes[host] = &route{zone: zone, site: compileSite(site)}
+			h.routes[host] = &route{zone: zone, site: compileSite(site, h.dialGuard)}
 		}
 	}
 	return h
@@ -375,6 +550,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			case errors.Is(err, errBodyReadBusy):
 				w.Header().Set("Retry-After", "1")
 				reject(w, "service unavailable", http.StatusServiceUnavailable)
+			case errors.Is(err, errStrictBodyTooLarge):
+				reject(w, "request entity too large", http.StatusRequestEntityTooLarge)
+			case errors.Is(err, errStrictBodyEncoding):
+				reject(w, "unsupported media type", http.StatusUnsupportedMediaType)
 			default:
 				reject(w, "bad request", http.StatusBadRequest)
 			}
@@ -424,9 +603,86 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// the last prefix read.
 		_ = controller.SetReadDeadline(time.Now().Add(idleTimeout))
 	}
+	// Forwarding concurrency bound (review 中3): the whole
+	// dispatch — upstream streaming, static serving, upgrades —
+	// holds one slot, so slow-reading clients and long-lived
+	// streams cannot pin unbounded goroutines/connections.
+	// Rejected here, before any upstream connection is made.
+	if !h.acquireForwardSlot(rc.ClientIP) {
+		w.Header().Set("Retry-After", "1")
+		reject(w, "service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	defer h.releaseForwardSlot(rc.ClientIP)
 	r = h.sanitiseInbound(r, rc, realClientIP)
-	rt.site.serve(w, r, rc)
+	// Downstream write idle bound: re-armed on every write, so
+	// only a client that stops reading mid-response is cut.
+	ww := &writeIdleDeadlineWriter{
+		ResponseWriter: w,
+		controller:     controller,
+		timeout:        h.forwardWriteIdleTimeout,
+	}
+	rt.site.serve(ww, r, rc)
+	// Clear the write deadline before returning: it must not
+	// leak into the next request on a reused connection (an
+	// expired leftover would fail that response's first write).
+	// The response is complete at this point; net/http's final
+	// flush of its small buffer is not the pinning risk the
+	// deadline exists for. On a hijacked connection this errors
+	// and is ignored — the tunnel owns the socket by then.
+	_ = controller.SetWriteDeadline(time.Time{})
 }
+
+// writeIdleDeadlineWriter rolls the connection write deadline
+// forward on every write/flush/header, bounding how long one
+// downstream write may block on a non-reading client without
+// capping total response time or inter-token gaps (the deadline
+// is re-armed before each write, so idle time between writes
+// never counts against it). It deliberately does not implement
+// io.ReaderFrom: the writer stack above then copies through
+// Write, which is what rolls the deadline.
+type writeIdleDeadlineWriter struct {
+	http.ResponseWriter
+	controller *http.ResponseController
+	timeout    time.Duration
+}
+
+func (w *writeIdleDeadlineWriter) arm() {
+	_ = w.controller.SetWriteDeadline(time.Now().Add(w.timeout))
+}
+
+func (w *writeIdleDeadlineWriter) WriteHeader(status int) {
+	w.arm()
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *writeIdleDeadlineWriter) Write(p []byte) (int, error) {
+	w.arm()
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *writeIdleDeadlineWriter) Flush() {
+	w.arm()
+	_ = w.controller.Flush()
+}
+
+// Hijack clears the write deadline first: a WebSocket tunnel is
+// long-lived by design and must not inherit a deadline armed for
+// the handshake response. The tunnel still holds a forwarding
+// slot for its whole life, which is the bound that applies.
+func (w *writeIdleDeadlineWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	_ = w.controller.SetWriteDeadline(time.Time{})
+	return w.controller.Hijack()
+}
+
+func (w *writeIdleDeadlineWriter) Push(target string, opts *http.PushOptions) error {
+	if p, ok := w.ResponseWriter.(http.Pusher); ok {
+		return p.Push(target, opts)
+	}
+	return http.ErrNotSupported
+}
+
+func (w *writeIdleDeadlineWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // reject writes a generic, non-cacheable error. WAF verdicts must
 // never be stored by a shared cache and replayed to other clients.
@@ -506,11 +762,21 @@ func (h *Handler) sanitiseInbound(r *http.Request, rc *core.RequestContext, real
 			r.Header.Del(name)
 		}
 	}
-	// X-Forwarded-For: the sanitised trusted chain (valid IPs only)
-	// plus the immediate peer, or just the peer when untrusted.
+	// X-Forwarded-For is rebuilt from the trusted part of the
+	// inbound chain only (review 高4): the last trustedHops
+	// entries are the ones trusted proxies appended; anything
+	// left of them was written by the client and never propagates
+	// upstream, where some stacks would trust it as identity.
+	// When the peer is not a trusted proxy at all, the chain is
+	// just the peer. The peer itself is appended last, as the
+	// nearest hop this request actually arrived from.
 	chain := []string{}
-	if h.trustProxy {
-		chain = append(chain, parseXFF(rc.Headers)...)
+	if h.trustsForwardedHeaders(r) {
+		inbound := parseXFF(rc.Headers)
+		if len(inbound) > h.trustedHops {
+			inbound = inbound[len(inbound)-h.trustedHops:]
+		}
+		chain = append(chain, inbound...)
 	}
 	if realClientIP != "" {
 		// real_ip_header applied: the observed client is the
@@ -526,7 +792,7 @@ func (h *Handler) sanitiseInbound(r *http.Request, rc *core.RequestContext, real
 	proto := "http"
 	if r.TLS != nil {
 		proto = "https"
-	} else if h.trustProxy {
+	} else if h.trustsForwardedHeaders(r) {
 		// Behind a TLS-terminating trusted proxy the inbound
 		// X-Forwarded-Proto is the only record of the outer scheme.
 		if p := strings.ToLower(strings.TrimSpace(rc.Headers.Get("X-Forwarded-Proto"))); p == "http" || p == "https" {
@@ -591,6 +857,13 @@ var (
 	// errBodyReadBusy: the prefix-read concurrency cap is full.
 	// Answered 503; the request is not queued.
 	errBodyReadBusy = errors.New("proxy: too many concurrent body prefix reads")
+	// errStrictBodyTooLarge: strict body inspection and the body
+	// (or its decompressed plaintext) exceeds the inspection
+	// limit. Answered 413.
+	errStrictBodyTooLarge = errors.New("proxy: request body exceeds inspection limit (strict mode)")
+	// errStrictBodyEncoding: strict body inspection and the body
+	// encoding cannot be decoded for inspection. Answered 415.
+	errStrictBodyEncoding = errors.New("proxy: request body encoding not inspectable (strict mode)")
 )
 
 // populateBody reads up to maxBodyInspect bytes of the request body
@@ -616,16 +889,18 @@ var (
 // inspection under strict bounds (see inspectGzipPrefix) so a
 // compressed payload cannot walk past body rules an upstream would
 // decode; the upstream still receives the original compressed bytes
-// byte-for-byte. Anything that cannot be fully inspected — other
-// encodings, invalid gzip, plaintext past the inspection limit, a
-// zip-bomb compression ratio — is marked opaque with a risk-score
-// decision on rc (see markBodyOpaque) instead of silently looking
-// like a clean empty body. The proxy owns that score: the markers
-// above tell rules/args not to score the same fact a second time,
-// and a fully decompressed gzip body is marked inspected so its
-// Content-Encoding header alone never scores. Plain (identity)
-// truncation is the one case the proxy does not score — rules own
-// it (ScoreBodyTruncated), args only report the reason.
+// byte-for-byte. Anything that cannot be fully inspected — plain
+// truncation past the inspection limit, other encodings, invalid
+// gzip, gzip plaintext past the limit, a zip-bomb compression
+// ratio — is marked opaque with a risk-score decision on rc (see
+// markBodyOpaque) instead of silently looking like a clean body:
+// forwarding content inspection never saw at a merely advisory
+// score is fail-open (review 高2). The score is challenge-level
+// (opaqueBodyScore), and WithStrictBodyInspection turns the same
+// blindness into a hard 413/415. The proxy owns that score: the
+// markers above tell rules/args not to score the same fact a
+// second time, and a fully decompressed gzip body is marked
+// inspected so its Content-Encoding header alone never scores.
 //
 // Genuine WebSocket handshakes are skipped: they carry no inspectable
 // body and reading would stall the handshake. rc.Body stays empty
@@ -656,16 +931,34 @@ func (h *Handler) populateBody(r *http.Request, rc *core.RequestContext) error {
 	case len(encodings) == 0:
 		rc.Body = inspectPrefix
 		rc.BodyTruncated = rawTruncated
+		if rawTruncated {
+			// The tail past the prefix is forwarded unseen:
+			// pad-then-payload is the classic shape. Challenge-
+			// level score by default, 413 in strict mode.
+			if h.strictBodyInspection {
+				return errStrictBodyTooLarge
+			}
+			markBodyOpaque(rc, "body_truncated_at_inspection_limit",
+				"request body exceeds the inspection limit; tail not inspected", opaqueBodyScore)
+		}
 	case len(encodings) == 1 && (encodings[0] == "gzip" || encodings[0] == "x-gzip"):
-		h.inspectGzipPrefix(rc, prefix, rawTruncated)
+		if err := h.inspectGzipPrefix(rc, prefix, rawTruncated); err != nil {
+			return err
+		}
 	default:
 		// Encodings we do not decode (br, deflate, zstd, stacked
 		// encodings): modules see the raw prefix, but the body is
-		// opaque to inspection and must carry that signal.
+		// opaque to inspection and must carry that signal. An
+		// empty body is opaque in name only — nothing to hide.
 		rc.Body = inspectPrefix
 		rc.BodyTruncated = rawTruncated
-		markBodyOpaque(rc, "unsupported_content_encoding",
-			"request body uses a content encoding inspection does not decode", opaqueBodyScore)
+		if len(prefix) > 0 {
+			if h.strictBodyInspection {
+				return errStrictBodyEncoding
+			}
+			markBodyOpaque(rc, "unsupported_content_encoding",
+				"request body uses a content encoding inspection does not decode", opaqueBodyScore)
+		}
 	}
 	// Restore: replay everything read (including the truncation
 	// probe byte), then stream the remainder. Close still closes
@@ -751,11 +1044,18 @@ const (
 	// opaqueBodyScore is the risk contribution recorded when a
 	// body could not be fully inspected. It is the whole score
 	// for that fact — rules and args add nothing for the same
-	// truncation/encoding (see the body markers) — and at 40 it
-	// stays below the standard (medium) challenge threshold of
-	// 60 on its own: compressed uploads are legitimate, merely
-	// uninspectable, so a small br body must not be challenged.
-	opaqueBodyScore = 40
+	// truncation/encoding (see the body markers). At 60 it
+	// reaches the standard (medium) challenge threshold on its
+	// own (review 高2): content the WAF never saw must not be
+	// forwarded on an advisory score an attacker can simply
+	// accept. The trade-off is deliberate — a legitimate upload
+	// past the inspection limit, or in an encoding inspection
+	// does not decode, is challenged (human verification, then
+	// forwarded whole) rather than waved through or refused;
+	// WithStrictBodyInspection is the refuse-outright variant,
+	// and raising the inspection limit is the no-challenge
+	// variant for sites whose bodies legitimately run large.
+	opaqueBodyScore = 60
 	// zipBombScore is recorded instead when the compression ratio
 	// itself is abusive.
 	zipBombScore = 60
@@ -779,7 +1079,13 @@ const (
 // CPU; exceeding the output cap, the ratio cap, or arriving
 // truncated/invalid marks the body opaque with a score signal.
 // The raw prefix is untouched: restoration stays byte-exact.
-func (h *Handler) inspectGzipPrefix(rc *core.RequestContext, prefix []byte, rawTruncated bool) {
+func (h *Handler) inspectGzipPrefix(rc *core.RequestContext, prefix []byte, rawTruncated bool) error {
+	if len(prefix) == 0 {
+		// Empty body wearing a gzip header: nothing exists that
+		// inspection could be blind to.
+		rc.Body = prefix
+		return nil
+	}
 	plainCap := h.maxBodyInspect * decompressInspectFactor
 	plain, complete, err := decompressGzipBounded(prefix, plainCap)
 	if err != nil && len(plain) == 0 && !rawTruncated {
@@ -788,15 +1094,14 @@ func (h *Handler) inspectGzipPrefix(rc *core.RequestContext, prefix []byte, rawT
 		// see inside whatever the upstream makes of it. (A
 		// truncated prefix decoding to nothing is just truncated,
 		// handled below.)
-		inspectPrefix := prefix
-		if rawTruncated {
-			inspectPrefix = prefix[:h.maxBodyInspect]
+		if h.strictBodyInspection {
+			return errStrictBodyEncoding
 		}
-		rc.Body = inspectPrefix
+		rc.Body = prefix
 		rc.BodyTruncated = rawTruncated
 		markBodyOpaque(rc, "invalid_gzip_body",
 			"request body claims gzip content encoding but does not decode", opaqueBodyScore)
-		return
+		return nil
 	}
 	// Ratio is measured on plaintext produced from the compressed
 	// prefix actually read — but decompression stops at the cap,
@@ -823,9 +1128,15 @@ func (h *Handler) inspectGzipPrefix(rc *core.RequestContext, prefix []byte, rawT
 	rc.BodyTruncated = truncated
 	switch {
 	case bomb:
+		if h.strictBodyInspection {
+			return errStrictBodyTooLarge
+		}
 		markBodyOpaque(rc, "gzip_zip_bomb_ratio",
 			"gzip request body exceeds the decompression ratio cap", zipBombScore)
 	case truncated:
+		if h.strictBodyInspection {
+			return errStrictBodyTooLarge
+		}
 		markBodyOpaque(rc, "gzip_body_partially_inspected",
 			"gzip request body plaintext exceeds the inspection limit", opaqueBodyScore)
 	default:
@@ -837,6 +1148,7 @@ func (h *Handler) inspectGzipPrefix(rc *core.RequestContext, prefix []byte, rawT
 			rc.Headers.Set(bodyInspectedHeader, "gzip")
 		}
 	}
+	return nil
 }
 
 // decompressGzipBounded gunzips prefix, returning at most cap+1
@@ -967,8 +1279,33 @@ func peerIP(remoteAddr string) string {
 	return ""
 }
 
+// trustsForwardedHeaders reports whether this request's
+// forwarded headers may be honoured: trust is configured and,
+// when trusted-proxy CIDRs are set, the immediate peer is inside
+// one of them (review 高4). A direct client outside the CIDRs
+// gets no say in its own identity, however it writes XFF.
+func (h *Handler) trustsForwardedHeaders(r *http.Request) bool {
+	if !h.trustProxy || h.trustedHops < 1 {
+		return false
+	}
+	if len(h.trustedProxyCIDRs) == 0 {
+		return true
+	}
+	peer, err := netip.ParseAddr(peerIP(r.RemoteAddr))
+	if err != nil {
+		return false
+	}
+	peer = peer.Unmap()
+	for _, prefix := range h.trustedProxyCIDRs {
+		if prefix.Contains(peer) {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *Handler) clientIP(r *http.Request) string {
-	if h.trustProxy && h.trustedHops >= 1 {
+	if h.trustsForwardedHeaders(r) {
 		chain := parseXFF(r.Header)
 		// The trusted proxies appended the last trustedHops
 		// entries; the first of those is the address the nearest
@@ -1069,19 +1406,49 @@ type idleTimeoutReader struct {
 	once    sync.Once
 	mu      sync.Mutex
 	timer   *time.Timer
+	// deadline is the current idle expiry, guarded by mu. The
+	// timer callback re-checks it under the lock (review 低2):
+	// a callback that started before a successful read pushed
+	// the deadline out must not close a body that is actively
+	// delivering — timer.Reset alone cannot retract a callback
+	// already running.
+	deadline time.Time
+	closed   bool
 }
 
 func newIdleTimeoutReader(body io.ReadCloser, timeout time.Duration) *idleTimeoutReader {
-	r := &idleTimeoutReader{ReadCloser: body, timeout: timeout}
+	r := &idleTimeoutReader{
+		ReadCloser: body,
+		timeout:    timeout,
+		deadline:   time.Now().Add(timeout),
+	}
 	r.mu.Lock()
-	r.timer = time.AfterFunc(timeout, func() { _ = r.expire() })
+	r.timer = time.AfterFunc(timeout, r.onTimer)
 	r.mu.Unlock()
 	return r
 }
 
-// expire closes the underlying body when the idle timer fires. It
-// must not touch r.timer: it can run before the constructor has
-// finished assigning it.
+// onTimer closes the body only if the idle deadline has actually
+// passed at the moment the lock is taken; if a read extended it
+// after this callback was scheduled, the timer is re-armed for
+// the remainder instead.
+func (r *idleTimeoutReader) onTimer() {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	if remaining := time.Until(r.deadline); remaining > 0 {
+		r.timer.Reset(remaining)
+		r.mu.Unlock()
+		return
+	}
+	r.closed = true
+	r.mu.Unlock()
+	_ = r.expire()
+}
+
+// expire closes the underlying body exactly once.
 func (r *idleTimeoutReader) expire() error {
 	var err error
 	r.once.Do(func() { err = r.ReadCloser.Close() })
@@ -1091,11 +1458,13 @@ func (r *idleTimeoutReader) expire() error {
 func (r *idleTimeoutReader) Read(p []byte) (int, error) {
 	n, err := r.ReadCloser.Read(p)
 	r.mu.Lock()
-	if r.timer != nil {
+	if !r.closed && r.timer != nil {
 		if n > 0 {
+			r.deadline = time.Now().Add(r.timeout)
 			r.timer.Reset(r.timeout)
 		}
 		if err != nil {
+			r.closed = true
 			r.timer.Stop()
 		}
 	}
@@ -1105,6 +1474,7 @@ func (r *idleTimeoutReader) Read(p []byte) (int, error) {
 
 func (r *idleTimeoutReader) Close() error {
 	r.mu.Lock()
+	r.closed = true
 	if r.timer != nil {
 		r.timer.Stop()
 	}

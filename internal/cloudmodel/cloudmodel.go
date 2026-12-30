@@ -27,6 +27,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -275,24 +276,90 @@ Reply with exactly one JSON object and nothing else, in this shape:
 {"malicious": <true|false>, "confidence": <number between 0 and 1>, "category": "<short category such as sqli, xss, rce, traversal, ssrf, probing, or benign>", "reason": "<one short sentence>"}
 Do not wrap the JSON in markdown fences. Do not add commentary.`
 
+// Redaction (review 中4): the query and body excerpts shipped to
+// the cloud model can carry business credentials — a login form's
+// password field, an api_key query parameter, a bearer token pasted
+// into a JSON body. The model needs the request's shape, never the
+// secret values, so credential-shaped values are masked before
+// anything leaves the process. Redaction runs before truncation
+// (a credential straddling the truncation boundary would otherwise
+// leak its first half), on a bounded prefix so a huge input cannot
+// make the regexes scan unbounded data. Only the summary fields
+// below are ever sent — no original request headers (in particular
+// not the client's Authorization/Cookie) are part of Input.
+const redactedValue = "[REDACTED]"
+
+// maxRedactScanBytes bounds how much of each field the redaction
+// patterns scan. It is well above every field's send cap, so a
+// credential anywhere in the sent excerpt is always inside the
+// scanned region.
+const maxRedactScanBytes = 64 << 10
+
+var (
+	// key=value / key: value / "key": "value" for credential-named
+	// keys, in query strings, form bodies and JSON alike. The key
+	// name is kept (its presence is classification signal); only
+	// the value is masked. The value stops at the delimiters of
+	// all three syntaxes.
+	credentialFieldRe = regexp.MustCompile(
+		`(?i)(["']?(?:authorization|proxy-authorization|x-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|password|passwd|pwd|client[_-]?secret|secret|private[_-]?key|credentials?|session[_-]?id|session|cookie|auth)["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s&;,}\]]+)`)
+	// Authorization scheme values wherever they appear bare.
+	bearerTokenRe = regexp.MustCompile(
+		`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	// Well-known API-key shapes, wherever they appear bare:
+	// OpenAI-style sk-…, AWS access key IDs, GitHub tokens, Slack
+	// tokens, Google API keys, and JWTs.
+	knownKeyShapeRe = regexp.MustCompile(
+		`\b(?:sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b`)
+	// URL userinfo passwords: scheme://user:password@host.
+	urlUserinfoRe = regexp.MustCompile(
+		`([A-Za-z][A-Za-z0-9+.-]*://[^\s/:@]+:)[^\s/@]+@`)
+	// PEM private-key blocks.
+	pemPrivateKeyRe = regexp.MustCompile(
+		`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`)
+)
+
+// redactCredentials masks credential-shaped values in s. It is
+// deliberately shape-based, not a parser: a false positive costs a
+// little classification signal, a false negative leaks a secret to
+// a third-party model endpoint.
+func redactCredentials(s string) string {
+	if len(s) > maxRedactScanBytes {
+		s = s[:maxRedactScanBytes]
+	}
+	s = pemPrivateKeyRe.ReplaceAllString(s, redactedValue)
+	// Bearer/Basic first: in "Authorization: Bearer <token>" the
+	// field pattern alone would mask only the word "Bearer" and
+	// leave the token behind it.
+	s = bearerTokenRe.ReplaceAllString(s, "${1} "+redactedValue)
+	s = credentialFieldRe.ReplaceAllString(s, "${1}"+redactedValue)
+	s = knownKeyShapeRe.ReplaceAllString(s, redactedValue)
+	s = urlUserinfoRe.ReplaceAllString(s, "${1}"+redactedValue+"@")
+	return s
+}
+
 // buildPrompt assembles the classification messages for in,
-// truncating every field to its cap.
+// redacting credential-shaped values and truncating every field
+// to its cap.
 func buildPrompt(in Input) []chatMessage {
-	body, truncated := truncateBytes(in.Body, MaxBodyBytes)
+	body, truncated := truncateBytes([]byte(redactCredentials(string(in.Body))), MaxBodyBytes)
+	if len(in.Body) > MaxBodyBytes {
+		truncated = true
+	}
 	signals := in.Signals
 	if len(signals) > MaxSignals {
 		signals = signals[:MaxSignals]
 	}
 	capped := make([]string, 0, len(signals))
 	for _, s := range signals {
-		capped = append(capped, truncateString(s, MaxSignalBytes))
+		capped = append(capped, truncateString(redactCredentials(s), MaxSignalBytes))
 	}
 	summary := requestSummary{
 		Method:        truncateString(in.Method, 32),
-		Path:          truncateString(in.Path, MaxPathBytes),
-		Query:         truncateString(in.Query, MaxQueryBytes),
+		Path:          truncateString(redactCredentials(in.Path), MaxPathBytes),
+		Query:         truncateString(redactCredentials(in.Query), MaxQueryBytes),
 		ContentType:   truncateString(in.ContentType, 256),
-		UserAgent:     truncateString(in.UserAgent, 512),
+		UserAgent:     truncateString(redactCredentials(in.UserAgent), 512),
 		Body:          body,
 		BodyTruncated: truncated,
 		Signals:       capped,

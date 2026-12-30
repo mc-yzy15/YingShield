@@ -45,12 +45,30 @@ const sweepThreshold = 1024
 // attacker rotating source IPs or request paths (each creating new
 // buckets) grows the map without bound inside one window: memory
 // exhaustion from unauthenticated traffic. Once the cap is reached,
-// new keys share one overflow bucket instead of allocating: they are
-// still rate limited collectively, existing buckets keep their exact
-// quota, and memory stays bounded. Legitimate new clients arriving
-// during a key-explosion attack share the overflow quota (degraded,
-// not fully blocked) until idle buckets expire.
+// new buckets are refused rather than allocated — and refused, not
+// folded into a shared overflow quota: a shared overflow bucket is
+// a cross-client DoS, because one attacker's fresh keys drain the
+// quota every legitimate new client would have drawn from (review
+// 中2). Existing buckets keep their exact quota and memory stays
+// bounded; a new client arriving during a key-explosion attack is
+// rate limited until idle buckets expire and free cap space. The
+// one softening: a refused per-IP+path bucket does not by itself
+// reject the request — the per-IP bucket still judges it (see
+// Inspect), so an established client spraying new paths degrades
+// to IP-only limiting instead of being cut off.
 const defaultMaxBuckets = 65536
+
+// defaultMaxPathsPerIP caps how many distinct per-IP+path buckets
+// one client IP may own. Without it a single source spraying
+// distinct paths (each allocating a bucket before any quota check
+// could reject it) fills the whole table and denies buckets to
+// every other client. Past the cap, new paths are judged by the
+// per-IP bucket alone — total rate per IP stays bounded, which is
+// the security property; the path dimension is granularity.
+// 256 distinct paths per IP per window is far above browser/API
+// behaviour (path-template cardinality), and path buckets expire
+// with the window like any other.
+const defaultMaxPathsPerIP = 256
 
 // maxStoredKeyLen bounds the memory one bucket key can occupy. Paths
 // and caller keys are attacker-controlled and can be kilobytes long;
@@ -61,6 +79,10 @@ type bucket struct {
 	tokens float64
 	last   time.Time // last refill/accounting time
 	seen   time.Time // last access time, for expiry
+	// pathOwner is the normalised client IP for per-IP+path
+	// buckets, empty for per-IP and Allow buckets. Sweep uses it
+	// to decrement the owner's path-cardinality count.
+	pathOwner string
 }
 
 // Limiter is a token-bucket rate limiter. It is safe for concurrent
@@ -73,10 +95,15 @@ type Limiter struct {
 	// limit/window are immutable after New.
 	rate float64
 
-	mu         sync.Mutex
-	buckets    map[string]*bucket
-	overflow   *bucket // shared bucket for new keys once the cap is hit
-	maxBuckets int
+	mu            sync.Mutex
+	buckets       map[string]*bucket
+	maxBuckets    int
+	maxPathsPerIP int
+	// pathCounts tracks live per-IP+path buckets per normalised
+	// IP (entries deleted at zero, so the map is bounded by the
+	// number of IPs owning path buckets, itself bounded by
+	// maxBuckets).
+	pathCounts map[string]int
 	lastSweep  time.Time
 	now        func() time.Time
 }
@@ -92,11 +119,13 @@ var _ core.Module = (*Limiter)(nil)
 // rejecting all traffic.
 func New(limit int, window time.Duration) *Limiter {
 	l := &Limiter{
-		limit:      limit,
-		window:     window,
-		buckets:    make(map[string]*bucket),
-		maxBuckets: defaultMaxBuckets,
-		now:        time.Now,
+		limit:         limit,
+		window:        window,
+		buckets:       make(map[string]*bucket),
+		maxBuckets:    defaultMaxBuckets,
+		maxPathsPerIP: defaultMaxPathsPerIP,
+		pathCounts:    make(map[string]int),
+		now:           time.Now,
 	}
 	if l.enabled() {
 		l.rate = float64(limit) / float64(window)
@@ -119,6 +148,17 @@ func (l *Limiter) enabled() bool { return l.limit > 0 && l.window > 0 }
 // per-IP+path bucket. If either is exhausted the request is rejected
 // with core.ActionRateLimit and no tokens are consumed; otherwise one
 // token is consumed from each bucket and the request is allowed.
+//
+// Allocation order is a security property (review 中2): the per-IP
+// quota is checked before any per-path bucket is allocated, so a
+// client already over its IP limit cannot keep minting path buckets
+// with rejected requests and fill the table for everyone else. A
+// new path bucket is also refused when the IP already owns
+// maxPathsPerIP of them or the table is full; the request is then
+// judged by the per-IP bucket alone (IP-only limiting) rather than
+// rejected outright or folded into a shared overflow quota. A
+// brand-new IP arriving when the table is full has no bucket to
+// judge it and is rate limited until expiry frees space.
 func (l *Limiter) Inspect(_ context.Context, rc *core.RequestContext) core.Decision {
 	if !l.enabled() || rc == nil {
 		return core.Decision{Action: core.ActionAllow, Module: l.Name()}
@@ -131,24 +171,56 @@ func (l *Limiter) Inspect(_ context.Context, rc *core.RequestContext) core.Decis
 	now := l.now()
 	l.maybeSweepLocked(now)
 
-	ipBucket := l.ipBucketLocked(ip, now)
-	pathBucket := l.pathBucketLocked(ip, reqPath, now)
-	l.refillLocked(ipBucket, now)
-	l.refillLocked(pathBucket, now)
-
-	if pathBucket.tokens < 1 {
-		return l.rejectLocked("rate-limit-ip-path",
-			fmt.Sprintf("rate limit exceeded for %s on %s (%d per %s)", ip, reqPath, l.limit, l.window))
+	// Per-IP dimension first, without allocating a path bucket:
+	// an exhausted IP is rejected here and allocates nothing.
+	ipBucket := l.lookupIPBucketLocked(ip)
+	if ipBucket == nil {
+		var ok bool
+		ipBucket, ok = l.createBucketLocked("ip:"+ip, now, "")
+		if !ok {
+			return l.rejectLocked("rate-limit-table-full",
+				fmt.Sprintf("rate limit table full; new client %s not admitted", ip))
+		}
 	}
+	l.refillLocked(ipBucket, now)
 	if ipBucket.tokens < 1 {
 		return l.rejectLocked("rate-limit-ip",
 			fmt.Sprintf("rate limit exceeded for %s (%d per %s)", ip, l.limit, l.window))
 	}
-	ipBucket.tokens--
-	if pathBucket != ipBucket {
+
+	// Per-path dimension: reuse, or allocate subject to the
+	// per-IP path-cardinality cap and the table cap. Refusal
+	// degrades to IP-only judging, never to shared quota.
+	pathBucket := l.lookupPathBucketLocked(ip, reqPath)
+	if pathBucket == nil && l.pathCounts[ip] < l.maxPathsPerIPLocked() {
+		if b, ok := l.createBucketLocked("p:"+ip+"\x00"+reqPath, now, ip); ok {
+			pathBucket = b
+			if l.pathCounts == nil {
+				l.pathCounts = make(map[string]int)
+			}
+			l.pathCounts[ip]++
+		}
+	}
+	if pathBucket != nil {
+		l.refillLocked(pathBucket, now)
+		if pathBucket.tokens < 1 {
+			return l.rejectLocked("rate-limit-ip-path",
+				fmt.Sprintf("rate limit exceeded for %s on %s (%d per %s)", ip, reqPath, l.limit, l.window))
+		}
 		pathBucket.tokens--
 	}
+	ipBucket.tokens--
 	return core.Decision{Action: core.ActionAllow, Module: l.Name()}
+}
+
+// maxPathsPerIPLocked returns the per-IP path-cardinality cap,
+// defaulting for limiters not built via New (struct literals in
+// tests). Callers must hold l.mu.
+func (l *Limiter) maxPathsPerIPLocked() int {
+	if l.maxPathsPerIP > 0 {
+		return l.maxPathsPerIP
+	}
+	return defaultMaxPathsPerIP
 }
 
 // Allow consumes one token from the bucket for key and reports
@@ -168,7 +240,16 @@ func (l *Limiter) Allow(key string) bool {
 	defer l.mu.Unlock()
 	now := l.now()
 	l.maybeSweepLocked(now)
-	b := l.keyBucketLocked(key, now)
+	b := l.lookupKeyBucketLocked(key)
+	if b == nil {
+		var ok bool
+		b, ok = l.createBucketLocked("key:"+key, now, "")
+		if !ok {
+			// Table full: refuse rather than share an overflow
+			// quota another caller could drain (review 中2).
+			return false
+		}
+	}
 	l.refillLocked(b, now)
 	if b.tokens < 1 {
 		return false
@@ -209,66 +290,70 @@ func (l *Limiter) rejectLocked(ruleID, reason string) core.Decision {
 	}
 }
 
-// The three *BucketLocked helpers are the hot-path entry points.
-// Each first tries an inline map lookup with the concatenated key
-// written out in the index expression: the compiler serves such
-// lookups from a small stack buffer instead of allocating the
-// concatenated string, so an existing bucket is found with zero
-// allocations (the path key's prefix is kept to "p:" so a typical
-// ip+path key fits that buffer). Only a miss — bucket creation,
-// overflow, or an overlong key that bucketLocked must hash —
-// pays for building the key string. Key namespaces: "ip:" per-IP,
-// "p:" per-IP+path, "key:" Allow keys; the prefixes keep the
-// three dimensions from ever colliding in the one map.
-func (l *Limiter) ipBucketLocked(ip string, now time.Time) *bucket {
+// The three lookup*BucketLocked helpers are the hot-path entry
+// points. Each first tries an inline map lookup with the
+// concatenated key written out in the index expression: the
+// compiler serves such lookups from a small stack buffer instead
+// of allocating the concatenated string, so an existing bucket is
+// found with zero allocations (the path key's prefix is kept to
+// "p:" so a typical ip+path key fits that buffer). Lookups never
+// allocate a bucket — allocation is a separate, capped step
+// (createBucketLocked) so quota checks can run before any new
+// bucket exists (review 中2). Only an overlong key pays for
+// building and hashing the key string here. Key namespaces: "ip:"
+// per-IP, "p:" per-IP+path, "key:" Allow keys; the prefixes keep
+// the three dimensions from ever colliding in the one map.
+func (l *Limiter) lookupIPBucketLocked(ip string) *bucket {
 	if len(ip)+len("ip:") <= maxStoredKeyLen {
-		if b, ok := l.buckets["ip:"+ip]; ok {
-			return b
-		}
+		return l.buckets["ip:"+ip]
 	}
-	return l.bucketLocked("ip:"+ip, now)
+	return l.buckets[storedKey("ip:"+ip)]
 }
 
-func (l *Limiter) pathBucketLocked(ip, reqPath string, now time.Time) *bucket {
+func (l *Limiter) lookupPathBucketLocked(ip, reqPath string) *bucket {
 	if len(ip)+len(reqPath)+len("p:\x00") <= maxStoredKeyLen {
-		if b, ok := l.buckets["p:"+ip+"\x00"+reqPath]; ok {
-			return b
-		}
+		return l.buckets["p:"+ip+"\x00"+reqPath]
 	}
-	return l.bucketLocked("p:"+ip+"\x00"+reqPath, now)
+	return l.buckets[storedKey("p:"+ip+"\x00"+reqPath)]
 }
 
-func (l *Limiter) keyBucketLocked(key string, now time.Time) *bucket {
+func (l *Limiter) lookupKeyBucketLocked(key string) *bucket {
 	if len(key)+len("key:") <= maxStoredKeyLen {
-		if b, ok := l.buckets["key:"+key]; ok {
-			return b
-		}
+		return l.buckets["key:"+key]
 	}
-	return l.bucketLocked("key:"+key, now)
+	return l.buckets[storedKey("key:"+key)]
 }
 
-// bucketLocked returns the bucket for key, creating a full one if
-// needed. now is the caller's already-read clock: re-reading it
-// here would cost a syscall-adjacent time.Now per bucket creation
-// and, worse, stamp a new bucket slightly AFTER the refill
-// accounting of the request that created it. Callers must hold l.mu.
-func (l *Limiter) bucketLocked(key string, now time.Time) *bucket {
+// storedKey bounds a bucket key's stored length: keys past
+// maxStoredKeyLen are stored as their SHA-256 digest.
+func storedKey(key string) string {
 	if len(key) > maxStoredKeyLen {
 		sum := sha256.Sum256([]byte(key))
-		key = "h:" + hex.EncodeToString(sum[:])
+		return "h:" + hex.EncodeToString(sum[:])
 	}
+	return key
+}
+
+// createBucketLocked allocates a full bucket for key, or reports
+// ok=false when the table is at its cap — the caller then refuses
+// or degrades; there is no shared overflow quota to fall back to
+// (review 中2). It also returns an existing bucket if one appeared
+// (defensive; callers look up first). pathOwner marks per-IP+path
+// buckets for cardinality accounting. now is the caller's
+// already-read clock: re-reading it here would stamp a new bucket
+// slightly AFTER the refill accounting of the request that
+// created it. Callers must hold l.mu.
+func (l *Limiter) createBucketLocked(key string, now time.Time, pathOwner string) (*bucket, bool) {
+	key = storedKey(key)
 	if b, ok := l.buckets[key]; ok {
-		return b
+		return b, true
 	}
 	if l.maxBuckets > 0 && len(l.buckets) >= l.maxBuckets {
-		if l.overflow == nil {
-			l.overflow = &bucket{tokens: float64(l.limit), last: now, seen: now}
-		}
-		return l.overflow
+		return nil, false
 	}
-	b := &bucket{tokens: float64(l.limit), last: now, seen: now}
+	b := &bucket{tokens: float64(l.limit), last: now, seen: now, pathOwner: pathOwner}
 	l.buckets[key] = b
-	return b
+	return b, true
 }
 
 // normalizeIP canonicalises the client address for bucketing:
@@ -487,6 +572,13 @@ func (l *Limiter) sweepLocked(now time.Time) int {
 	for key, b := range l.buckets {
 		if now.Sub(b.seen) >= l.window {
 			delete(l.buckets, key)
+			if b.pathOwner != "" {
+				if l.pathCounts[b.pathOwner] <= 1 {
+					delete(l.pathCounts, b.pathOwner)
+				} else {
+					l.pathCounts[b.pathOwner]--
+				}
+			}
 			removed++
 		}
 	}

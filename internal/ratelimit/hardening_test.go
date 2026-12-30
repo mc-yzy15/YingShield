@@ -57,8 +57,9 @@ func TestIPNormalizationSharesBucket(t *testing.T) {
 }
 
 // Key explosion: distinct IPs/paths/keys inside one window must not
-// grow the map past the cap, and overflow keys stay rate limited.
-func TestBucketCapAndOverflow(t *testing.T) {
+// grow the map past the cap, and fresh keys past the cap are refused
+// (no shared overflow quota).
+func TestBucketCapRefusesFreshKeys(t *testing.T) {
 	l, _ := newTestLimiter(3, time.Hour)
 	l.maxBuckets = 64
 	for i := 0; i < 5000; i++ {
@@ -70,16 +71,12 @@ func TestBucketCapAndOverflow(t *testing.T) {
 	if got := l.Len(); got > 64 {
 		t.Fatalf("buckets grew to %d, cap is 64", got)
 	}
-	// New keys after the cap share the overflow bucket (limit 3):
-	// the first few may pass, then they are limited, never unlimited.
-	allowed := 0
+	// New keys after the cap are refused outright, never admitted
+	// on a shared overflow quota.
 	for i := 0; i < 100; i++ {
 		if l.Allow(fmt.Sprintf("fresh-%d", i)) {
-			allowed++
+			t.Fatalf("fresh-%d admitted past the cap", i)
 		}
-	}
-	if allowed > 3 {
-		t.Fatalf("overflow admitted %d fresh keys, want <= limit 3", allowed)
 	}
 }
 

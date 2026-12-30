@@ -2,7 +2,8 @@ package ratelimit
 
 // Bounds tests: the limiter must stay memory-bounded and keep exact
 // quotas under attacker-controlled key churn — key explosion past the
-// bucket cap, the shared overflow bucket, IPv6 /64 grouping, path
+// bucket cap (new buckets refused, never a shared overflow quota),
+// IPv6 /64 grouping, path
 // variant normalisation, and window-expiry reclamation. Bucket-count
 // (Len) assertions are used where admission counts alone could be
 // explained by a different bucket than the one under test.
@@ -25,8 +26,8 @@ func inspectAllowed(l *Limiter, ip, path string) bool {
 
 // The production default cap is a hard bound, not a hint: flooding
 // distinct keys past it allocates exactly defaultMaxBuckets buckets,
-// and every key beyond the cap collectively gets only the overflow
-// bucket's quota.
+// and every key beyond the cap is refused — no shared overflow quota
+// for an attacker to drain on behalf of legitimate new clients.
 func TestBoundsDefaultCapKeyExplosion(t *testing.T) {
 	if defaultMaxBuckets != 65536 {
 		t.Fatalf("defaultMaxBuckets = %d, want 65536", defaultMaxBuckets)
@@ -45,15 +46,15 @@ func TestBoundsDefaultCapKeyExplosion(t *testing.T) {
 	if got := l.Len(); got != defaultMaxBuckets {
 		t.Fatalf("Len after flood = %d, want cap %d", got, defaultMaxBuckets)
 	}
-	// One admission per owned bucket plus exactly one from the shared
-	// overflow bucket (limit 1); the other 4999 fresh keys are limited.
-	if want := defaultMaxBuckets + 1; allowed != want {
+	// One admission per owned bucket; the other 5000 fresh keys are
+	// refused outright.
+	if want := defaultMaxBuckets; allowed != want {
 		t.Fatalf("flood admitted %d, want %d", allowed, want)
 	}
 }
 
 // Concurrent distinct-key explosion: admission total is exact under
-// contention — cap owned buckets plus one overflow quota, no more.
+// contention — cap owned buckets, no more.
 func TestBoundsConcurrentKeyExplosionExact(t *testing.T) {
 	const capBuckets = 128
 	const limit = 3
@@ -78,24 +79,25 @@ func TestBoundsConcurrentKeyExplosionExact(t *testing.T) {
 	if got := l.Len(); got != capBuckets {
 		t.Fatalf("Len = %d, want cap %d", got, capBuckets)
 	}
-	if got, want := allowed.Load(), int64(capBuckets+limit); got != want {
-		t.Fatalf("concurrent explosion admitted %d, want %d (cap + overflow quota)", got, want)
+	if got, want := allowed.Load(), int64(capBuckets); got != want {
+		t.Fatalf("concurrent explosion admitted %d, want %d (cap only)", got, want)
 	}
 }
 
 // Inspect allocates two buckets per new IP+path pair. Past the cap
-// both dimensions fall back to the one overflow bucket, which must be
-// charged once per request, not twice — including when the cap is odd
-// and a pair straddles it (owned IP bucket, overflow path bucket).
-func TestBoundsInspectExplosionOverflowChargedOnce(t *testing.T) {
+// a brand-new IP is refused (no bucket, no shared overflow quota);
+// when the cap is odd and a pair straddles it (owned IP bucket,
+// refused path bucket) that request is judged by its IP bucket
+// alone and admitted.
+func TestBoundsInspectExplosionTableFullRefusesNewIPs(t *testing.T) {
 	for _, tc := range []struct {
 		capBuckets int
 		limit      int
 		wantAllow  int
 	}{
-		{capBuckets: 100, limit: 3, wantAllow: 53}, // 50 pairs + 3 overflow
-		{capBuckets: 101, limit: 3, wantAllow: 53}, // straddling pair + 2 overflow
-		{capBuckets: 64, limit: 1, wantAllow: 33},  // 32 pairs + 1 overflow
+		{capBuckets: 100, limit: 3, wantAllow: 50}, // 50 pairs, then full
+		{capBuckets: 101, limit: 3, wantAllow: 51}, // 50 pairs + 1 IP-only straddle
+		{capBuckets: 64, limit: 1, wantAllow: 32},  // 32 pairs, then full
 	} {
 		l, _ := newTestLimiter(tc.limit, time.Hour)
 		l.maxBuckets = tc.capBuckets
@@ -116,10 +118,11 @@ func TestBoundsInspectExplosionOverflowChargedOnce(t *testing.T) {
 	}
 }
 
-// Rejected traffic still tries to allocate (a fresh path bucket is
-// created before the per-IP check fails), so a single IP spraying
-// distinct paths must hit the cap and stop growing — while admissions
-// stay at the per-IP limit.
+// Rejected traffic allocates nothing: the per-IP quota is checked
+// before any path bucket is created (review 中2), so a single IP
+// spraying distinct paths past its limit mints no further buckets —
+// admissions stay at the per-IP limit and the table holds only the
+// buckets the admitted requests created.
 func TestBoundsRejectedPathSprayStillBounded(t *testing.T) {
 	l, _ := newTestLimiter(2, time.Hour)
 	l.maxBuckets = 64
@@ -132,16 +135,16 @@ func TestBoundsRejectedPathSprayStillBounded(t *testing.T) {
 	if allowed != 2 {
 		t.Fatalf("path spray admitted %d, want per-IP limit 2", allowed)
 	}
-	if got := l.Len(); got != 64 {
-		t.Fatalf("Len = %d, want cap 64", got)
+	if got := l.Len(); got != 3 {
+		t.Fatalf("Len = %d, want 3 (IP bucket + 2 admitted path buckets)", got)
 	}
 }
 
-// The overflow bucket is shared across namespaces: Allow keys and
-// Inspect IP/path pairs draw from the same collective quota once the
-// cap is hit, while buckets created before the cap keep their exact
-// remaining quota, untouched by overflow exhaustion.
-func TestBoundsOverflowSharedAcrossNamespaces(t *testing.T) {
+// Table-full refusal applies across namespaces: once the cap is
+// hit, fresh Allow keys and brand-new IP+path pairs are refused
+// outright (no shared overflow quota to drain), while buckets
+// created before the cap keep their exact remaining quota.
+func TestBoundsTableFullRefusesAcrossNamespaces(t *testing.T) {
 	l, _ := newTestLimiter(2, time.Hour)
 	l.maxBuckets = 4
 	for i := 0; i < 4; i++ {
@@ -149,65 +152,45 @@ func TestBoundsOverflowSharedAcrossNamespaces(t *testing.T) {
 			t.Fatalf("owned-%d should be allowed", i)
 		}
 	}
-	// Exhaust the overflow quota with fresh Allow keys.
-	if !l.Allow("fresh-a") || !l.Allow("fresh-b") {
-		t.Fatal("first overflow admissions should pass")
+	if l.Allow("fresh-a") {
+		t.Fatal("fresh key admitted past the cap")
 	}
-	if l.Allow("fresh-c") {
-		t.Fatal("overflow quota exhausted: fresh key admitted")
-	}
-	// A brand-new IP+path pair draws on the same exhausted overflow.
 	if d := l.Inspect(context.Background(), req("9.9.9.9", "/new")); d.Action != core.ActionRateLimit {
-		t.Fatalf("new pair on exhausted overflow: got %v, want rate_limit", d.Action)
+		t.Fatalf("new pair past the cap: got %v, want rate_limit", d.Action)
 	}
 	// Pre-cap buckets keep their remaining token exactly.
 	if !l.Allow("owned-0") {
-		t.Fatal("owned bucket lost its remaining quota to overflow traffic")
+		t.Fatal("owned bucket lost its remaining quota to refused traffic")
 	}
 	if l.Allow("owned-0") {
 		t.Fatal("owned bucket admitted past its limit")
 	}
 	if got := l.Len(); got != 4 {
-		t.Fatalf("Len = %d, want cap 4 (overflow is not stored in the map)", got)
-	}
-
-	// Reverse order: overflow spent via Inspect blocks fresh Allow keys.
-	l2, _ := newTestLimiter(2, time.Hour)
-	l2.maxBuckets = 4
-	for i := 0; i < 4; i++ {
-		l2.Allow(fmt.Sprintf("owned-%d", i))
-	}
-	if !inspectAllowed(l2, "8.8.8.8", "/a") || !inspectAllowed(l2, "8.8.4.4", "/b") {
-		t.Fatal("overflow Inspect admissions should pass")
-	}
-	if inspectAllowed(l2, "8.8.1.1", "/c") {
-		t.Fatal("overflow Inspect admitted past quota")
-	}
-	if l2.Allow("fresh") {
-		t.Fatal("fresh Allow key admitted after Inspect spent the overflow quota")
+		t.Fatalf("Len = %d, want cap 4", got)
 	}
 }
 
-// The overflow bucket refills like any other: half a window earns
-// half its quota for fresh keys, a full idle window restores it.
-func TestBoundsOverflowRefillsOverWindow(t *testing.T) {
+// Table-full refusal is not a quota that refills: fresh keys stay
+// refused until idle buckets expire and free cap space, however
+// long the table has been full.
+func TestBoundsTableFullRefusalUntilExpiry(t *testing.T) {
 	l, clock := newTestLimiter(2, 64*time.Second)
 	l.maxBuckets = 2
 	l.Allow("owned-a")
 	l.Allow("owned-b")
-	if !l.Allow("fresh-a") || !l.Allow("fresh-b") || l.Allow("fresh-c") {
-		t.Fatal("overflow should admit exactly limit fresh keys")
+	if l.Allow("fresh-a") {
+		t.Fatal("fresh key admitted past the cap")
 	}
-	clock.advance(32 * time.Second) // half window: one token back
-	if !l.Allow("fresh-d") {
-		t.Fatal("overflow did not refill after half window")
+	clock.advance(32 * time.Second) // half window: owned buckets refill, cap still full
+	if l.Allow("fresh-b") {
+		t.Fatal("fresh key admitted while cap still full")
 	}
-	if l.Allow("fresh-e") {
-		t.Fatal("overflow refilled more than half its quota")
+	clock.advance(32 * time.Second) // owned buckets now idle a full window
+	if removed := l.Cleanup(); removed != 2 {
+		t.Fatalf("Cleanup removed %d, want 2", removed)
 	}
-	clock.advance(64 * time.Second) // full idle window: quota restored
-	if !l.Allow("fresh-f") || !l.Allow("fresh-g") || l.Allow("fresh-h") {
-		t.Fatal("overflow quota not restored after full window")
+	if !l.Allow("fresh-c") || !l.Allow("fresh-d") || l.Allow("fresh-e") {
+		t.Fatal("fresh keys should own buckets again after expiry")
 	}
 }
 
@@ -332,12 +315,15 @@ func TestBoundsPathVariantSprayOneBucket(t *testing.T) {
 	if got := l.Len(); got != 2 {
 		t.Fatalf("Len = %d, want 2 (one IP bucket, one path bucket)", got)
 	}
-	// Genuinely distinct paths still get distinct buckets.
+	// Genuinely distinct paths still get distinct buckets — but
+	// only while the IP quota lasts: the IP check runs before
+	// path-bucket allocation, so paths 4 and 5 (IP exhausted at
+	// limit 3) allocate nothing.
 	for i := 0; i < 5; i++ {
 		inspectAllowed(l, "5.6.7.8", fmt.Sprintf("/distinct-%d", i))
 	}
-	if got := l.Len(); got != 2+1+5 {
-		t.Fatalf("Len = %d, want %d", got, 2+1+5)
+	if got := l.Len(); got != 2+1+3 {
+		t.Fatalf("Len = %d, want %d", got, 2+1+3)
 	}
 }
 
@@ -507,17 +493,17 @@ func TestBoundsSweepThrottled(t *testing.T) {
 	}
 }
 
-// Expiry frees cap space: after Cleanup reclaims a full map, new keys
-// own buckets again instead of sharing overflow, and the overflow
-// bucket itself has refilled during the idle window.
+// Expiry frees cap space: after Cleanup reclaims a full map, new
+// keys own buckets again; once the cap refills, fresh keys are
+// refused again.
 func TestBoundsExpiryFreesCapSpace(t *testing.T) {
 	l, clock := newTestLimiter(1, time.Minute)
 	l.maxBuckets = 4
 	for i := 0; i < 4; i++ {
 		l.Allow(fmt.Sprintf("owned-%d", i))
 	}
-	if !l.Allow("overflow-a") || l.Allow("overflow-b") {
-		t.Fatal("setup: overflow should admit exactly one fresh key")
+	if l.Allow("fresh-a") {
+		t.Fatal("setup: fresh key should be refused at the cap")
 	}
 	clock.advance(time.Minute)
 	if removed := l.Cleanup(); removed != 4 {
@@ -531,25 +517,22 @@ func TestBoundsExpiryFreesCapSpace(t *testing.T) {
 	if got := l.Len(); got != 4 {
 		t.Fatalf("Len = %d, want cap 4 refilled", got)
 	}
-	if !l.Allow("overflow-c") {
-		t.Fatal("overflow bucket did not refill during the idle window")
-	}
-	if l.Allow("overflow-d") {
-		t.Fatal("overflow admitted past its refilled quota")
+	if l.Allow("fresh-b") {
+		t.Fatal("fresh key admitted after cap refilled")
 	}
 }
 
 // The same recovery happens without an explicit Cleanup: once the
-// map is over the sweep threshold and buckets expire, normal traffic
-// reclaims the space and new keys own buckets again.
+// map is over the sweep threshold and buckets expire, normal
+// traffic reclaims the space and new keys own buckets again.
 func TestBoundsOpportunisticSweepFreesCapSpace(t *testing.T) {
 	l, clock := newTestLimiter(1, time.Minute)
 	l.maxBuckets = sweepThreshold + 76
 	for i := 0; i < l.maxBuckets; i++ {
 		l.Allow(fmt.Sprintf("key-%d", i))
 	}
-	if !l.Allow("overflow-a") || l.Allow("overflow-b") {
-		t.Fatal("setup: overflow should admit exactly one fresh key")
+	if l.Allow("fresh-a") {
+		t.Fatal("setup: fresh key should be refused at the cap")
 	}
 	clock.advance(time.Minute)
 	if !l.Allow("after-expiry") {
@@ -566,8 +549,8 @@ func TestBoundsOpportunisticSweepFreesCapSpace(t *testing.T) {
 	if got := l.Len(); got != l.maxBuckets {
 		t.Fatalf("Len = %d, want cap %d refilled", got, l.maxBuckets)
 	}
-	if !l.Allow("overflow-c") || l.Allow("overflow-d") {
-		t.Fatal("overflow quota wrong after sweep recovery")
+	if l.Allow("fresh-b") {
+		t.Fatal("fresh key admitted after cap refilled")
 	}
 }
 
@@ -596,5 +579,64 @@ func TestBoundsDegenerateInputsAllocateNothing(t *testing.T) {
 	}
 	if got := l.Len(); got != 0 {
 		t.Fatalf("Len = %d, want 0 (no allocation for degenerate inputs)", got)
+	}
+}
+
+// Per-IP path cardinality (review 中2): one IP spraying distinct
+// paths owns at most maxPathsPerIP path buckets; beyond that, new
+// paths are judged by the per-IP bucket alone — admitted while IP
+// quota remains, rejected when it is gone — and other clients'
+// buckets are unaffected. Path-bucket expiry restores cardinality.
+func TestBoundsPerIPPathCardinality(t *testing.T) {
+	l, clock := newTestLimiter(1000, time.Hour)
+	l.maxPathsPerIP = 4
+	for i := 0; i < 100; i++ {
+		if !inspectAllowed(l, "1.2.3.4", fmt.Sprintf("/spray-%d", i)) {
+			t.Fatalf("spray-%d rejected while IP quota remains", i)
+		}
+	}
+	// 1 IP bucket + 4 path buckets, however many paths were sprayed.
+	if got := l.Len(); got != 5 {
+		t.Fatalf("Len = %d, want 5 (IP bucket + cardinality-capped path buckets)", got)
+	}
+	if got := l.pathCounts["1.2.3.4"]; got != 4 {
+		t.Fatalf("pathCounts = %d, want 4", got)
+	}
+	// Another client still gets its own IP+path buckets.
+	if !inspectAllowed(l, "5.6.7.8", "/spray-0") {
+		t.Fatal("other client rejected by sprayer's cardinality")
+	}
+	if got := l.Len(); got != 7 {
+		t.Fatalf("Len = %d, want 7", got)
+	}
+	// IP-only judging still enforces the per-IP limit: exhaust it
+	// via unbucketed paths, then everything from that IP is limited.
+	l2, _ := newTestLimiter(6, time.Hour)
+	l2.maxPathsPerIP = 2
+	allowed := 0
+	for i := 0; i < 100; i++ {
+		if inspectAllowed(l2, "1.2.3.4", fmt.Sprintf("/p%d", i)) {
+			allowed++
+		}
+	}
+	if allowed != 6 {
+		t.Fatalf("IP-only degradation admitted %d, want per-IP limit 6", allowed)
+	}
+	// Expiry frees cardinality: after a full idle window the path
+	// buckets are swept and the count resets.
+	clock.advance(time.Hour)
+	if removed := l.Cleanup(); removed != 7 {
+		t.Fatalf("Cleanup removed %d, want 7", removed)
+	}
+	if len(l.pathCounts) != 0 {
+		t.Fatalf("pathCounts after expiry = %v, want empty", l.pathCounts)
+	}
+	for i := 0; i < 4; i++ {
+		if !inspectAllowed(l, "1.2.3.4", fmt.Sprintf("/again-%d", i)) {
+			t.Fatalf("again-%d rejected after cardinality reset", i)
+		}
+	}
+	if got := l.Len(); got != 5 {
+		t.Fatalf("Len after reset = %d, want 5", got)
 	}
 }

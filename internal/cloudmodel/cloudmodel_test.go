@@ -290,3 +290,77 @@ func TestBuildPromptTruncates(t *testing.T) {
 		}
 	}
 }
+
+// Credential redaction (review 中4): secrets in query/body/path
+// must never reach the cloud endpoint, while the surrounding
+// request shape (key names, attack payload) stays visible.
+func TestRedactCredentials(t *testing.T) {
+	cases := []struct {
+		in      string
+		secrets []string
+		keeps   []string
+	}{
+		{"api_key=sk-live-1234567890abcdef&page=2",
+			[]string{"sk-live-1234567890abcdef"}, []string{"api_key=", "page=2"}},
+		{"user=alice&password=hunter2secret&next=/home",
+			[]string{"hunter2secret"}, []string{"user=alice", "password=", "next=/home"}},
+		{`{"username":"bob","password":"p@ssw0rd-value","q":"1' OR 1=1--"}`,
+			[]string{"p@ssw0rd-value"}, []string{`"password":`, "OR 1=1"}},
+		{"Authorization: Bearer abcdef1234567890token",
+			[]string{"abcdef1234567890token"}, []string{"Authorization:"}},
+		{"authorization=Basic dXNlcjpwYXNzd29yZA==",
+			[]string{"dXNlcjpwYXNzd29yZA=="}, []string{"authorization="}},
+		{"token: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123",
+			[]string{"eyJhbGciOiJIUzI1NiJ9"}, []string{"token:"}},
+		{"key is sk-proj-abcdefghijklmnopqrstuvwxyz0123456789 ok",
+			[]string{"sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"}, []string{"key is", "ok"}},
+		{"aws AKIAIOSFODNN7EXAMPLE here",
+			[]string{"AKIAIOSFODNN7EXAMPLE"}, []string{"aws", "here"}},
+		{"gh ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+			[]string{"ghp_abcdefghijklmnopqrstuvwxyz0123456789"}, []string{"gh"}},
+		{"next=https://admin:s3cr3tpass@example.com/cb",
+			[]string{"s3cr3tpass"}, []string{"https://admin:", "@example.com/cb"}},
+		{"client_secret=shhh-do-not-send&grant_type=client_credentials",
+			[]string{"shhh-do-not-send"}, []string{"client_secret=", "grant_type="}},
+		{"Cookie: session=abc123sessionvalue; theme=dark",
+			[]string{"abc123sessionvalue"}, []string{"Cookie:"}},
+		{"-----BEGIN RSA PRIVATE KEY-----\nMIIsecretmaterial\n-----END RSA PRIVATE KEY-----",
+			[]string{"MIIsecretmaterial"}, nil},
+		// Benign text mentioning the words is not a credential.
+		{"the author wrote about tokens and secrets",
+			nil, []string{"the author wrote about tokens and secrets"}},
+	}
+	for _, tc := range cases {
+		got := redactCredentials(tc.in)
+		for _, secret := range tc.secrets {
+			if strings.Contains(got, secret) {
+				t.Errorf("redactCredentials(%q) = %q, still contains secret %q", tc.in, got, secret)
+			}
+		}
+		for _, keep := range tc.keeps {
+			if !strings.Contains(got, keep) {
+				t.Errorf("redactCredentials(%q) = %q, lost %q", tc.in, got, keep)
+			}
+		}
+	}
+}
+
+// The prompt actually shipped contains no credential values, even
+// one straddling the body truncation boundary.
+func TestBuildPromptRedactsBeforeTruncation(t *testing.T) {
+	body := []byte(strings.Repeat("a", MaxBodyBytes-10) + "&password=straddle-secret-value")
+	msgs := buildPrompt(Input{
+		Method: "POST", Path: "/login?token=path-secret-value",
+		Query: "api_key=query-secret-value&x=1",
+		Body:  body,
+	})
+	joined := msgs[0].Content + msgs[1].Content
+	for _, secret := range []string{"straddle-secret-value", "path-secret-value", "query-secret-value"} {
+		if strings.Contains(joined, secret) {
+			t.Errorf("prompt leaks %q: %s", secret, joined)
+		}
+	}
+	if !strings.Contains(joined, redactedValue) {
+		t.Errorf("prompt has no redaction marker: %s", joined)
+	}
+}
