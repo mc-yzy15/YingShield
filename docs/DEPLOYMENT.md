@@ -80,6 +80,10 @@ docker build -t yingshield:local .
 | `acme.challenge` | string | `http-01` | 域名验证方式；`dns-01` 已预留接口、尚未接线，配置会被拒绝 |
 | `acme.eab_key_id` / `acme.eab_hmac_key` | string | 空 | ZeroSSL 必填的 External Account Binding 凭据（HMAC 密钥为机密，只存配置文件） |
 | `acme.renew_before_days` | int | `30` | 到期前多少天开始续期（1–60） |
+| `geo.provider` | string | `offline` | 攻击地图地理数据源：`offline`（默认，本地数据库）/ `off` / `ipinfo` / `freeipapi` / `dkly`（后三者为在线可选渠道，启用即把攻击来源 IP 发送至该服务） |
+| `geo.database_path` | string | 空 | 离线 DB-IP Lite 国家 CSV 路径（可 `.gz`）；从 db-ip.com 免费下载（CC BY 4.0，面板地图带归属链接），不随瀛盾分发。为空时攻击地图诚实显示未接入 |
+| `geo.api_key` | string | 空 | 在线渠道运营者自备 key/token（`ipinfo`/`dkly` 必填，瀛盾不内置任何 key；机密，只存配置文件） |
+| `geo.server_ip` | string | 空 | 本机出口公网 IP（地图绿点）；离线模式靠它定位，在线模式为空时用服务商出口查询 |
 
 `zones[]` 每项：
 

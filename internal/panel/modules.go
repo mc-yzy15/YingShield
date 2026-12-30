@@ -61,6 +61,11 @@ type GeoSnapshot struct {
 	Configured bool `json:"configured"`
 	// Source names the data source, e.g. "offline GeoIP database".
 	Source string `json:"source,omitempty"`
+	// Attribution is the credit the data license requires
+	// (DB-IP CC BY, IPinfo CC BY-SA), rendered with its link on
+	// the attack map.
+	Attribution    string `json:"attribution,omitempty"`
+	AttributionURL string `json:"attribution_url,omitempty"`
 	// OnlineLookup must be true if any IP leaves this machine for
 	// geolocation. Default deployments keep it false.
 	OnlineLookup bool `json:"online_lookup"`
@@ -299,8 +304,12 @@ type ConfigSnapshot struct {
 	// BodyInspectLimitKB bounds inspected request-body size.
 	BodyInspectLimitKB int `json:"body_inspect_limit_kb"`
 	// TrustProxy / TrustedProxyHops: X-Forwarded-For handling.
-	TrustProxy       bool `json:"trust_proxy"`
-	TrustedProxyHops int  `json:"trusted_proxy_hops"`
+	// GeoProvider is the attack-map data source preset:
+	// offline / off / ipinfo / freeipapi / dkly. The API key
+	// itself never reaches the panel.
+	GeoProvider      string `json:"geo_provider"`
+	TrustProxy       bool   `json:"trust_proxy"`
+	TrustedProxyHops int    `json:"trusted_proxy_hops"`
 	// Warnings are Community-limit rejections from config load
 	// (over-limit entries dropped individually; existing
 	// protection kept running).
@@ -377,6 +386,10 @@ func (h *handler) geoSnapshot() GeoSnapshot {
 	g := h.deps.Geo.GeoSnapshot()
 	g.Configured = true
 	g.Source = cleanField(g.Source, 128)
+	g.Attribution = cleanField(g.Attribution, 128)
+	if !strings.HasPrefix(g.AttributionURL, "https://") || len(g.AttributionURL) > 256 {
+		g.AttributionURL = ""
+	}
 	g.ServerLabel = cleanField(g.ServerLabel, 128)
 	if g.WindowHours <= 0 {
 		g.WindowHours = 24
@@ -574,6 +587,7 @@ func sanitizeConfig(c ConfigSnapshot) ConfigSnapshot {
 	c.AIMode = cleanField(c.AIMode, 32)
 	c.AIModelTier = cleanField(c.AIModelTier, 32)
 	c.UnknownAPIPolicy = cleanField(c.UnknownAPIPolicy, 32)
+	c.GeoProvider = cleanField(c.GeoProvider, 32)
 	if c.MaxSites <= 0 {
 		c.MaxSites = MaxSites
 	}

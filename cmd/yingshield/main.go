@@ -333,6 +333,11 @@ func buildHandlers(cfg *config.Config, secret []byte, configPath string) (proxyH
 		}
 	}
 
+	geoProvider, err := buildGeo(cfg, store)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
 	zone := ""
 	if len(cfg.Zones) > 0 {
 		zone = cfg.Zones[0].Zone
@@ -377,12 +382,14 @@ func buildHandlers(cfg *config.Config, secret []byte, configPath string) (proxyH
 		},
 		Config:       configDeps,
 		Certificates: certificates,
-		// Series and Geo stay nil on purpose: no persistent
-		// time-series store and no offline GeoIP database are
-		// wired, so the panel derives labelled hourly buckets
-		// from the recent-events sample and shows the attack map
-		// as not wired. Visitor IPs are never sent to an online
-		// geolocation service to fill the gap.
+		// Geo is offline by default (operator-supplied DB-IP
+		// Lite CSV); nil when off or no database is configured,
+		// and the panel says so. Online providers exist only as
+		// explicit operator opt-ins (see geo_wiring.go).
+		Geo: geoProvider,
+		// Series stays nil on purpose: no persistent time-series
+		// store is wired, so the panel derives labelled hourly
+		// buckets from the recent-events sample.
 		Zone:  zone,
 		Level: cfg.Level, Version: version, AuthToken: cfg.PanelToken,
 	})

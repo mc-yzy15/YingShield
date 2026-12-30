@@ -1,0 +1,21 @@
+{
+  "listen": ":8080",
+  "panel_listen": "127.0.0.1:8081",
+  "level": "medium",
+  "geo": {
+    "provider": "offline",
+    "database_path": "dbip-country-lite.csv.gz",
+    "server_ip": "203.0.113.10"
+  },
+  "zones": [
+    {
+      "zone": "example.com",
+      "sites": [
+        {
+          "host": "example.com",
+          "upstream": "http://127.0.0.1:3000"
+        }
+      ]
+    }
+  ]
+}

@@ -168,3 +168,42 @@ vendor、未随 Docker 镜像分发、默认不下载**（本地模型路径
   [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。
 - 瀛盾不包含原 WAF（biubo / biubo-rust）的任何代码、素材
   或品牌；它只是前置学习产品与参照对象。
+
+## 地理数据源 / Geolocation data sources
+
+攻击地图的地理数据默认离线解析，在线渠道均为运营者显式可选，
+默认不启用、瀛盾不内置任何 key。启用在线渠道即把攻击来源 IP
+发送至该服务，面板攻击地图会如实标注。
+
+### DB-IP Lite（默认离线）
+
+- 组织：DB-IP
+- 下载：https://db-ip.com/db/download/ip-to-country-lite
+- 许可证：CC BY 4.0（商用可用，须归属；网页展示结果须带
+  DB-IP 链接，面板攻击地图页脚已带）
+- 使用方式：运营者自行下载免费月度国家级 CSV（无需账号），
+  以 `geo.database_path` 指向；数据库不随瀛盾分发、不自动下载。
+
+### IPinfo Lite（在线可选）
+
+- 组织：IPinfo
+- 官网：https://ipinfo.io/lite
+- 许可证：CC BY-SA 4.0（商用可用，须归属标注，面板地图页脚带链接）
+- 使用方式：`geo.provider=ipinfo`，运营者自备免费 token；
+  国家级、无请求上限。
+
+### FreeIPAPI（在线可选）
+
+- 官网：https://freeipapi.com
+- 条款：免费计划商用可用、无需账号、60 次/分钟、HTTPS
+- 使用方式：`geo.provider=freeipapi`，城市级。
+
+### dklyIPdatabase（在线可选）
+
+- 官网：https://ipinfo.dkly.net
+- 条款：运营者自备 API key（瀛盾不内置、不分发任何 key）
+- 使用方式：`geo.provider=dkly`，城市级，60 次/分钟。
+
+已评估排除：ip-api.com（免费端点 HTTP-only 且禁商用）、
+ipapi.co（免费为试用、非生产）。MaxMind GeoLite2 需账号且
+再分发受限，未作默认离线源。

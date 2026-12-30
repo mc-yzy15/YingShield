@@ -192,6 +192,29 @@ shipped alongside.
   re-verification as above, plus a separate GGUF engine decision
   (llama.cpp family); no GGUF engine is integrated either.
 
+## Geolocation data sources (attack map)
+
+Offline first: the default provider reads an operator-supplied
+DB-IP Lite country CSV locally; no IP leaves the machine and the
+database is neither bundled nor auto-downloaded. Online providers
+are explicit operator opt-ins; YingShield ships no built-in key.
+
+- DB-IP Lite (IP to Country Lite): DB-IP, CC BY 4.0, commercial
+  use allowed with attribution (the panel attack map carries the
+  DB-IP credit link). https://db-ip.com/db/download/ip-to-country-lite
+- IPinfo Lite: IPinfo, CC BY-SA 4.0, commercial use allowed with
+  attribution, unlimited requests, operator's own free token.
+  https://ipinfo.io/lite
+- FreeIPAPI: free plan allows commercial use, no account,
+  60 requests/minute, HTTPS. https://freeipapi.com
+- dklyIPdatabase: operator's own API key only.
+  https://ipinfo.dkly.net
+
+Evaluated and not adopted: ip-api.com (free endpoint is
+HTTP-only and prohibits commercial use), ipapi.co (free tier is
+a trial, not production), MaxMind GeoLite2 as the offline
+default (account required, redistribution restricted).
+
 ## Not used
 
 For the record, these were evaluated and deliberately not adopted:

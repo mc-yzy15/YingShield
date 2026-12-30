@@ -126,6 +126,11 @@ type Config struct {
 	// ACME is the certificate-automation preset (Let's Encrypt /
 	// ZeroSSL). Off by default; see ACMEConfig.
 	ACME ACMEConfig `json:"acme"`
+	// Geo is the attack-map geolocation preset. Offline by
+	// default (operator-supplied DB-IP Lite CSV); dkly is an
+	// optional online channel requiring the operator's own key.
+	// See GeoConfig.
+	Geo GeoConfig `json:"geo"`
 	// Warnings lists Community-limit rejections applied by Load:
 	// over-limit creations are rejected individually, existing
 	// entries keep working.
@@ -357,6 +362,9 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if err := c.ACME.Validate(); err != nil {
+		return err
+	}
+	if err := c.Geo.Validate(); err != nil {
 		return err
 	}
 	c.TLSListen = strings.TrimSpace(c.TLSListen)

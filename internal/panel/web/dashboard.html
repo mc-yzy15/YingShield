@@ -127,9 +127,9 @@
     <p class="empty map-fallback">地图需要 JavaScript 绘制；来源数据见下方表格。</p>
   </div>
   {{if not .Geo.Configured}}
-  <p class="note">地理数据未接入：默认不联网查询访客 IP。配置离线 GeoIP 数据库并接线后，这里会按来源国家显示近 24 小时攻击聚合与本机出口位置。</p>
+  <p class="note">地理数据未接入：默认离线优先，不联网查询任何 IP。在配置中设置 geo.database_path 指向下载的 DB-IP Lite 国家数据库（免费，CC BY 4.0），或显式选择在线渠道后，这里会按来源国家显示近 24 小时攻击聚合与本机出口位置。</p>
   {{else}}
-  <p class="note">地理数据源：{{if .Geo.Source}}{{.Geo.Source}}{{else}}离线数据库{{end}}。{{if .Geo.OnlineLookup}}注意：已启用联网地理查询，访客 IP 会发送至查询服务。{{else}}离线解析，访客 IP 不离开本机。{{end}}{{if not .Geo.ServerKnown}}本机出口位置未知，未标注绿点。{{end}}{{if .Geo.UnknownCount}}另有 {{num .Geo.UnknownCount}} 次攻击来源地理未知，未在地图上猜测标注。{{end}}</p>
+  <p class="note">地理数据源：{{if .Geo.Source}}{{.Geo.Source}}{{else}}离线数据库{{end}}。{{if .Geo.OnlineLookup}}注意：已启用联网地理查询，攻击来源 IP 会发送至该查询服务。{{else}}离线解析，IP 不离开本机。{{end}}{{if not .Geo.ServerKnown}}本机出口位置未知，未标注绿点。{{end}}{{if .Geo.UnknownCount}}另有 {{num .Geo.UnknownCount}} 次攻击来源地理未知，未在地图上猜测标注。{{end}}{{if .Geo.Attribution}} <a href="{{.Geo.AttributionURL}}" rel="noopener noreferrer" target="_blank">{{.Geo.Attribution}}</a>。{{end}}</p>
   {{end}}
   {{if .Geo.Origins}}
   <div class="table-wrap"><table>

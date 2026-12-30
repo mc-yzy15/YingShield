@@ -170,7 +170,8 @@ func TestConfigNotWiredIsReadOnly(t *testing.T) {
 
 func TestGeoSnapshotSanitization(t *testing.T) {
 	h := New(Deps{Geo: fakeGeo{GeoSnapshot{
-		Source:      "offline GeoIP database",
+		Source:      "离线数据库 DB-IP Lite（本地解析）",
+		Attribution: "IP Geolocation by DB-IP", AttributionURL: "https://db-ip.com",
 		ServerKnown: true, ServerLabel: "Beijing", ServerLat: 39.9, ServerLon: 116.4,
 		Origins: []GeoOrigin{
 			{Country: "United States", CountryCode: "us", Lat: 39.8, Lon: -98.6, Count: 50},
@@ -181,7 +182,7 @@ func TestGeoSnapshotSanitization(t *testing.T) {
 		UnknownCount: 5,
 	}}})
 	body := get(t, h, "/").Body.String()
-	for _, want := range []string{"攻击地图", "United States", "离线解析，访客 IP 不离开本机", "地理未知"} {
+	for _, want := range []string{"攻击地图", "United States", "离线解析，IP 不离开本机", "IP Geolocation by DB-IP", "https://db-ip.com", "地理未知"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("dashboard geo missing %q", want)
 		}
@@ -208,7 +209,7 @@ func TestGeoSnapshotSanitization(t *testing.T) {
 
 	// No geo provider: basemap note, no invented points.
 	body = get(t, New(Deps{}), "/").Body.String()
-	if !strings.Contains(body, "地理数据未接入") || !strings.Contains(body, "默认不联网查询访客 IP") {
+	if !strings.Contains(body, "地理数据未接入") || !strings.Contains(body, "默认离线优先，不联网查询任何 IP") {
 		t.Error("unwired geo must say so honestly")
 	}
 }

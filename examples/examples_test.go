@@ -21,6 +21,7 @@ func TestExampleConfigsLoad(t *testing.T) {
 		{"behind-nginx.json", core.LevelHigh, 3},
 		{"under-attack.json", core.LevelUnderAttack, 2},
 		{"acme-https.json", core.LevelMedium, 2},
+		{"geo-offline.json", core.LevelMedium, 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.file, func(t *testing.T) {

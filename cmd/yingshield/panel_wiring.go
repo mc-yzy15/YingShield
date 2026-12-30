@@ -21,13 +21,11 @@ package main
 //     RestartRequired, because the pipeline, listeners and presets
 //     are built once at startup.
 //
-// Series and Geo deliberately stay nil in buildHandlers: there is
-// no persistent time-series store and no offline GeoIP database
-// wired, so the panel derives labelled hourly buckets from the
-// recent-events sample and renders the attack map basemap with an
-// explicit not-wired note. Fabricating buckets or geolocating
-// visitor IPs through an online service would be worse than saying
-// so.
+// Series deliberately stays nil in buildHandlers: there is no
+// persistent time-series store, so the panel derives labelled
+// hourly buckets from the recent-events sample. Geo wiring lives
+// in geo_wiring.go (offline DB-IP Lite by default; online
+// providers only as explicit operator opt-ins).
 
 import (
 	"encoding/json"
@@ -257,6 +255,7 @@ func snapshotConfig(cfg *config.Config) panel.ConfigSnapshot {
 		EndpointDiscovery:  cfg.AIDefense.EndpointDiscovery,
 		UnknownAPIPolicy:   string(cfg.AIDefense.UnknownAPIPolicy),
 		BodyInspectLimitKB: cfg.BodyInspectLimitBytes() / 1024,
+		GeoProvider:        geoProviderName(cfg),
 		TrustProxy:         cfg.TrustProxy,
 		TrustedProxyHops:   cfg.TrustedProxyHops,
 		Warnings:           append([]string(nil), cfg.Warnings...),
@@ -465,4 +464,13 @@ func writeConfigAtomic(path string, cfg *config.Config) error {
 		_ = d.Close()
 	}
 	return nil
+}
+
+// geoProviderName renders the configured geo preset for the panel
+// snapshot (never the API key).
+func geoProviderName(cfg *config.Config) string {
+	if cfg.Geo.Provider == "" {
+		return string(config.GeoProviderOffline)
+	}
+	return string(cfg.Geo.Provider)
 }
