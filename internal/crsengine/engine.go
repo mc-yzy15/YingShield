@@ -697,6 +697,9 @@ func (e *Engine) evaluate(rc *core.RequestContext, stopAt int) Result {
 	for _, cr := range e.rules {
 		matched, matches := s.evalRule(cr, true)
 		if matched && s.childrenMatch(cr) {
+			if rc.RuleExcepted != nil && rc.RuleExcepted(e.Name(), cr.rule.ID) {
+				continue
+			}
 			ruleScore += cr.rule.Score
 			res.Score += cr.rule.Score
 			res.MatchedRules = append(res.MatchedRules, cr.rule.ID)

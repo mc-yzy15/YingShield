@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/url"
 	"path"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -14,7 +15,10 @@ import (
 // maxOpenAPIBytes caps an imported document; endpoint inventories
 // are not tens of megabytes, and the cap keeps a hostile or broken
 // document from exhausting memory during decode.
-const maxOpenAPIBytes = 16 << 20
+const MaxOpenAPIBytes = 16 << 20
+const maxOpenAPIBytes = MaxOpenAPIBytes
+
+var openAPIVersion = regexp.MustCompile(`^3\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)*$`)
 
 // ImportOpenAPI reads an OpenAPI 3.x JSON document and registers
 // every operation under paths as a SourceOpenAPI endpoint,
@@ -65,34 +69,47 @@ func (r *Registry) ImportOpenAPIJSON(data []byte) (int, error) {
 	defer r.mu.Unlock()
 	// Capacity pre-check so a too-large import changes nothing:
 	// count genuinely new keys, and learned endpoints we may evict.
-	newKeys := 0
+	newKeys, replacedLearned := 0, 0
 	for _, ep := range eps {
-		if _, ok := r.endpoints[keyOf(ep.Method, ep.Path)]; !ok {
+		if old := r.endpoints[keyOf(ep.Method, ep.Path)]; old == nil {
 			newKeys++
+		} else if old.ep.Source == SourceLearned {
+			replacedLearned++
 		}
 	}
 	if room := r.cfg.MaxEndpoints - len(r.endpoints); newKeys > room {
-		if evictable := r.learnedLRU.Len(); newKeys-room > evictable {
+		if evictable := r.learnedLRU.Len() - replacedLearned; newKeys-room > evictable {
 			return 0, ErrRegistryFull
 		}
 	}
-	for _, ep := range eps {
-		if err := r.addLocked(ep); err != nil {
-			// Unreachable given the pre-check, but never leave a
-			// half-import unreported.
+	if len(eps) != 0 && r.stateDir != "" {
+		if err := r.saveImportsLocked(eps); err != nil {
 			return 0, err
 		}
 	}
+	for _, ep := range eps {
+		if old := r.endpoints[keyOf(ep.Method, ep.Path)]; old != nil {
+			r.replaceLocked(old, ep)
+		}
+	}
+	for _, ep := range eps {
+		if r.endpoints[keyOf(ep.Method, ep.Path)] == nil {
+			if err := r.addLocked(ep); err != nil {
+				return 0, err
+			}
+		}
+	}
+	r.dirty = r.dirty || len(eps) != 0
 	return len(eps), nil
 }
 
 // --- OpenAPI document subset -------------------------------------------
 
 type oaDocument struct {
-	OpenAPI    string                `json:"openapi"`
-	Servers    []oaServer            `json:"servers"`
-	Paths      map[string]oaPathItem `json:"paths"`
-	Components oaComponents          `json:"components"`
+	OpenAPI    string                     `json:"openapi"`
+	Servers    []oaServer                 `json:"servers"`
+	Paths      map[string]json.RawMessage `json:"paths"`
+	Components oaComponents               `json:"components"`
 }
 
 type oaServer struct {
@@ -253,18 +270,21 @@ func (t *oaType) UnmarshalJSON(data []byte) error {
 // by path then method so imports (and any evictions they trigger)
 // are deterministic.
 func parseOpenAPI(data []byte) ([]Endpoint, error) {
+	if len(data) > MaxOpenAPIBytes {
+		return nil, fmt.Errorf("endpoint: OpenAPI document exceeds %d bytes", MaxOpenAPIBytes)
+	}
 	var doc oaDocument
 	dec := json.NewDecoder(bytes.NewReader(data))
 	if err := dec.Decode(&doc); err != nil {
 		return nil, fmt.Errorf("endpoint: parsing OpenAPI document: %w", err)
 	}
-	if dec.More() {
+	if dec.Decode(new(json.RawMessage)) != io.EOF {
 		return nil, fmt.Errorf("endpoint: parsing OpenAPI document: trailing data after document")
 	}
 	if doc.OpenAPI == "" {
 		return nil, fmt.Errorf("endpoint: not an OpenAPI document (missing \"openapi\" field)")
 	}
-	if !strings.HasPrefix(doc.OpenAPI, "3.") {
+	if !openAPIVersion.MatchString(doc.OpenAPI) {
 		return nil, fmt.Errorf("endpoint: unsupported OpenAPI version %q (want 3.x)", doc.OpenAPI)
 	}
 	paths := make([]string, 0, len(doc.Paths))
@@ -275,8 +295,22 @@ func parseOpenAPI(data []byte) ([]Endpoint, error) {
 
 	base := doc.basePath()
 	var eps []Endpoint
+	seen := make(map[string]bool)
+	params := 0
 	for _, p := range paths {
-		item := doc.Paths[p]
+		if strings.HasPrefix(p, "x-") {
+			continue
+		}
+		if _, err := normalizeTemplate(p); err != nil {
+			return nil, err
+		}
+		var item oaPathItem
+		if bytes.Equal(doc.Paths[p], []byte("null")) {
+			return nil, fmt.Errorf("endpoint: null path item for %q", p)
+		}
+		if err := json.Unmarshal(doc.Paths[p], &item); err != nil {
+			return nil, fmt.Errorf("endpoint: invalid path item %q: %w", p, err)
+		}
 		if item.Ref != "" {
 			continue // external path-item refs are not resolved
 		}
@@ -291,6 +325,15 @@ func parseOpenAPI(data []byte) ([]Endpoint, error) {
 			ep, err := doc.operationEndpoint(full, mo.method, &item, mo.op)
 			if err != nil {
 				return nil, err
+			}
+			key := keyOf(ep.Method, ep.Path)
+			if seen[key] {
+				return nil, fmt.Errorf("endpoint: duplicate normalized operation %s %s", ep.Method, ep.Path)
+			}
+			seen[key] = true
+			params += len(ep.Schema.Params)
+			if len(eps) >= maxConfigEndpoints || params > 65536 {
+				return nil, fmt.Errorf("endpoint: OpenAPI inventory exceeds operation or parameter limits")
 			}
 			eps = append(eps, ep)
 		}

@@ -143,16 +143,18 @@ func (d Decision) Valid() bool {
 // write to Headers). Verified defaults to false, which is the safe
 // direction: an unbuilt context is an unverified client.
 type RequestContext struct {
-	ID        string
-	StartedAt time.Time
-	Zone      string // registrable domain, e.g. example.com.cn
-	Host      string // full hostname, e.g. api.example.com
-	ClientIP  string
-	Method    string
-	Path      string
-	Query     string
-	UserAgent string
-	Headers   http.Header
+	ID           string
+	StartedAt    time.Time
+	Zone         string // registrable domain, e.g. example.com.cn
+	Host         string // full hostname, e.g. api.example.com
+	ClientIP     string
+	Method       string
+	Path         string
+	EscapedPath  string
+	RuleExcepted func(module, ruleID string) bool
+	Query        string
+	UserAgent    string
+	Headers      http.Header
 	// Body holds up to the inspection limit of the request body
 	// (proxy-populated, restored for upstream). Empty for GET/no body.
 	Body []byte

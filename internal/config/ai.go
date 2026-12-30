@@ -93,6 +93,9 @@ func (p UnknownAPIPolicy) String() string { return string(p) }
 // Resource use is part of the preset and must be shown to the
 // operator before a model is downloaded: see ResourceSummary.
 type AIDefenseConfig struct {
+	LocalModelDir       string `json:"local_model_dir,omitempty"`
+	LocalCallsPerMinute int    `json:"local_calls_per_minute,omitempty"`
+	CloudCallsPerMinute int    `json:"cloud_calls_per_minute,omitempty"`
 	// Enabled is the master switch for AI defense. When false, no
 	// model is downloaded or run and no cloud calls are made,
 	// whatever the other fields say.
@@ -181,6 +184,9 @@ func (a *AIDefenseConfig) Validate() error {
 		return fmt.Errorf("config: nil ai defense config")
 	}
 	a.normalize()
+	if a.LocalCallsPerMinute < -1 || a.CloudCallsPerMinute < 0 {
+		return fmt.Errorf("config: local_calls_per_minute must be >= -1 and cloud_calls_per_minute must be >= 0")
+	}
 	if !a.Mode.Valid() {
 		return fmt.Errorf("config: invalid ai mode %q (want off, local or cloud; custom cloud endpoints and fine-grained AI settings require a commercial edition)", a.Mode)
 	}

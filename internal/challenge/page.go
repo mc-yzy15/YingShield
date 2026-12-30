@@ -25,9 +25,10 @@ type Challenger struct {
 	// spent records redeemed challenges (hash -> challenge expiry)
 	// so one solution mints exactly one verified cookie, instead
 	// of being replayable by anyone until the challenge expires.
-	// In-memory only: a restart (or a second replica) forgets.
-	mu    sync.Mutex
-	spent map[[32]byte]time.Time
+	mu        sync.Mutex
+	spent     map[[32]byte]time.Time
+	replay    *replayJournal
+	lastPrune time.Time
 }
 
 // maxSpentEntries bounds the single-use registry. Entries live at
@@ -42,20 +43,27 @@ func (c *Challenger) redeem(challenge string, expires time.Time) bool {
 	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.replay != nil && now.Before(c.replay.uncertainUntil) {
+		return false
+	}
 	if c.spent == nil {
 		c.spent = make(map[[32]byte]time.Time)
 	}
 	if _, seen := c.spent[key]; seen {
 		return false
 	}
-	if len(c.spent) >= 1024 {
+	if now.Sub(c.lastPrune) >= time.Minute || len(c.spent) >= maxSpentEntries {
 		for k, exp := range c.spent {
 			if !now.Before(exp) {
 				delete(c.spent, k)
 			}
 		}
+		c.lastPrune = now
 	}
 	if len(c.spent) >= maxSpentEntries {
+		return false
+	}
+	if c.replay != nil && !c.replay.append(key, expires, c.spent, now) {
 		return false
 	}
 	c.spent[key] = expires

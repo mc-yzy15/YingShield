@@ -10,9 +10,7 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/tls"
-	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -40,6 +38,7 @@ import (
 	"github.com/mc-yzy15/YingShield/internal/proxy"
 	"github.com/mc-yzy15/YingShield/internal/ratelimit"
 	"github.com/mc-yzy15/YingShield/internal/rules"
+	"github.com/mc-yzy15/YingShield/internal/statefile"
 )
 
 // version is overridden at release time via -ldflags -X main.version=...
@@ -244,9 +243,12 @@ func assembleModules(ownRules, detector, limiter, crs, ai core.Module) []core.Mo
 // the embedded CRS subset fails to load), so startup fails closed
 // instead of serving degraded.
 func buildHandlers(cfg *config.Config, secret []byte, configPath string) (proxyHandler, panelHandler http.Handler, certs *certmgr.Manager, err error) {
+	return buildHandlersWithState(cfg, secret, configPath, newRuntimeState(cfg, secret, ""))
+}
+
+func buildHandlersWithState(cfg *config.Config, secret []byte, configPath string, state *runtimeState) (proxyHandler, panelHandler http.Handler, certs *certmgr.Manager, err error) {
 	preset := presetFor(cfg.Level)
-	store := events.NewMemoryStore(0)
-	challenger := challenge.New(secret, preset.difficulty)
+	store, challenger := state.events, state.challenge
 
 	// Shared module instances: verified and unverified traffic draw
 	// from the same rate-limit buckets, so solving a challenge does
@@ -262,7 +264,10 @@ func buildHandlers(cfg *config.Config, secret []byte, configPath string) (proxyH
 		return nil, nil, nil, err
 	}
 	limiter := ratelimit.New(preset.rateLimit, preset.rateWindow)
-	ai := aidefense.New(cfg.AIDefense)
+	ai, err := aidefense.NewChecked(cfg.AIDefense, state.registry)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	var aiModule core.Module
 	if ai != nil {
 		aiModule = ai
@@ -271,8 +276,10 @@ func buildHandlers(cfg *config.Config, secret []byte, configPath string) (proxyH
 	}
 	modules := assembleModules(ownRules, detect.New(), limiter, crsModule, aiModule)
 	pipe := pipeline.New(modules...).WithOptions(pipeline.WithScoreThreshold(preset.scoreThreshold))
+	exceptions := ruleExceptionsByID(cfg.RuleExceptions)
 
 	inspect := func(ctx context.Context, rc *core.RequestContext) core.Decision {
+		applyRuleExceptions(rc, exceptions)
 		if cookie := cookieFromHeaders(rc.Headers); cookie != nil &&
 			challenge.CheckCookie(secret, rc.Host, cookie) {
 			rc.Verified = true
@@ -363,13 +370,6 @@ func buildHandlers(cfg *config.Config, secret []byte, configPath string) (proxyH
 	if ruleset == "" {
 		ruleset = string(config.RulesetFiltered)
 	}
-	// Endpoint inventory only exists with the AI module; when AI is
-	// off the provider stays nil and the panel says so, instead of
-	// an empty list that looks configured.
-	var endpoints panel.EndpointProvider
-	if ai != nil {
-		endpoints = endpointAdapter{registry: ai.Registry()}
-	}
 	// Config changes persist to the file the config was loaded
 	// from. Without a path (tests, embedded use) the store stays
 	// nil and the panel is honestly read-only.
@@ -381,8 +381,10 @@ func buildHandlers(cfg *config.Config, secret []byte, configPath string) (proxyH
 		Stats: adapter, Events: adapter,
 		// Always wired (module may be nil when AI is off) so the
 		// panel shows off/running/degraded, never "not wired".
-		AI:        aiStatusAdapter{cfg: cfg.AIDefense, module: ai},
-		Endpoints: endpoints,
+		AI:            aiStatusAdapter{cfg: cfg.AIDefense, module: ai},
+		Endpoints:     endpointAdapter{registry: state.registry},
+		ImportOpenAPI: state.registry.ImportOpenAPI,
+		Models:        newPanelModels(cfg.AIDefense),
 		System: systemAdapter{
 			version:     version,
 			startedAt:   time.Now(),
@@ -621,6 +623,9 @@ func run(args []string, stdout io.Writer) error {
 	if len(args) > 0 && args[0] == "migrate" {
 		return runMigrate(args[1:], stdout)
 	}
+	if len(args) > 0 && (args[0] == "model" || args[0] == "openapi") {
+		return runProductCommand(args, stdout)
+	}
 	fs := flag.NewFlagSet("yingshield", flag.ContinueOnError)
 	fs.SetOutput(stdout)
 	configPath := fs.String("config", defaultConfigPath, "path to JSON config file")
@@ -632,6 +637,13 @@ func run(args []string, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() > 0 {
+		if fs.Arg(0) == "model" || fs.Arg(0) == "openapi" {
+			command := fs.Args()
+			if fs.NArg() >= 2 && *configPath != defaultConfigPath {
+				command = append([]string{fs.Arg(0), fs.Arg(1), "-config=" + *configPath}, command[2:]...)
+			}
+			return runProductCommand(command, stdout)
+		}
 		return fmt.Errorf("unexpected arguments: %v", fs.Args())
 	}
 	if *showVersion {
@@ -665,20 +677,23 @@ func run(args []string, stdout io.Writer) error {
 		slog.Warn("panel is bound beyond loopback over plain HTTP: the panel_token will travel unencrypted; put the panel behind TLS or an SSH tunnel, or bind it to loopback", "addr", cfg.PanelListen)
 	}
 
-	secret := []byte(cfg.ChallengeSecret)
+	dir := resolveStateDir(cfg, *configPath)
+	if dir != "" {
+		lock, err := statefile.Lock(dir)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+	}
+	secret, err := challengeSecret(cfg, dir)
+	if err != nil {
+		return err
+	}
 	if len(secret) > 0 && len(secret) < 32 {
 		slog.Warn("challenge_secret is short; use at least 32 random characters — it signs verified cookies", "length", len(secret))
 	}
-	if len(secret) == 0 {
-		buf := make([]byte, 32)
-		if _, err := rand.Read(buf); err != nil {
-			return err
-		}
-		secret = []byte(hex.EncodeToString(buf))
-		slog.Warn("challenge_secret not set; generated ephemeral secret, verified cookies reset on restart")
-	}
-
-	proxyHandler, panelHandler, certs, err := buildHandlers(cfg, secret, *configPath)
+	state := newRuntimeState(cfg, secret, dir)
+	proxyHandler, panelHandler, certs, err := buildHandlersWithState(cfg, secret, *configPath, state)
 	if err != nil {
 		return err
 	}
@@ -686,6 +701,7 @@ func run(args []string, stdout io.Writer) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	flush := keepEndpointState(ctx, state.registry)
 
 	if certs != nil {
 		// Issuance/renewal loop: immediate pass, then hourly;
@@ -695,7 +711,8 @@ func run(args []string, stdout io.Writer) error {
 	}
 
 	slog.Info("yingshield starting", "proxy_addr", cfg.Listen, "tls_addr", cfg.TLSListen, "panel_addr", cfg.PanelListen, "level", cfg.Level, "zones", len(cfg.Zones), "version", version)
-	return serveServers(ctx, stop, proxySrv, tlsSrv, panelSrv)
+	serveErr := serveServers(ctx, stop, proxySrv, tlsSrv, panelSrv)
+	return errors.Join(serveErr, flush())
 }
 
 // warnConfigPermissions flags a group/world-readable config file: it

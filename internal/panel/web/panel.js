@@ -184,6 +184,67 @@ function initPanel() {
   const csrfMeta = document.querySelector('meta[name="yingshield-csrf"]');
   const csrfToken = csrfMeta ? csrfMeta.getAttribute("content") : "";
 
+  const modelDownload = document.getElementById("model-download-btn");
+  const modelStatus = document.getElementById("model-status-btn");
+  const modelMsg = document.getElementById("model-job-msg");
+  if (modelDownload && modelStatus && modelMsg) {
+    let poll;
+    async function modelRequest(download) {
+      window.clearTimeout(poll);
+      modelDownload.disabled = modelStatus.disabled = true;
+      modelMsg.textContent = download ? "正在启动下载…" : "正在检查…";
+      try {
+        const response = await fetch(download ? "/api/model/download" : "/api/model/status", download ? {
+          method: "POST",
+          headers: { "X-YingShield-CSRF": csrfToken },
+        } : {});
+        const data = await response.json();
+        if (!response.ok || data.error) throw new Error(data.error || ("HTTP " + response.status));
+        if (data.downloading) {
+          modelMsg.textContent = "正在下载并校验模型与词表…";
+          poll = window.setTimeout(() => modelRequest(false), 2500);
+          return;
+        }
+        modelMsg.textContent = data.ready ? "模型与词表已验证；新安装的模型在重启后加载。" : "未找到完整的模型与词表。";
+      } catch (error) {
+        modelMsg.textContent = error.message;
+      }
+      modelDownload.disabled = modelStatus.disabled = false;
+    }
+    modelDownload.addEventListener("click", () => modelRequest(true));
+    modelStatus.addEventListener("click", () => modelRequest(false));
+  }
+
+  const openAPIForm = document.getElementById("openapi-import-form");
+  if (openAPIForm) {
+    openAPIForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const file = openAPIForm.elements.document.files[0];
+      const button = openAPIForm.querySelector("button");
+      const message = document.getElementById("openapi-import-msg");
+      if (!file || file.size > 16 * 1024 * 1024) {
+        message.textContent = "请选择不超过 16 MiB 的 JSON 文件。";
+        return;
+      }
+      button.disabled = true;
+      message.textContent = "导入中…";
+      try {
+        const response = await fetch("/api/endpoints/import", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-YingShield-CSRF": csrfToken },
+          body: file,
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || ("HTTP " + response.status));
+        message.textContent = "已导入 " + data.imported + " 个端点。";
+        window.setTimeout(() => window.location.reload(), 700);
+      } catch (error) {
+        message.textContent = "导入失败：" + error.message;
+        button.disabled = false;
+      }
+    });
+  }
+
   async function applyConfig(patch, msgEl, onSuccess) {
     const show = (text, isError) => {
       if (!msgEl) return;

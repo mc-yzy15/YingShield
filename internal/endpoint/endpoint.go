@@ -447,6 +447,9 @@ type Registry struct {
 
 	promoted int64
 	evicted  int64
+	stateDir string
+	flushMu  sync.Mutex
+	dirty    bool
 }
 
 // indexKey buckets endpoints by method, segment count and the first
@@ -855,6 +858,7 @@ func (r *Registry) ObserveWithStatus(rc *core.RequestContext, status int) (promo
 		}
 		e.ep.LastSeen = now
 		if e.ep.Source == SourceLearned {
+			r.dirty = true
 			if e.paramStats == nil {
 				e.paramStats = make(map[string]*paramStat)
 			}
@@ -885,6 +889,7 @@ func (r *Registry) ObserveWithStatus(rc *core.RequestContext, status int) (promo
 	}
 
 	template := NormalizePath(clean)
+	r.dirty = true
 	key := keyOf(method, template)
 	c := r.candidates[key]
 	if c == nil {

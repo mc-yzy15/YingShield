@@ -263,6 +263,7 @@ type MemoryStore struct {
 	count    int // events currently retained, <= len(buf)
 	recorded uint64
 	dropped  uint64
+	journal  *journal
 }
 
 // NewMemoryStore returns a store retaining at most capacity events.
@@ -339,6 +340,9 @@ func (s *MemoryStore) Add(e Event) {
 	s.buf[s.head] = e
 	s.head = (s.head + 1) % len(s.buf)
 	s.recorded++
+	if s.journal != nil {
+		s.journal.append(journalRecord{Event: e, Recorded: s.recorded, Dropped: s.dropped})
+	}
 	s.mu.Unlock()
 }
 

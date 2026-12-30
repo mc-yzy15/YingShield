@@ -848,6 +848,7 @@ func (h *Handler) requestContext(r *http.Request, host, zone, realClientIP strin
 		ClientIP:    clientIPOr(h, r, realClientIP),
 		Method:      r.Method,
 		Path:        path,
+		EscapedPath: r.URL.EscapedPath(),
 		Query:       r.URL.RawQuery,
 		UserAgent:   r.UserAgent(),
 		Headers:     headers,

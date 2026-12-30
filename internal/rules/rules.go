@@ -217,6 +217,9 @@ func (e *Engine) Inspect(_ context.Context, rc *core.RequestContext) core.Decisi
 		if !r.matches(path, query, ua, method, body, args, rawArgs, rc) {
 			continue
 		}
+		if rc.RuleExcepted != nil && rc.RuleExcepted(e.Name(), r.ID) {
+			continue
+		}
 		if best == nil ||
 			severity(r.Action) > severity(best.Action) ||
 			(severity(r.Action) == severity(best.Action) && r.Score > best.Score) {

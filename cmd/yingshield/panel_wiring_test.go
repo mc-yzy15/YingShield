@@ -425,7 +425,7 @@ func TestPanelProvidersWiredEndToEnd(t *testing.T) {
 // With AI off there is no registry, so the endpoint provider stays
 // unwired (configured=false) rather than an empty configured list;
 // with no config path the panel is read-only.
-func TestPanelProvidersHonestWhenOff(t *testing.T) {
+func TestPanelInventoryAvailableWhenAIOff(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.AIDefense.Enabled = false
 	cfg.Zones = []core.ZoneConfig{{
@@ -444,8 +444,8 @@ func TestPanelProvidersHonestWhenOff(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &endpoints); err != nil {
 		t.Fatal(err)
 	}
-	if endpoints.Configured {
-		t.Fatalf("endpoints claim configured with AI off: %+v", endpoints)
+	if !endpoints.Configured {
+		t.Fatalf("endpoint inventory unavailable with AI off: %+v", endpoints)
 	}
 	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/config", nil)
 	req.RemoteAddr = "127.0.0.1:1234"

@@ -19,7 +19,8 @@ package aidefense
 
 import (
 	"context"
-	"os"
+	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 	"github.com/mc-yzy15/YingShield/internal/detect"
 	"github.com/mc-yzy15/YingShield/internal/endpoint"
 	"github.com/mc-yzy15/YingShield/internal/localmodel"
+	"github.com/mc-yzy15/YingShield/internal/modeldl"
 )
 
 // Module is the pipeline module.
@@ -57,18 +59,9 @@ type Module struct {
 // endpoint when the real channel is issued.
 const cloudModelName = "yingshield-cloud-classifier"
 
-// Local model locations. config.AIDefenseConfig deliberately has
-// no model-path field (coarse Community preset), so the paths
-// follow the documented deployment convention
-// (docs/DEPLOYMENT-AI.md §3.1) with an environment override for
-// non-systemd layouts (containers, development). The override
-// only relocates YingShield's own model files; it cannot point
-// inspection at a third-party service.
 const (
-	defaultLocalModelPath = "/var/lib/yingshield/models/bert-base-uncased-webattack.onnx"
-	defaultLocalVocabPath = "/var/lib/yingshield/models/vocab.txt"
-	envLocalModelPath     = "YINGSHIELD_LOCAL_MODEL_PATH"
-	envLocalVocabPath     = "YINGSHIELD_LOCAL_MODEL_VOCAB_PATH"
+	envLocalModelPath = "YINGSHIELD_LOCAL_MODEL_PATH"
+	envLocalVocabPath = "YINGSHIELD_LOCAL_MODEL_VOCAB_PATH"
 )
 
 // localClassifier builds the local inspection provider through
@@ -76,26 +69,36 @@ const (
 // actually run (yingshield_ort build, model + vocab present,
 // shared library loadable), otherwise the labelled heuristic
 // fallback whose Name carries the degradation reason.
-func localClassifier() localmodel.Classifier {
-	modelPath := os.Getenv(envLocalModelPath)
-	if modelPath == "" {
-		modelPath = defaultLocalModelPath
+func localClassifier(cfg config.AIDefenseConfig) (localmodel.Classifier, error) {
+	if cfg.ModelTier == config.AIModelSmallLLM {
+		return localmodel.NewOrHeuristic("", localmodel.Options{}), nil
 	}
-	vocabPath := os.Getenv(envLocalVocabPath)
-	if vocabPath == "" {
-		vocabPath = defaultLocalVocabPath
+	status, err := modeldl.ClassifierStatus(cfg.LocalModelDir)
+	if err != nil {
+		return nil, fmt.Errorf("local model verification: %w", err)
 	}
-	return localmodel.NewOrHeuristic(modelPath, localmodel.Options{VocabPath: vocabPath, Labels: localmodel.DefaultLabels})
+	if !status.Ready {
+		return localmodel.NewOrHeuristic("", localmodel.Options{}), nil
+	}
+	return localmodel.NewOrHeuristic(status.ModelPath, localmodel.Options{VocabPath: status.VocabPath, Labels: localmodel.DefaultLabels}), nil
 }
 
 // New builds the module from config. Returns nil when disabled.
 func New(cfg config.AIDefenseConfig) *Module {
+	module, err := NewChecked(cfg, endpoint.NewRegistry(endpoint.DefaultConfig()))
+	if err != nil {
+		slog.Error("cannot initialize AI defense", "error", err)
+	}
+	return module
+}
+
+func NewChecked(cfg config.AIDefenseConfig, registry *endpoint.Registry) (*Module, error) {
 	if !cfg.Enabled || cfg.Mode == config.AIModeOff {
-		return nil
+		return nil, nil
 	}
 	m := &Module{
 		cfg:      cfg,
-		registry: endpoint.NewRegistry(endpoint.DefaultConfig()),
+		registry: registry,
 		tracker:  detect.NewPentestTracker(detect.PentestConfig{}),
 		pentest:  newPentestState(),
 		now:      time.Now,
@@ -111,7 +114,10 @@ func New(cfg config.AIDefenseConfig) *Module {
 			// Degraded, and labelled as such in every surface
 			// (ProviderName, aicheck stats, panel): cloud was
 			// configured but is not what serves inspections.
-			local := localClassifier()
+			local, err := localClassifier(cfg)
+			if err != nil {
+				return nil, err
+			}
 			// aicheck truncates provider names to 64 runes in
 			// stats, so the adapter name is a short label with
 			// both markers up front; ProviderName keeps the
@@ -128,7 +134,10 @@ func New(cfg config.AIDefenseConfig) *Module {
 			m.provider = "cloud (Yingguang-provided)"
 		}
 	default:
-		local := localClassifier()
+		local, err := localClassifier(cfg)
+		if err != nil {
+			return nil, err
+		}
 		provider = &localAdapter{p: local}
 		m.provider = local.Name()
 	}
@@ -137,9 +146,20 @@ func New(cfg config.AIDefenseConfig) *Module {
 		Trigger: func(rc *core.RequestContext) (bool, []string) {
 			return true, nil // trigger decision made in Inspect
 		},
-		FailMode: aicheck.FailChallenge,
+		FailMode:          aicheck.FailChallenge,
+		MaxCallsPerMinute: callsPerMinute(cfg),
 	})
-	return m
+	return m, nil
+}
+
+func callsPerMinute(cfg config.AIDefenseConfig) int {
+	if cfg.Mode == config.AIModeCloud {
+		return cfg.CloudCallsPerMinute
+	}
+	if cfg.LocalCallsPerMinute == 0 {
+		return -1
+	}
+	return cfg.LocalCallsPerMinute
 }
 
 func (m *Module) Name() string { return "aidefense" }

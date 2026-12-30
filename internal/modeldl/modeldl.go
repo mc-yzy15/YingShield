@@ -396,6 +396,13 @@ func Verify(path string, spec ModelSpec) error {
 	if err := spec.validate(); err != nil {
 		return err
 	}
+	initial, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("modeldl: stat %s: %w", path, err)
+	}
+	if !initial.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s is not a regular file", ErrInvalidSpec, path)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("modeldl: open %s: %w", path, err)

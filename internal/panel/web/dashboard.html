@@ -291,6 +291,15 @@
 <p class="page-desc">防 AI 自动化探测、扫描与渗透：静态资源默认放行，已知 API 端点放行；未知 API 形或形态怪异的请求、规则未命中的注入变体，升级 AI 检查后再放行、挑战或拦截。AI 结论只加分、触发挑战或高置信拦截，永不单独放行。</p></div>
 {{if not .AI.Configured}}<p class="warn-note">AI 防御状态未接线：面板未收到 AI 状态（未启用或未接入），下方零值不能据此判断 AI 防御正在运行。</p>{{end}}
 {{if eq .AI.Mode "cloud"}}<p class="warn-note">云端模式：被检请求的摘要将离开本机，发送至瀛光 AI 提供的云端模型，并按次计费。</p>{{end}}
+{{if .ModelManagement}}
+<div class="card">
+  <div class="card-head"><h2>本地模型管理</h2></div>
+  <p class="note">固定版本分类器与词表共约 181 MB，推理内存约 320 MB、限 1 核。下载校验通过后一起安装；重启并使用支持 ONNX 的本地模式后生效。</p>
+  <button type="button" id="model-status-btn">检查文件</button>
+  <button type="button" id="model-download-btn">下载模型与词表</button>
+  <p id="model-job-msg" role="status"></p>
+</div>
+{{end}}
 <div class="card">
   <div class="card-head"><h2>运行状态</h2></div>
   <dl class="kv-list">
@@ -356,9 +365,20 @@
 <section class="page" id="page-endpoints">
 <div class="page-head"><h1>端点清单</h1>
 <p class="page-desc">API 端点资产清单：已知端点（OpenAPI 导入或流量学习晋升）按清单放行并做形态校验；影子端点是流量中发现、尚未确认的 API 形路径（shadow API）；不在清单内的未知 API 按<a href="#ai" data-page-link="ai">未知 API 策略</a>处置，默认人机验证挑战。</p></div>
+{{if .OpenAPIImport}}
 <div class="card">
-  <div class="card-head"><h2>已知端点</h2><span class="card-note">{{.AI.EndpointCount}} 个</span></div>
-{{if not .Endpoints.Configured}}<p class="empty">端点清单未接线。AI 防御启用并接线后，这里会列出已知端点与影子端点。</p>
+  <div class="card-head"><h2>导入 OpenAPI</h2></div>
+  <p class="note">接受 OpenAPI 3.x JSON，最大 16 MiB。同方法、同路径的定义会替换。</p>
+  <form id="openapi-import-form">
+    <label>选择 JSON 文件 <input type="file" name="document" accept=".json,application/json" required></label>
+    <button type="submit">导入</button>
+  </form>
+  <p id="openapi-import-msg" role="status"></p>
+</div>
+{{end}}
+<div class="card">
+  <div class="card-head"><h2>已知端点</h2><span class="card-note">{{len .Endpoints.Endpoints}} 个</span></div>
+{{if not .Endpoints.Configured}}<p class="empty">端点清单未接线。</p>
 {{else if .Endpoints.Endpoints}}
 <div class="table-wrap"><table>
 <thead><tr><th>方法</th><th>路径</th><th>来源</th><th class="r">观测次数</th><th>最近见到 (UTC)</th></tr></thead>

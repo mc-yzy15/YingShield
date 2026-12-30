@@ -73,6 +73,8 @@ const (
 
 // Config is the Community Edition configuration file format (JSON).
 type Config struct {
+	StateDir       string          `json:"state_dir,omitempty"`
+	RuleExceptions []RuleException `json:"rule_exceptions,omitempty"`
 	// Listen is the proxy listen address, e.g. ":8080".
 	Listen string `json:"listen"`
 	// PanelListen is the management panel listen address. It defaults
@@ -375,6 +377,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("config: nil config")
 	}
 	c.normalize()
+	if err := validateRuleExceptions(c.RuleExceptions); err != nil {
+		return err
+	}
 	if err := c.AIDefense.Validate(); err != nil {
 		return err
 	}

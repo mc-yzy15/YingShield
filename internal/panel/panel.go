@@ -37,11 +37,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"html/template"
+	"io"
 	"net"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -158,7 +160,9 @@ type Deps struct {
 	Geo GeoProvider
 	// Endpoints supplies the API endpoint inventory; nil is
 	// shown as not wired.
-	Endpoints EndpointProvider
+	Endpoints     EndpointProvider
+	ImportOpenAPI func(io.Reader) (int, error)
+	Models        ModelManager
 	// System supplies runtime/module status; nil is shown as
 	// not wired.
 	System SystemProvider
@@ -194,7 +198,8 @@ type Deps struct {
 }
 
 type handler struct {
-	deps Deps
+	importMu sync.Mutex
+	deps     Deps
 	// csrfToken guards the one state-changing route
 	// (POST /api/config). It is random per process, embedded in
 	// the dashboard, and required as a header, so a cross-site
@@ -231,6 +236,9 @@ func New(deps Deps) http.Handler {
 	mux.HandleFunc("GET /api/config", h.apiConfig)
 	mux.HandleFunc("POST /api/config", h.apiConfigApply)
 	mux.HandleFunc("GET /api/endpoints", h.apiEndpoints)
+	mux.HandleFunc("POST /api/endpoints/import", h.apiOpenAPIImport)
+	mux.HandleFunc("GET /api/model/status", h.apiModelStatus)
+	mux.HandleFunc("POST /api/model/download", h.apiModelDownload)
 	mux.HandleFunc("GET /api/certificates", h.apiCertificates)
 	mux.HandleFunc("POST /api/certificates/obtain", h.apiCertificateObtain)
 	mux.HandleFunc("POST /api/migrate/nginx/preview", h.apiMigrateNginxPreview)
@@ -805,7 +813,9 @@ type pageData struct {
 	CertCoverage []certCoverageRow
 	// CSRFToken guards POST /api/config; embedded only in the
 	// dashboard, never in JSON responses.
-	CSRFToken string
+	CSRFToken       string
+	ModelManagement bool
+	OpenAPIImport   bool
 	// SampleData marks preview renders with sample data so they
 	// can never be mistaken for live traffic. Always false in
 	// production rendering.
@@ -834,23 +844,25 @@ func (h *handler) data() pageData {
 	cfg := h.configSnapshot()
 	certs := h.certificateSnapshot()
 	return pageData{
-		Zone:         cleanField(h.deps.Zone, 255),
-		Level:        cleanField(string(h.deps.Level), 32),
-		Version:      cleanField(h.deps.Version, 64),
-		Stats:        h.stats(),
-		AI:           h.aiStatus(),
-		Events:       recent,
-		Attacks:      attacks,
-		Logs:         logs,
-		Credits:      credits,
-		Overview:     h.overview(sample),
-		Geo:          h.geoSnapshot(),
-		Endpoints:    h.endpointSnapshot(),
-		System:       h.systemStatus(),
-		Config:       cfg,
-		Certificates: certs,
-		CertCoverage: certCoverage(cfg.Sites, certs),
-		CSRFToken:    h.csrfToken,
+		Zone:            cleanField(h.deps.Zone, 255),
+		Level:           cleanField(string(h.deps.Level), 32),
+		Version:         cleanField(h.deps.Version, 64),
+		Stats:           h.stats(),
+		AI:              h.aiStatus(),
+		Events:          recent,
+		Attacks:         attacks,
+		Logs:            logs,
+		Credits:         credits,
+		Overview:        h.overview(sample),
+		Geo:             h.geoSnapshot(),
+		Endpoints:       h.endpointSnapshot(),
+		System:          h.systemStatus(),
+		Config:          cfg,
+		Certificates:    certs,
+		CertCoverage:    certCoverage(cfg.Sites, certs),
+		CSRFToken:       h.csrfToken,
+		ModelManagement: h.deps.Models != nil,
+		OpenAPIImport:   h.deps.ImportOpenAPI != nil,
 	}
 }
 
