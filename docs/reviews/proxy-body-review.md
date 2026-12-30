@@ -1,5 +1,8 @@
 # Proxy Body 读取审查
 
+> **2026-12-30 审查快照。** 保留当时结论与行号，不是当前待办清单；
+> 当前状态见 [加固台账](../HARDENING.md)。
+
 - 范围:`internal/proxy/proxy.go` 的 `populateBody` 一带(`ServeHTTP` L167–222、`populateBody` L367–391、`restoredBody` L393–399、`isUpgradeRequest` L404–416、`idleDeadlineReader` L567–579),并核对了 `internal/core/core.go`、`internal/config/config.go`、`cmd/yingshield/main.go` 及消费 `rc.Body` 的模块。
 - 方法:静态审查 + Go 标准库源码核对语义(`net/http` server / httputil ReverseProxy / Request.Clone)。未改代码。
 - 结论先行:正常路径的逐字节恢复是对的(前缀含探针字节回放 + 余量流式),前缀读失败 fail-closed 也是对的;但存在一个可直接绕过 body 检查的入口(伪造 Upgrade 头)、一个 slowloris 形态的资源耗尽面(只有 idle 超时、没有总量/总时长/并发上限,且读 body 在限速判定之前),以及若干流式/长尾语义问题(trailer 丢失、交互式上传死锁、Expect: 100-continue 被提前触发)。

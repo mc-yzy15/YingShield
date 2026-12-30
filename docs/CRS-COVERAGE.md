@@ -1,5 +1,8 @@
 # OWASP CRS 覆盖面与社区版筛选建议
 
+> 本文筛选建议是调研快照；实际 149 条收录与排除以
+> [CRS 导入报告](CRS-IMPORT-REPORT.md) 为准。
+
 日期：2026-12-30。本文调研 OWASP Core Rule Set（CRS）4.x 的
 规则家族结构、偏执等级（Paranoia Level, PL）分布与误报热点，
 为瀛盾社区版默认规则集的筛选提供依据。**不复制任何 CRS 规则

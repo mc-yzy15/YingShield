@@ -9,19 +9,12 @@
 
 ## 1. 从源码构建安装
 
-**社区版不提供预编译二进制。** 社区版只分发源码：下载源码、
-自行编译、自行安装产物。（商业版为固定架构预编译单包，单个
-系统包，架构/格式细节尚未定案，不在本文范围。）需要与
-`go.mod` 匹配的 Go 工具链（当前为 Go 1.27，如有变动以
-`go.mod` 为准）。默认构建只用标准库，无第三方依赖。
-
-分支模型：**主线分支**承载大版本与 hotfix（直接并入），正常
-部署从主线取源码；**开发分支**承载 beta / 测试版，试用时
-检出其源码同样自行编译，不要当唯一防线。
-
-CI 在每次 push/PR 时构建并验证源码（gofmt、vet、测试、race
-检测与编译检查）。如有 release 产物，它是主线 release 的
-编译产物；其具体形式与提供方式尚未定案，本文不作承诺。
+**当前没有正式版本或预编译的程序/镜像。** 从 `master` 获取源码
+并自行构建；它是尚未发布的开发主线，`dev` 计划中、尚未建立。
+Go 版本以 `go.mod` 为准。默认构建不需要 cgo 或 ONNX Runtime，
+但并非只用标准库：ACME 使用 `golang.org/x/crypto`，其传递依赖
+也由 `go.mod` 管理。ONNX Runtime 与 cgo 仅用于可选 AI 构建，
+见 [AI 部署指南](DEPLOYMENT-AI.md)。CI 检查格式、构建、vet、测试和 race。
 
 ```sh
 git clone https://github.com/mc-yzy15/YingShield.git
@@ -69,6 +62,19 @@ docker build -t yingshield:local .
 | `listen` | string | `:8080` | 数据面（反向代理）监听地址，格式 `host:port`，host 可省略表示监听所有接口 |
 | `panel_listen` | string | `127.0.0.1:8081` | 管理面板监听地址，必须与 `listen` 不同 |
 | `level` | string | `medium` | 保护等级预设：`low` / `medium` / `high` / `under_attack` |
+| `ruleset` | string | `filtered` | `filtered`（原创规则 + CRS）或 `off` |
+| `body_inspect_limit_kb` | int | `64` | 请求体检查前缀上限，最大 1024 KiB |
+| `strict_body_inspection` | bool | `false` | 拒绝无法完整检查的请求体（413/415），而不是计分并进入正常裁决 |
+| `panel_token` | string | 空 | 面板鉴权令牌；至少 16 个字符，无首尾空白；非回环监听必填（见 §4） |
+| `trust_proxy` | bool | `false` | 启用全局 `X-Forwarded-For` 信任，见 §3.3 |
+| `trusted_proxy_hops` | int | 启用时 `1` | 可信代理追加的跳数，1–10；`0` 表示使用默认值 |
+| `trusted_proxy_cidrs` | string[] | 空 | 限制有权提供转发头的直连代理 IP 网段（IPv4/IPv6）；建议必填 |
+| `ai_defense` | object | 本地 classifier | `enabled`、`mode`、`model_tier`、`endpoint_discovery`、`unknown_api_policy`、`cloud_api_key`，见 [AI 配置表](DEPLOYMENT-AI.md#2-配置形态) |
+| `tls.disable_hsts` | bool | `false` | 禁用 HSTS 注入 |
+| `tls.hsts_max_age_seconds` | int | `31536000` | HSTS 缓存秒数；`0` 使用默认值 |
+| `tls.hsts_include_subdomains` | bool | `true` | 是否包含 `includeSubDomains` |
+| `tls.allow_self_signed` | bool | `false` | 显式允许上游自签证书；并非提供自签服务端证书的入口 |
+| `tls.allow_self_signed_ack` | string | 空 | 放行自签证书时必须精确填写 `I understand self-signed certificates are insecure` |
 | `zones` | array | 无 | 最多 1 个 zone，见下 |
 | `challenge_secret` | string | 空 | 人机验证 cookie 的签名密钥；设置时至少 16 个字符 |
 | `tls_listen` | string | 空 | HTTPS 监听地址，证书由 ACME 管理；设置时必须同时启用 `acme` |
@@ -92,7 +98,19 @@ docker build -t yingshield:local .
 | `zone` | 注册域名（如 `example.com`、`example.com.cn`）；裸 IP 也可以，会占用唯一的 zone 名额；不允许通配符 |
 | `sites[]` | 该 zone 下受保护的主机名列表，全部 zone 合计最多 10 个 |
 | `sites[].host` | 裸主机名（不带协议、端口、路径），必须是 zone 本身或其子域名；不允许通配符，重复主机名报错 |
-| `sites[].upstream` | 源站地址，必须是带 host 的 `http://` 或 `https://` URL；不允许内嵌凭据、query 或 fragment |
+| `sites[].upstream` | 单个源站；带 host 的 `http://` 或 `https://` URL，禁止凭据、query 或 fragment |
+| `sites[].upstreams[]` | 源站池；`url`、`weight`、`backup`、`max_fails`、`fail_timeout_seconds`、`slow_start_seconds`、`max_conns` |
+| `sites[].locations[]` | 路径路由；`path`、`modifier`、`upstream`、`upstreams` 及可覆盖的代理选项 |
+| 站点路由与文件 | `upstream_lb`、`upstream_hash_key`、`root`、`index`、`autoindex`、`autoindex_format`、`autoindex_localtime`、`try_files`、`return`、`rewrites`、`error_pages` |
+| 代理与连接 | `proxy`（含转发、重试、TLS 与缓存）、`proxy_set_headers`、`proxy_timeouts`、`client_max_body_bytes`、`client_header_timeout_seconds`、`client_body_timeout_seconds`、`client_header_buffer_bytes`、`client_body_buffer_bytes`、`keepalive_timeout_seconds`、`keepalive_requests` |
+| 响应与内容 | `add_headers`、`add_trailers`、`gzip`、`expires`、`etag`、`charset`、`charset_types`、`types`、`default_type` |
+| 访问控制与限额 | `access_rules`、`auth_basic`、`satisfy`、`limit_req`、`limit_conn`、`real_ip_header`、`set_real_ip_from`、`real_ip_recursive` |
+| 日志、协议与兼容选项 | `access_log`、`log_format`、`error_log`、`server_tokens`、`underscores_in_headers`、`ssl_protocols`、`ssl_ciphers`、`http2`、`sendfile`、`tcp_nopush`、`tcp_nodelay`、`open_file_cache`、`absolute_redirect`、`port_in_redirect`、`merge_slashes` |
+
+站点及 location 的嵌套字段以 `internal/core/core.go` 的 `Site`、
+`Location`、`SiteOptions`、`ProxyOptions` 等 JSON 标签为准。
+字段存在不代表 nginx 指令完全等价；迁移前对照
+[指令支持矩阵](NGINX-MIGRATION.md)，检查预览中的替代方案和不支持项。
 
 主机名和 zone 会在加载时统一转小写。
 
@@ -162,48 +180,55 @@ cookie 在重启后全部失效，用户会被重新挑战。
 - 源站是 HTTPS 时 `upstream` 可以写 `https://`，YingShield 会
   正常校验证书。
 
-### 3.3 ⚠ 客户端 IP 与 trust-proxy（当前版本的重要限制）
+### 3.3 可信代理与真实客户端 IP
 
-代理层代码里有 `WithTrustProxy` 选项（信任 `X-Forwarded-For`
-取真实客户端 IP），但**当前二进制没有把它接出来：配置文件里
-没有对应开关，启动时也没有启用**。实际行为是：
+全局默认 `trust_proxy: false`，使用连接对端 IP，不信任
+`X-Forwarded-For`。位于 CDN 或反向代理后时，按真实拓扑配置：
 
-- 客户端 IP 一律取 TCP 连接的对端地址；
-- 入站的 `Forwarded` / `X-Forwarded-For` / `X-Forwarded-Host` /
-  `X-Forwarded-Proto` 头会被剥离，防止伪造链传到源站。
+```json
+{
+  "trust_proxy": true,
+  "trusted_proxy_hops": 1,
+  "trusted_proxy_cidrs": ["127.0.0.1/32", "::1/128"]
+}
+```
 
-后果：套在 nginx/CDN 后面时，YingShield 看到的「客户端 IP」
-全是 nginx/CDN 节点的 IP。按 IP 的限流和行为链评分会把所有
-访客聚合成少数几个 IP：限流更容易误伤，行为链信号被稀释。
-部署前请知悉这一限制；在 trust-proxy 配置开关落地之前，
-需要精确到访客 IP 的场景请谨慎评估，或让 YingShield 尽量
-靠近流量入口（例如由它直接接收来自可信前置层的连接并接受
-上述聚合效应）。
+上例只适用于同机回环代理；替换为实际直连代理的网段。可信前置层
+应清理外部提供的转发链并按约定追加地址，跳数须与实际追加层数
+一致。程序从右侧可信段取客户端地址；对端不在白名单、可信段
+不足或无效时回退到直连对端 IP。没有 CIDR 时启动会警告，任何
+能直连数据面的人都可能影响 IP 归属；不要以此替代防火墙。
+迁移配置中的站点级 `real_ip_header` / `set_real_ip_from` 是另一条
+路径；成功解析时优先于全局配置，需单独复核信任范围。
 
-反过来也不要为了拿真实 IP 就把 YingShield 直接暴露公网并
-指望它信任转发头——当前版本不信任，这是刻意的安全默认：
-能直连 YingShield 的客户端伪造 `X-Forwarded-For` 就能逃逸
-IP 规则和限流。
+## 4. 管理面板鉴权与路由
 
-## 4. 管理面板暴露警告
+非回环 `panel_listen` 无 `panel_token` 会拒绝启动。设置令牌后，
+除 `/healthz` 外均须发送 `Authorization: Bearer <token>` 或
+`X-YingShield-Panel-Token`。未设令牌时仅接受回环连接及允许的
+Host；不能靠改 Host 头获得远程访问。面板自身只提供 HTTP，
+非回环监听会警告令牌明文传输。保留默认 `127.0.0.1:8081`，
+通过 `ssh -L 8081:127.0.0.1:8081 <server>` 访问，或用受限的 HTTPS
+管理代理/VPN；经代理访问也应设置令牌，不直接向公网开放面板。
 
-面板（`panel_listen`）的鉴权是可选的 `panel_token` 令牌
-（`Authorization: Bearer <token>` 或
-`X-YingShield-Panel-Token`，`/healthz` 除外）。**未设置
-`panel_token` 时没有任何登录鉴权**，任何能连上该端口的人都能
-看到统计、最近事件（IP、路径、裁决原因）和致谢页。因此：
+| 方法与路径 | 用途 |
+| --- | --- |
+| `GET /` | 仪表盘：统计、事件、AI、端点、Geo、证书及配置视图 |
+| `GET /api/stats` | 统计、AI 状态及 Geo 数据 |
+| `GET /api/events?limit=N` | 最近事件 |
+| `GET /api/config` | 脱敏配置视图 |
+| `POST /api/config` | 粗粒度配置编辑（面板附 CSRF 令牌），原子落盘，需重启生效 |
+| `GET /api/endpoints` | 学习到的端点清单 |
+| `GET /api/certificates` | ACME 证书状态 |
+| `POST /api/certificates/obtain` | 为已配置主机名申请证书，需要启用 ACME |
+| `POST /api/migrate/nginx/preview` | nginx 配置迁移预览，不写配置 |
+| `GET /credits` | 开源致谢 |
+| `GET /static/panel.css`、`GET /static/panel.js`、`GET /static/vendor/<name>` | 内嵌面板资源 |
+| `GET /healthz` | 面板存活探针，无需令牌 |
 
-- 保持默认的 `127.0.0.1:8081` 回环绑定，通过 SSH 隧道访问：
-  `ssh -L 8081:127.0.0.1:8081 <server>`，然后打开
-  `http://127.0.0.1:8081/`。
-- 把 `panel_listen` 改到非回环地址前必须设置 `panel_token`；
-  即便设了令牌，也不要直接暴露公网——放在带鉴权的反向代理或
-  VPN/内网之后，并用防火墙限制来源。面板前端按 Apple HIG
-  （Apple Design）设计，为独立文件（`internal/panel/web/` 的
-  HTML/CSS/JS，经 `go:embed` 嵌入你自行编译的产物）。
-- 面板路由：`/` 仪表盘、`/api/stats` 统计 JSON、
-  `/api/events?limit=N` 事件 JSON、`/credits` 开源致谢、
-  `/healthz` 健康检查。
+使用下文 systemd 示例时，配置路径是只读的，面板不能落盘编辑；
+如需启用写入，仅给服务账户专用配置目录的写权限（原子替换需要
+目录可写），并保留最小文件权限，不要放宽整个 `/etc` 的写权限。
 
 ## 5. systemd 部署示例
 
@@ -245,14 +270,14 @@ sudo systemctl enable --now yingshield
 注意：`listen` 若要绑 80/443 等特权端口，非 root 用户需要
 `AmbientCapabilities=CAP_NET_BIND_SERVICE`，或改用高端口加
 前置 nginx 转发（更推荐，见 3.2）。程序收到 SIGINT/SIGTERM
-会优雅关闭两个监听（10 秒超时），systemd 默认的 SIGTERM
+会优雅关闭所有已启动的监听（10 秒超时），systemd 默认的 SIGTERM
 停机方式与之匹配。
 
 ## 6. 日志与可观测性
 
 - 进程日志走标准错误（`log/slog` 默认文本格式），只记录
   启动、监听地址、警告（如未设 `challenge_secret`、无配置文件）
-  和停机，**不逐请求打日志**。systemd 部署时用
+  和停机；默认不逐请求打日志，可单独配置站点 `access_log`。systemd 部署时用
   `journalctl -u yingshield` 查看。
 - 请求级事件保存在**内存环形缓冲**中（最近 10000 条），
   通过面板 `/api/events` 和仪表盘查看；进程重启后事件清空，

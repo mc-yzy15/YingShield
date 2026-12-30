@@ -1,5 +1,9 @@
 # YingShield Community Edition 开发计划
 
+> 历史快照（2026-12-30）：这份启动分工已被 [路线图](../ROADMAP.md)
+> 和 [加固台账](HARDENING.md) 取代；贡献流程见
+> [CONTRIBUTING.md](../CONTRIBUTING.md)。
+
 定位：防御 AI 自动化探测、扫描与攻击资产（含 0day），
 AI API 滥用只是一个场景。Go 单二进制自部署，AGPL-3.0。
 

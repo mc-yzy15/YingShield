@@ -35,14 +35,13 @@ seq 64, ~126 ms at seq 190, ~319 MB peak process RSS including
 the runtime. Sample verdicts (benign/sqli/xss/cmdi/path_traversal)
 all correct through both Python ORT and the Go engine
 (`TestORTRealInference` with the real model: sqli p=1.000).
-Remaining gap: the artifact is not hosted at a public URL yet, so
-model download stays fail-closed; operators place the artifact +
-vocab.txt manually (hash-verified against the pin).
+The pinned model and vocabulary URLs point to the GitHub `model` release.
+The downloader has no application entry point, so operators verify and
+install both files manually. Application startup does not recheck hashes.
 
 ## Build / run (opt-in)
 
 ```sh
-go get github.com/yalue/onnxruntime_go@v1.38.1   # one-time, adds the require to go.mod
 CGO_ENABLED=1 go build -tags yingshield_ort ./...
 ```
 
@@ -153,16 +152,15 @@ preserved (credits page + shipped notices).
   the sum of the non-benign softmax probabilities, with the most
   probable attack class as the category; binary label sets keep
   the malicious/last-label rule (see `attackProbability`).
-- Release packaging: ORT-enabled builds ship `libonnxruntime`
-  beside the binary with MIT license + `ThirdPartyNotices.txt` +
-  attribution entry; model + `vocab.txt` are downloaded on
-  operator opt-in with checksum verification, never silently.
+- Packaging guidance: distribute any `libonnxruntime` shared library
+  with its MIT license, `ThirdPartyNotices.txt` and attribution.
+  Operators install the model and `vocab.txt` separately today.
 - Still to do before product claims: benchmark on a 1-core-capped
   container — BERT-base seq 128/256 latency and RSS, fp32 vs
   int8 — on the real checkpoint; re-evaluate hugot's pure-Go
   backend with the same harness if a static binary with real
-  inference becomes mandatory. All latency/memory numbers in
-  product docs must be labelled estimates until then.
+  inference becomes mandatory. Shared-VM measurements are not target
+  hardware or production latency guarantees.
 
 ## Model licensing notes
 

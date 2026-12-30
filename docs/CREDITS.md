@@ -106,25 +106,21 @@ page.
   `internal/localmodel/engine_ort.go`，位于 opt-in build tag
   `yingshield_ort` 之后，按 onnxruntime_go v1.38.1 与
   ONNX Runtime 1.31.0 头文件核实（见
-  `internal/localmodel/ENGINE.md`）。它不在 `go.mod` 中，
-  默认 `CGO_ENABLED=0` 构建不含其任何代码；opt-in 的构建者
-  显式添加 require。标签构建需要 cgo 与版本匹配的
+  `internal/localmodel/ENGINE.md`）。绑定版本已在 `go.mod` 钉版，
+  默认 `CGO_ENABLED=0` 构建不含其代码。标签构建需要 cgo 与版本匹配的
   `libonnxruntime` 共享库随二进制分发，并附其 MIT 许可证
   全文与 ONNX Runtime 的 `ThirdPartyNotices.txt`；共享库
-  永不内嵌、永不静默下载。在可运行模型产物钉版（见下）
-  之前，默认构建如实报告引擎不可用并走兜底。纯 Go 备选
+  永不内嵌、永不静默下载。默认构建如实报告引擎不可用并走
+  启发式兜底。纯 Go 备选
   knights-analytics/hugot + GoMLX（均 Apache-2.0）同为
   候选，均未整合。
 
-## 候选（未整合、未启用）/ Candidates (not integrated, not enabled)
+## 模型与候选 / Models and candidates
 
-以下模型条目仅为致谢与许可证登记的预先记录：**均未整合、未
-vendor、未随 Docker 镜像分发、默认不下载**（本地模型路径
-当前跑的是明确标注的启发式兜底）。列在这里不代表已在使用；
-每条都写明启用条件，满足并真正启用后才移入上文「已使用」
-并随附钉版产物与许可证全文。
+默认分类器可在可选构建中手动安装使用；小 LLM 仍是未集成候选。
+模型文件不内嵌、不随默认镜像分发、不会自动下载。
 
-### 本地模型候选：xxhama/bert-base-uncased-webattack
+### 默认本地分类器（可选构建）：xxhama/bert-base-uncased-webattack
 
 - 作者 / 组织：xxhama（Hugging Face）
 - 仓库：https://huggingface.co/xxhama/bert-base-uncased-webattack
@@ -134,7 +130,7 @@ vendor、未随 Docker 镜像分发、默认不下载**（本地模型路径
   Apache-2.0 全文与归属声明；模型卡所列训练数据来源
   （ODC-By、CC-BY-4.0、Apache-2.0、MIT 条款）亦须在分发
   前在此登记致谢。
-- 候选角色：默认本地分类器——BERT 级（约 1.1 亿参数）序列
+- 角色：默认本地分类器——BERT 级（约 1.1 亿参数）序列
   分类，同步、CPU、单核预算内检查被规则层升级的请求，
   经由钉版上游权重导出的 ONNX 运行（上游不发布 ONNX
   文件）。
@@ -145,10 +141,10 @@ vendor、未随 Docker 镜像分发、默认不下载**（本地模型路径
   仅 FP32 `model.safetensors`）。2026-12-31 已自导出
   ONNX 并 INT8 量化，工件已钉版（181,454,871 字节，
   SHA256 0f46ae7f…b8fa04，见 `internal/modeldl`），Go
-  引擎实测跑通。工件已发布于 GitHub release（tag `model`），下载验哈希、
-  不匹配 fail-closed；永不内嵌
-  二进制/镜像、永不静默拉取。资源数字已实测（2026-12-31）：INT8 ONNX 工件
-  181,454,871 字节、内存约 320 MB、单核 seq64 约 40 ms。非商业许可证模型一律排除。
+  引擎实测跑通。工件托管 URL 指向 GitHub release（tag `model`）；
+  自动下载未接主程序，运营者须手动校验并安装模型和词表。
+  共享 VM 实测：工件 181,454,871 字节、峰值进程 RSS 约 320 MB
+  （含 Python/ORT）、单推理线程 seq64 约 40 ms。
 
 ### 本地模型候选：Qwen2.5-0.5B-Instruct（GGUF）
 

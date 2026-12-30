@@ -1,5 +1,8 @@
 # Config 面审查（internal/config）
 
+> **2026-12-30 审查快照。** 保留当时结论与行号，不是当前待办清单；
+> 当前状态见 [加固台账](../HARDENING.md)。
+
 审查日期：2026-12-30。范围：`internal/config/config.go`、`internal/config/ai.go`
 （审查时为未跟踪的在途文件）、其在 `cmd/yingshield/main.go` 与
 `internal/panel/panel.go` 的消费点、README / `docs/DEPLOYMENT.md` /

@@ -1,5 +1,8 @@
 # Zone 与社区限制审查
 
+> **2026-12-30 审查快照。** 保留当时结论与行号，不是当前待办清单；
+> 当前状态见 [加固台账](../HARDENING.md)。
+
 - 日期：2026-12-30
 - 基线：`6a7e9e6`（审查时工作区另有并行未提交文件，未纳入；`internal/zone/`、`internal/config/config.go` 与基线一致）
 - 范围：`internal/zone/zone.go`、`internal/config/config.go` 的社区版限制（1 zone / 10 主机名、公共后缀判定、纯 IP 占名额、通配符拒绝、超限只拒新增不停存量），及大小写 / 尾点 / IDN / punycode 绕过手法；连带核对了实际消费方 `internal/proxy/proxy.go`、`cmd/yingshield/main.go`、`internal/plugin/license.go`。

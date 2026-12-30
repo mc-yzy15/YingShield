@@ -24,17 +24,16 @@ real-traffic validation below.
   vulnerabilities, by watching the behavior chain — not only by
   matching static rules. AI API abuse is one scenario, not the
   main purpose.
-- **Safe defaults for any website.** The default ruleset is a
-  filtered, high-confidence subset, so installing YingShield with
-  default settings protects a site without breaking it.
+- **Conservative defaults.** The default ruleset uses a filtered,
+  high-confidence subset. Check for false positives before deployment.
 - **Honest degradation.** When a component is unavailable (for
   example the local model), YingShield says so in its output and
   falls back to rules and heuristics. Heuristic output is never
   presented as model output, and estimates are labelled as
   estimates until measured.
 - **Self-hosted and source-only.** You download the source,
-  compile it yourself, and run a single binary; request data does
-  not leave your server. No prebuilt binaries and no official
+  compile it yourself, and run a single binary. The default local
+  inspection path does not send requests off-host; online Geo is opt-in. No prebuilt binaries and no official
   prebuilt image are provided.
 - **No telemetry.** Updates, when they exist, are pull-based and
   carry no site or traffic information.
@@ -51,31 +50,38 @@ production-ready yet**.
   and scope limits (1 zone, up to 10 hostnames; over-limit
   creations are rejected individually with a warning and existing
   protection is never dropped because of a limit).
-- ✅ **OWASP CRS 4.32.0 filtered subset** — **124 rules** wired in
+- ✅ **OWASP CRS 4.32.0 filtered subset** — **149 rules** wired in
   alongside the original base ruleset (sensitive files, path
   traversal, scanner user-agents, etc.), plus request-body
   inspection (body prefix, 64 KiB default / 1 MiB max, restored in
   full for the upstream). On a small in-house corpus (63 attack +
-  62 benign requests): 42/63 blocked directly (66.7%), 17 more
-  score-only, 4 missed, 0/62 benign false positives. That sample
+  62 benign requests): 51/63 blocked directly (81.0%), 10 more
+  score-only, 2 missed, 0/62 benign false positives. That sample
   is small and not representative of real traffic. See
   [docs/CRS-COVERAGE.md](docs/CRS-COVERAGE.md).
-- ✅ **AI defense wiring** — API endpoint inventory (OpenAPI import
-  plus endpoints learned from real traffic, including undocumented
-  shadow APIs), request classification (static assets pass by
-  default; known APIs are checked against the inventory and the
-  rules; unknown, API-shaped, or otherwise weird requests
-  escalate), and the AI inspection module (budget, verdict cache,
-  fail modes) in the pipeline. The local inference engine sits
-  behind the opt-in build tag `yingshield_ort` (ONNX Runtime via
-  cgo); the default build has no cgo/ONNX dependency and local
-  mode runs a clearly labelled heuristic fallback. See
-  [docs/AI-DEFENSE.md](docs/AI-DEFENSE.md).
-- ✅ **Management panel** — read-only stats, events, and
-  open-source credits pages, embedded in the binary, following
-  Apple Design (HIG) conventions and adapting to system light/dark
-  appearance; `panel_token` bearer authentication is wired in for
-  use beyond loopback.
+- ✅ **AI defense wiring** — traffic-learned endpoint inventory with
+  probation, classification, schema validation, inspection budget and
+  cache, and post-response behavior feedback. OpenAPI import has no user
+  entry point. See [AI defense](docs/AI-DEFENSE.md).
+- ✅ **Local INT8 classifier** — pinned ONNX and vocabulary with GitHub
+  `model` release URLs; the model is about 181 MB. Opt-in `yingshield_ort`
+  builds run it with manually installed files and ONNX Runtime; default
+  local mode uses a labelled heuristic. Shared VM measurements: ~320 MB
+  peak process RSS (Python/ORT), ~40 ms at sequence length 64.
+- ✅ **Management panel** — authenticated stats, events, AI, endpoints,
+  Geo and certificates; coarse config edits are saved atomically and
+  take effect on restart. Also supports certificate requests and nginx
+  migration previews.
+- ✅ **TLS / ACME** — HTTP-01 with Let's Encrypt (including staging) or
+  ZeroSSL; native HTTPS, TLS 1.3 defaults and HSTS. DNS-01 and directly
+  loading operator-supplied server certificates remain unsupported.
+- ✅ **Attack map and trusted proxies** — offline Geo with an
+  operator-supplied DB-IP Lite CSV, opt-in online Geo, and client-IP
+  attribution through trusted hops and CIDRs.
+- ✅ **nginx migration and proxy semantics** — preview then generate a
+  config, including upstream pools, locations, caching and access
+  controls. Workarounds and unsupported directives need manual review;
+  failover is passive. See [migration guide](docs/NGINX-MIGRATION.md).
 - ✅ **Proxy hardening** — slowloris bounds, bounded gzip
   decompression for inspection, body-size guards, and adversarial
   review fixes across modules. See
@@ -91,28 +97,15 @@ production-ready yet**.
 In rough priority order. Each item states what is missing today,
 so progress can be checked against the README status table.
 
-- 🚧 **Local model: ONNX export and download enablement.** A
-  candidate model snapshot is pinned, but upstream ships FP32
-  safetensors only and no ONNX file, so **model download is not
-  enabled** and no real classifier checkpoint is running yet. Next
-  steps: export ONNX from the pinned weights, re-pin the exported
-  artifact with checksums, enable opt-in download with
-  verification, and measure latency/memory on the real checkpoint
-  (current figures — roughly 439 MB download / 700 MB memory —
-  are estimates, not measurements). See
-  [docs/MODEL-SELECTION.md](docs/MODEL-SELECTION.md).
-- 🚧 **Behavior-chain tuning.** Basic signals are implemented but
-  not tuned on real traffic, and post-response chain feedback is
-  implemented but not yet wired into the main entrypoint. Wiring
-  it in and tuning thresholds needs the validation data below.
-- 📋 **TLS / ACME.** Plain HTTP only today; terminate TLS in a
-  front proxy. Native TLS termination with automatic certificates
-  (ACME) is planned so YingShield can sit directly in front of a
-  site.
-- 📋 **Persistence.** Events live in an in-memory ring buffer and
-  are cleared on restart; configuration changes need a file edit
-  plus a restart. Durable event/config storage across restarts is
-  planned.
+- 🚧 **Model download integration.** Connect the existing downloader
+  to a user-facing path; add coordinated download and verification for
+  ONNX + vocab, startup verification for manually installed files, and
+  exercise update/rollback. The pinned URL does not enable automatic download.
+  See [model selection](docs/MODEL-SELECTION.md).
+- 🚧 **Behavior-chain tuning.** Post-response feedback is wired; real
+  traffic validation and threshold calibration are still needed.
+- 📋 **Persistence.** Panel config is saved to disk, but events, stats
+  and runtime defense state are still in memory and reset on restart.
 - 📋 **Signed rule update channel.** Rules are embedded in the
   source today; there is no update channel yet. The design —
   signed rule packs, pull-based fetching with no telemetry,
@@ -122,18 +115,16 @@ so progress can be checked against the README status table.
   is not yet implemented. Fast virtual patching for 0-days is the
   goal once the channel exists.
 - 📋 **Full Public Suffix List decision.** Zone detection uses a
-  built-in suffix subset (214 two-level public suffixes); unlisted
+  built-in suffix subset (308 suffixes, no wildcard or exception rules); unlisted
   multi-level suffixes fall back to a last-two-labels rule. Whether
   and when to adopt the full PSL — the research recommends a
   pinned, vendored data file with an in-tree parser, introduced
   before a formal release or when a real domain hits an unlisted
   suffix — is an open decision. See
   [docs/PSL-RESEARCH.md](docs/PSL-RESEARCH.md).
-- 📋 **Real-traffic validation.** The CRS corpus numbers and
-  behavior-chain signals come from small in-house samples.
-  Validating false-positive and detection rates against realistic
-  traffic, and publishing the methodology and results, is required
-  before any production-readiness claim.
+- 📋 **Real-traffic validation.** Neither the repository corpus nor the
+  experiments below validate production traffic. Measure effects on real
+  sites and browsers before claiming production readiness.
 - 📋 **Smaller known gaps** — browser-environment (automated
   browser fingerprint) detection above the proof-of-work
   challenge; zone subdomain auto-protection (hostnames must
@@ -158,21 +149,28 @@ scheduled.
   asynchronous deep inspection of escalated requests, evaluated
   against measured cost and latency before any commitment.
 
+## Experimental results — 实验口径
+
+The Dec 31 lab reports used 1,676 SecLists-derived attack cases and 522
+benign cases (including synthesized requests). The `medium` pipeline
+counted both blocks and challenges as interceptions: baseline **66.2%**,
+round one **86.1%** (131 CRS rules), and round two **97.3%** (149 rules;
+1,630/1,676 = 1,390 blocks + 240 challenges). Round two blocked **0/522**
+benign cases but challenged **115/522** on cold start; after endpoint
+probation warmed up, benign challenges in that experiment fell to zero.
+
+On the **131-rule** baseline, a separate INT8 ONNX run went from **86.1%**
+with heuristics to **91.83%** (1,539/1,676); the benign results did not
+change. The **149-rule + INT8** combination was not tested in these
+reports. The **98.8%** cloud figure was an extrapolation from 46 missed
+attack cases and a 30-case benign sample, not an end-to-end result. None
+of these figures is a real-traffic rate or supports a 99% claim.
+
 ## Branch model — 分支模型
 
-YingShield uses two branches; [docs/BRANCHING.md](docs/BRANCHING.md)
-is the authoritative description.
-
-| Branch | Role | Who should use it |
-| --- | --- | --- |
-| `master` (mainline) | Stable line. Major versions are released from here, and urgent hotfixes are merged here directly. | Everyone running YingShield; this is the default branch when you clone. |
-| `dev` (development) | Integration line for the next version; beta / test versions live here before promotion to mainline. | Testers and contributors. Expect breakage; do not run it as your only line of defense. |
-
-There are no long-lived release branches: a release is a tag
-(`vX.Y.Z`) on `master`. Roadmap items land on `dev` first and reach
-`master` through release preparation; hotfixes branch from
-`master`, merge back directly, and are back-merged into `dev`.
-Both branches are source-only and self-compiled the same way.
+`master` is the only current development line and has no versioned
+release. `dev` is planned, not established. See [branching](docs/BRANCHING.md)
+for the current contribution flow and the proposed release flow.
 
 ## Contributing — 参与
 
@@ -183,13 +181,18 @@ they feed directly into real-traffic validation. See
 
 ## 中文摘要
 
-本路线图只覆盖本仓库的开源社区版：已完成 v0.1 骨架、OWASP CRS
-4.32.0 筛选子集（124 条）、AI 防御的端点清单 / 请求分类 / AI
-检查接线、遵循 Apple Design 的管理面板与代理加固；当前仍是早期
-开发阶段，**尚未达到生产就绪**。下一步包括本地模型 ONNX 导出与
-下载启用（目前下载未启用、默认构建为明确标注的启发式回退）、
-TLS/ACME、持久化、签名规则更新通道、全量 Public Suffix List
-是否引入的决策，以及真实流量验证。集群与威胁情报是更长期目标，
-尚无定案设计与排期。分支模型：`master` 为主线（大版本与热修复），
-`dev` 为开发线（beta / 测试）；两条线均为源码分发、自行编译。
-判断「今天能用什么」以 [README.md](README.md) 的状态表为准。
+本路线图覆盖开源社区版。已完成：149 条 CRS 子集、请求体检查、
+端点学习和校验、post-response 接线、INT8 模型钉版与可选构建、
+面板可写、TLS/ACME、Geo、可信代理、nginx 迁移及代理语义。
+自动下载与多文件校验、事件持久化、签名更新通道、全量 PSL 决策
+（当前 308 条后缀）、真实流量验证仍待完成，项目尚未达到生产就绪。
+
+仓库语料：原创规则 + CRS 直接拦截 51/63（81.0%）。实验室样本：
+1,676 条 SecLists 衍生攻击、522 条含合成请求的合法样本；`medium`
+全管线二轮为 97.3%（拦截含 block 与 challenge），合法请求 0 条 block、
+冷启动 115 条 challenge。131 条规则基线上真模型从启发式 86.1% 提到
+91.83%，不能与二轮结果横加；149 条 + 真模型未在该实验实测。
+云端 98.8% 仅是抽样外推。以上不是 99% 或真实流量拦截率。
+
+`master` 是当前未发布的开发主线；`dev` 计划中、尚未建立。
+今天可用的能力见 [README-ZH.md](README-ZH.md#状态v01)。

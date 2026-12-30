@@ -19,23 +19,20 @@ AI 正在被用来自动化地对网站、服务器、接口、后台与云资�
 
 ## 特性
 
-- **专防 AI 自动渗透**：攻击者用 AI Agent 不断试探、变形、绕过，
-  不该因为静态规则没命中就放行（例如规则集未收录的 XSS 变体）
-- **API 端点清单**：导入 OpenAPI 描述、从真实流量学习实际被
-  调用的端点（含未声明的影子 API）；清单外的请求不默认信任
-- **请求分类**：静态资源（HTML/CSS/JS）默认放行；已知 API 按
-  清单与规则检查；未知、长得像 API 或形态怪异的请求升级到
-  强防御，包括 AI 检查模块
-- **本地 AI 检查**：设计为可下载的本地小模型（CPU 推理，请求
-  数据不出你的服务器）；做到哪一步见状态表
-- **规则以 OWASP CRS 为底座**：默认规则集是 Core Rule Set 的
-  筛选高置信子集加原创规则，任何网站装上即受保护、且不被默认
-  规则打挂；目标是通过签名更新通道下发规则、快速虚拟补丁 0day
+- **AI 防御**：从流量学习端点并进入观察期，按类型处理请求、校验
+  已知 API 的 schema。未知 API 可触发挑战或升级检查。OpenAPI
+  导入目前只有库实现，没有用户入口。
+- **本地 AI 检查**：默认构建使用明确标注的启发式；可选构建
+  用 ONNX Runtime 在 CPU 上推理，模型文件须手动安装。
+- **OWASP CRS + 原创规则**：内置筛选后的 149 条 CRS 规则；
+  签名更新仍在规划中。上线前先在测试环境验证误报。
 - **原创 PoW 人机验证**，完全自部署，不把访客数据交给第三方
   验证服务；ALTCHA、Cap、Anubis 仅作设计参照（见
   [致谢](docs/CREDITS.md)），不整合其代码
-- **Go 反向代理**：按 Host 路由到上游，含行为链评分、限流、
-  事件日志与管理面板；产物为自部署单二进制
+- **Go 反向代理**：按 Host 路由，支持行为链评分、限流、ACME HTTPS、
+  可信代理与 nginx 配置迁移。
+- **管理面板**：事件、AI 和端点视图、攻击地图、证书管理与粗粒度
+  配置编辑，配置重启生效。
 - **保护范围**：1 个 zone（一个注册域及其子域），zone 下最多
   10 个主机名。超限的新创建（新 zone / 新站点 / 通配符）逐个
   拒绝并警告；已保护的域名不会因超限而裸奔
@@ -48,15 +45,12 @@ AI 正在被用来自动化地对网站、服务器、接口、后台与云资�
 下载源码自行编译安装。需要与 `go.mod` 匹配的 Go 工具链
 （当前 Go 1.27；如有变动以 `go.mod` 为准）。
 
-- **主线分支**：大版本与 hotfix 直接并入主线，正常使用从主线
-  取源码编译
-- **开发分支**：beta / 测试版。检出后同样自行编译试用；预期
-  会有 breakage，不要把它当唯一防线
+`master` 是当前未发布的开发主线，也是默认检出的分支。
+独立的 `dev` 分支仍在计划中，尚未建立。
 
 ```sh
 git clone https://github.com/mc-yzy15/YingShield.git
 cd YingShield
-# 默认检出主线；试用 beta/测试版时改为检出开发分支，再构建：
 go build -o yingshield ./cmd/yingshield
 # 或：make build   # 产物 bin/yingshield
 ```
@@ -106,13 +100,8 @@ docker build -t yingshield:local .
 }
 ```
 
-- `level`：`low` / `medium` / `high` / `under_attack`
-- `ruleset`：`filtered`（默认，CRS 筛选子集 + 原创规则）/ `off`
-- `body_inspect_limit_kb`：请求体检查上限（默认 64，最大 1024）
-- `challenge_secret`：至少 16 字符；省略时生成临时密钥，重启后
-  已验证的 cookie 失效
-- `panel_token`：管理面板的令牌鉴权；把 `panel_listen` 暴露到
-  回环之外前必须设置
+[配置项全表](docs/DEPLOYMENT.md#21-配置项参考)覆盖 TLS、可信代理、
+Geo、AI 及 nginx 风格站点选项。
 
 ## 文档索引
 
@@ -146,29 +135,31 @@ docker build -t yingshield:local .
 | --- | --- | --- |
 | 反向代理（按 Host 路由） | ✅ | HTTP；流式透传；slowloris 有界防护与 gzip 有界解压检查 |
 | 规则引擎与原创基础规则集 | ✅ | 敏感文件、穿越、扫描器 UA 等 |
-| OWASP CRS 筛选子集 | ✅ | CRS 4.32.0 筛选子集 **124 条**，与原创规则共同接线。内部语料（63 条攻击 + 62 条合法请求）：直接拦截 42/63（**66.7%**），另 17 条仅计分、4 条漏检；合法请求误报 0/62。自建小样本，不代表真实流量表现 |
-| 请求体检查 | ✅ | 请求体前缀进入检查（默认 64 KiB，上限 1 MiB），检查后完整恢复透传上游 |
-| AI 防御：端点清单与请求分类 | 🚧 | 已接入管线：OpenAPI 导入 + 流量学习影子 API；静态默认放行 / 未知 API 挑战 / schema 校验 |
-| AI 防御：AI 检查模块 | 🚧 | 检查模块已接入（预算、结论缓存、fail 模式）。本地推理引擎经 **opt-in 构建标签 `yingshield_ort`** 接入（cgo 调用 ONNX Runtime；默认构建不含 cgo/ONNX，本地模式跑明确标注的启发式降级）。候选模型快照已钉版，但上游只有 FP32 safetensors、**没有 ONNX 文件**，因此**模型下载尚未启用**（下载约 439 MB、内存约 700 MB，均为估算、非实测） |
-| 行为链评分 | 🚧 | 基础信号已实现，未经真实流量调优；post-response 行为链反馈已实现但主入口尚未接线 |
+| OWASP CRS 筛选子集 | ✅ | CRS 4.32.0 **149 条**。原创规则 + CRS 在仓库语料直接拦截 **51/63（81.0%）**，10 条仅计分、2 条漏检，合法误报 0/62；并非真实流量 |
+| 请求体检查 | ✅ | 有界前缀检查（默认 64 KiB，上限 1 MiB），向上游恢复完整请求体；可启用 `strict_body_inspection` 拒绝检查盲区 |
+| AI 防御：端点清单与请求分类 | 🚧 | 流量学习含观察期，请求分类、schema 校验与面板清单已接线；OpenAPI 导入无用户入口 |
+| AI 防御：AI 检查模块 | 🚧 | INT8 ONNX 已钉版，托管 URL 指向 GitHub `model` release（约 181 MB）。共享 VM 实测峰值进程内存约 320 MB（含 Python/ORT）、seq64 约 40 ms。真推理需 `yingshield_ort`、ONNX Runtime 和手动安装模型及词表；自动下载未接线。默认构建的本地模式用明确标注的启发式 |
+| 行为链评分 | 🚧 | post-response 反馈已接线；阈值未经真实流量调优 |
 | 限流 | ✅ | 令牌桶，per-IP 与 per-IP+路径 |
 | 人机挑战（原创 PoW） | ✅ | 签名挑战、单次兑换、防重放、host 绑定 cookie |
 | 浏览器环境检测 | 📋 | 自动化浏览器痕迹检测规划中，位于 PoW 之上 |
-| 管理面板 | ✅ | 只读统计/事件/致谢页（`internal/panel/web/`，经 `go:embed` 嵌入）；`panel_token` 令牌鉴权已接线 |
+| 管理面板 | ✅ | 令牌鉴权；统计、事件、致谢、AI、端点、Geo、证书。支持粗粒度配置写入（重启生效）、申请证书和 nginx 迁移预览 |
 | 保护范围限制（1 zone / 10 主机名） | ✅ | 超限新创建逐个拒绝并警告，存量保护不受影响 |
 | zone 子域自动保护 | 📋 | 当前须在 `sites` 逐个列出主机名，未列出返回 404 |
-| 粗粒度开关 | 🚧 | 保护等级预设与 `ruleset` 开关已实现，逐项开关待补 |
-| TLS / ACME | ✅ | ACME 自动申请/续期（Let's Encrypt / ZeroSSL，HTTP-01、显式同意条款、仅已配置主机名）；`tls_listen` 提供 HTTPS。DNS-01 已预留接口、尚未接线 |
+| 粗粒度开关 | ✅ | 保护等级预设、`ruleset` 与面板粗粒度编辑已实现；无逐规则精细开关 |
+| TLS / ACME | ✅ | ACME 自动申请/续期（Let's Encrypt / ZeroSSL，HTTP-01、显式同意条款、仅已配置主机名）；`tls_listen` 提供 HTTPS。不支持 DNS-01 或直接加载自带服务端证书 |
 | TLS 策略 | ✅ | 所有 HTTPS 站点默认 **TLS 1.3 + X25519MLKEM768 后量子混合**密钥交换与 **HSTS**；自签名/过期/域名不匹配证书默认拒绝（放行自签名需显式确认文案） |
-| nginx 一键迁移 | ✅ | `yingshield migrate nginx -from /etc/nginx/nginx.conf` 先预览后写 YingShield 配置（面板也有预览接口）；990 条指令支持矩阵，不支持指令逐条报告理由，原配置不动。见 [docs/NGINX-MIGRATION.md](docs/NGINX-MIGRATION.md) |
-| nginx 语义 | ✅ | upstream 负载均衡（加权/least_conn/ip_hash/random/hash、backup）、location、`proxy_*` 全家、gzip、缓存、`auth_basic`、allow/deny、`limit_req`/`limit_conn`、静态 `root`/`try_files`、`return`/`rewrite`、`error_page` |
-| 持久化（事件/配置） | 📋 | 事件在内存环形缓冲，重启清空；配置改文件后重启 |
+| nginx 迁移 | ✅ | CLI 先预览再生成配置，面板支持预览；990 条指令矩阵标出需人工处理的替代方案和不支持项，原配置不动。见[迁移指南](docs/NGINX-MIGRATION.md) |
+| nginx 语义 | ✅ | upstream 负载均衡（加权/least_conn/ip_hash/random/hash、backup）、location、`proxy_*` 全家、gzip、缓存、`auth_basic`、allow/deny、`limit_req`/`limit_conn`、静态 `root`/`try_files`、`return`/`rewrite`、`error_page`；仅被动故障转移，无主动健康检查 |
+| 持久化（事件/配置） | 🚧 | 面板原子写入配置，重启生效；事件、统计和运行期防护状态重启清空 |
+| 攻击地图（Geo） | ✅ | 默认离线 DB-IP Lite，运营者自备 CSV；在线查询需显式启用 |
+| 可信代理 | ✅ | 支持跳数和 CIDR 白名单；默认忽略转发头 |
+| 云端分类器 | 🚧 | 客户端已接线，服务端点仍是占位，未开放凭据 |
 | 规则更新通道 | 📋 | 规则内嵌在源码中；签名更新通道尚未实现 |
 
 ## 许可证与致谢
 
 本项目以 **AGPL-3.0** 开源，见 [LICENSE](LICENSE)。
-商业授权请通过本仓库联系维护者。
 
 设计上参照了优秀的开源项目；规则集以 OWASP CRS（Apache-2.0）
 为底座。明细见 [docs/CREDITS.md](docs/CREDITS.md) 与

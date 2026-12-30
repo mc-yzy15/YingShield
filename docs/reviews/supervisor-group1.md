@@ -1,5 +1,8 @@
 # Supervisor Group 1 审查报告（AI 防御层 8 个 worker）
 
+> **2026-12-30 审查快照。** 保留当时结论与行号，不是当前待办清单；
+> 当前状态见 [加固台账](../HARDENING.md)。
+
 审查范围：`internal/endpoint`、`internal/classify`、`internal/aicheck`、
 `internal/modeldl`、`internal/localmodel`、`internal/cloudmodel`、
 `internal/config/ai.go`、`internal/detect/pentest.go`。

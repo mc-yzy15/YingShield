@@ -1,5 +1,8 @@
 # 许可证与致谢审计（2026-12-30）
 
+> **2026-12-30 审查快照。** 保留当时结论与行号，不是当前待办清单；
+> 当前状态见 [加固台账](../HARDENING.md)。
+
 范围：`THIRD_PARTY_NOTICES.md`、`docs/CREDITS.md`、面板致谢页
 （`internal/panel/panel.go` 的 `credits` 数据 + `/credits` 模板）三处
 一致性；OWASP CRS 的 Apache-2.0 义务；ALTCHA/Cap/Anubis 参照口径；

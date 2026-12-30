@@ -6,8 +6,9 @@ coreruleset/coreruleset），经 `tools/crs-fetch` 钉版下载并校验 SHA-256
 相对上游的修改，已在此标注；内置子集不是完整 CRS。
 
 筛选口径（docs/CRS-STRATEGY.md §2）：PL1 基线 + 逐条实测的质量
-allowlist（PL2 中合法语料零命中且对漏检桶有增益者：942330、
-942340、942370、942520，2026-12-31 实测）− 质量排除（PL1 中
+allowlist（2026-12-31 两轮实测共 22 条：首轮 4 条、第二轮 18 条，
+合法语料未命中且对漏检样本有增益；清单见 `internal/crsimport/crsimport.go`
+的 `qualityAllowlist`）− 质量排除（PL1 中
 过不了合法语料门禁者：942190）。这是误报质量筛选，不是产品
 档位边界；PL 分级与商业版对应关系未定。
 

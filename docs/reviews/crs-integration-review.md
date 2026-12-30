@@ -1,5 +1,8 @@
 # CRS 集成审查报告
 
+> **2026-12-30 审查快照。** 保留当时结论与行号，不是当前待办清单；
+> 当前状态见 [加固台账](../HARDENING.md)。
+
 - 审查对象：`internal/crs`、`internal/crsengine`、`internal/crsimport`、
   `internal/crsdata`、`tools/crs-import`，及 `cmd/yingshield` 接线
   （连带核对了直接相关的 `internal/config`、`internal/pipeline`、

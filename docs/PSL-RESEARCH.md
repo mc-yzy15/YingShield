@@ -24,7 +24,7 @@
 
 ## 1. 现状与缺口
 
-`internal/zone` 当前是手写子集：214 个两级公共后缀
+`internal/zone` 当前是手写子集：308 个后缀（初版 214 个）
 （`com.cn`、`co.uk`、外加 `github.io`、`pages.dev`
 等常用私有后缀），zone = 注册域（eTLD+1）。未收录的
 多级后缀回退为「最后两级即注册域」。

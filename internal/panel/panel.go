@@ -699,7 +699,7 @@ var credits = []credit{
 		Repo:    "https://huggingface.co/xxhama/bert-base-uncased-webattack",
 		License: "Apache-2.0",
 		Kind:    "模型候选（未整合）",
-		Note:    "本地 AI 检查默认分类模型候选（BERT 级，约 1.1 亿参数，Apache-2.0）：上游快照已钉版（revision 856ac73d78af600ec8005e5c6e52caedb6379484，FP32 safetensors，上游无 ONNX）；可运行 ONNX 产物尚未钉版（unpinned）、未下载、未整合，下载尚未启用（估算下载约 439 MB、内存约 700 MB）；启用前须钉版可运行产物并校验和，届时更新本条为实际整合口径。",
+		Note:    "本地 AI 检查默认分类器（BERT 级，Apache-2.0）：基于钉版上游快照 856ac73d78af600ec8005e5c6e52caedb6379484 导出 INT8 ONNX。模型与词表已钉版，托管地址指向 GitHub model release；自动下载未接线。可选 yingshield_ort 构建需手动校验并安装文件，默认构建走启发式。共享 VM 实测：模型约 181 MB、峰值进程内存约 320 MB（含 Python/ORT）、单推理线程 seq64 约 40 ms。",
 	},
 	{
 		Name:    "Qwen2.5-0.5B-Instruct-GGUF",

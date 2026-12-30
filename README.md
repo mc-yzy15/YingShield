@@ -27,33 +27,22 @@ works today.
 
 ## Features
 
-- **Built against AI-automated penetration testing**: an attacker
-  probing, mutating, and bypassing with an AI agent should not get
-  through just because no static rule matched (for example an XSS
-  variant no ruleset has seen)
-- **API endpoint inventory**: import an OpenAPI description and
-  learn endpoints actually called from real traffic, including
-  undocumented shadow APIs; requests outside the inventory are not
-  trusted by default
-- **Request classification**: static assets (HTML/CSS/JS) pass by
-  default; known APIs are checked against the inventory and the
-  rules; unknown, API-shaped, or otherwise weird requests escalate
-  to stronger checks, including the AI inspection module
-- **Local AI inspection**: a downloadable local small model
-  (CPU inference, request data never leaves your server) is the
-  design; see the status table for how far this has gotten
-- **Rules based on the OWASP CRS**: the default ruleset is a
-  filtered, high-confidence subset of the Core Rule Set plus
-  original rules, so any website can be protected out of the box
-  without default rules breaking it; signed rule updates with fast
-  virtual patching for 0-days are the goal
+- **AI defense**: learns endpoints from traffic with probation, classifies
+  requests, and checks known API schemas. Unknown API requests can be
+  challenged or escalated. OpenAPI import exists as a library only.
+- **Local AI inspection**: the default build uses a labelled heuristic;
+  opt in to ONNX Runtime for CPU inference with manually installed files.
+- **OWASP CRS plus original rules**: a filtered 149-rule CRS subset;
+  signed updates are planned. Start in a test environment and check for
+  false positives before deploying.
 - **Original proof-of-work human verification**, fully self-hosted,
   so visitor data is never handed to a third-party verification
   service; ALTCHA, Cap, and Anubis are design references only (see
   [credits](docs/CREDITS.md)), their code is not integrated
-- **Reverse proxy** in Go: routes by Host to upstreams, with
-  behavior-chain scoring, rate limiting, an event log, and a
-  management panel; the result is a single self-hosted binary
+- **Go reverse proxy**: Host routing, behavior scoring, rate limits, native
+  ACME HTTPS, trusted-proxy support, and nginx configuration migration.
+- **Management panel**: events, AI and endpoint views, attack map, certificate
+  management, and coarse config edits that take effect on restart.
 - **Scope**: protects 1 zone (a registrable domain and its
   subdomains) with up to 10 hostnames under it. Over-limit
   creations (new zone / new site / wildcard) are rejected
@@ -69,17 +58,12 @@ no official prebuilt image are provided — you download the source
 and compile and install it yourself. You need a Go toolchain
 matching `go.mod` (currently Go 1.27; `go.mod` is authoritative).
 
-- **Mainline branch**: major versions and hotfixes land here
-  directly. Build from mainline for normal use
-- **Development branch**: beta / test versions. Check it out and
-  compile it the same way to try it; expect breakage, and do not
-  run it as your only line of defense
+`master` is the current unreleased development line and the default
+checkout. A separate `dev` branch is planned but does not exist yet.
 
 ```sh
 git clone https://github.com/mc-yzy15/YingShield.git
 cd YingShield
-# mainline is checked out by default; for beta/test versions,
-# check out the development branch instead, then build:
 go build -o yingshield ./cmd/yingshield
 # or: make build   # produces bin/yingshield
 ```
@@ -133,16 +117,8 @@ rejected.
 }
 ```
 
-- `level`: `low` / `medium` / `high` / `under_attack`
-- `ruleset`: `filtered` (default: CRS filtered subset + original
-  rules) or `off`
-- `body_inspect_limit_kb`: request-body inspection cap (default
-  64, max 1024)
-- `challenge_secret`: at least 16 characters; if omitted, an
-  ephemeral secret is generated and verified cookies stop working
-  after a restart
-- `panel_token`: bearer token for the management panel; set it
-  before exposing `panel_listen` beyond loopback
+See the [complete configuration reference](docs/DEPLOYMENT.md#21-配置项参考)
+for all fields, including TLS, trusted proxies, Geo, AI, and nginx-style site options.
 
 ## Documentation
 
@@ -176,30 +152,31 @@ Early development (v0.1 skeleton), not production-ready yet.
 | --- | --- | --- |
 | Reverse proxy (Host routing) | ✅ | HTTP; streaming passthrough; slowloris bounds and bounded gzip decompression for inspection |
 | Rules engine and original base ruleset | ✅ | Sensitive files, traversal, scanner UAs, etc. |
-| OWASP CRS filtered subset | ✅ | CRS 4.32.0 filtered subset (**124 rules**) wired in alongside the original rules. Internal corpus (63 attack + 62 benign requests): 42/63 blocked directly (**66.7%**), 17 more score-only, 4 missed; benign false positives 0/62. Small in-house sample, not representative of real traffic |
-| Request-body inspection | ✅ | Body prefix inspected (64 KiB default, max 1 MiB), then restored in full for the upstream |
-| AI defense: endpoint inventory & classification | 🚧 | Wired into the pipeline: OpenAPI import + traffic-learned shadow APIs; static pass-by-default / unknown-API challenge / schema validation |
-| AI defense: AI inspection module | 🚧 | Module wired (budget, verdict cache, fail modes). Local inference engine is behind the **opt-in build tag `yingshield_ort`** (ONNX Runtime via cgo; default build has no cgo/ONNX and local mode runs a labelled heuristic fallback). Candidate model snapshot is pinned, but upstream ships FP32 safetensors only and **no ONNX file**, so **model download is not enabled** (~439 MB download / ~700 MB memory, both estimates, not measurements) |
-| Behavior-chain scoring | 🚧 | Basic signals implemented, not tuned on real traffic; post-response chain feedback implemented but not yet wired in the main entrypoint |
+| OWASP CRS filtered subset | ✅ | CRS 4.32.0, **149 rules**. Original rules + CRS directly blocked **51/63 (81.0%)** in the repository corpus; 10 score-only, 2 missed, 0/62 benign false positives. Not real traffic |
+| Request-body inspection | ✅ | Inspects a bounded prefix (64 KiB default, 1 MiB max) and restores the body for upstream forwarding; optional `strict_body_inspection` rejects blind spots |
+| AI defense: endpoint inventory & classification | 🚧 | Traffic learning with probation, classification, schema validation and panel inventory are wired; no user-facing OpenAPI importer |
+| AI defense: AI inspection module | 🚧 | Pinned INT8 ONNX with a GitHub `model` release URL (~181 MB). Shared VM: ~320 MB peak process RSS (Python/ORT), ~40 ms at seq64. Real inference needs `yingshield_ort`, ONNX Runtime and manually installed model/vocab; automatic downloads are not wired. Default builds use a labelled heuristic in local mode |
+| Behavior-chain scoring | 🚧 | Post-response feedback is wired; thresholds are not tuned on real traffic |
 | Rate limiting | ✅ | Token bucket, per-IP and per-IP+path |
 | Human challenge (original PoW) | ✅ | Signed challenges, single-use redemption, replay protection, host-bound cookie |
 | Browser-environment detection | 📋 | Automated-browser fingerprint detection planned, above the PoW |
-| Management panel | ✅ | Read-only stats/events/credits pages (`internal/panel/web/`, embedded via `go:embed`); `panel_token` bearer auth wired in |
+| Management panel | ✅ | Bearer auth; stats, events, credits, AI, endpoints, Geo and certificates. Supports coarse config writes (restart to apply), certificate requests and nginx migration previews |
 | Scope limits (1 zone / 10 hostnames) | ✅ | Over-limit creations rejected individually with a warning; existing protection unaffected |
 | Zone subdomain auto-protection | 📋 | Hostnames must currently be listed individually in `sites`; unlisted hosts get 404 |
-| Coarse switches | 🚧 | Protection-level presets and the `ruleset` switch implemented; per-item switches to come |
-| TLS / ACME | ✅ | ACME issuance/renewal via Let's Encrypt or ZeroSSL (HTTP-01, explicit terms acceptance, allowlisted hostnames); HTTPS on `tls_listen`. DNS-01 reserved, not wired yet |
+| Coarse switches | ✅ | Protection-level presets, `ruleset` and coarse panel edits; fine-grained rule controls are not available |
+| TLS / ACME | ✅ | ACME issuance/renewal via Let's Encrypt or ZeroSSL (HTTP-01, explicit terms acceptance, allowlisted hostnames); HTTPS on `tls_listen`. DNS-01 and operator-supplied serving certificates are not supported |
 | TLS policy | ✅ | Every HTTPS site: **TLS 1.3 + X25519MLKEM768 post-quantum hybrid** key exchange and **HSTS** by default; self-signed/expired/hostname-mismatched certificates refused (explicit acknowledgement required to allow self-signed) |
-| nginx migration | ✅ | `yingshield migrate nginx -from /etc/nginx/nginx.conf` previews then writes a YingShield config (panel preview endpoint too); 990-directive support matrix, unsupported directives reported with reasons, original config untouched. See [docs/NGINX-MIGRATION.md](docs/NGINX-MIGRATION.md) |
-| nginx semantics | ✅ | Upstream LB (weighted/least_conn/ip_hash/random/hash, backup), locations, `proxy_*` family, gzip, cache, `auth_basic`, allow/deny, `limit_req`/`limit_conn`, static `root`/`try_files`, `return`/`rewrite`, `error_page` |
-| Persistence (events/config) | 📋 | Events in an in-memory ring buffer, cleared on restart; config changes need a file edit + restart |
-| Rule update channel | 📋 | Rules are embedded in the source; no signed update channel yet |
+| nginx migration | ✅ | CLI preview and config generation, plus panel preview. The 990-directive matrix flags workarounds and unsupported directives for manual review; nginx config is unchanged. See [migration guide](docs/NGINX-MIGRATION.md) |
+| nginx semantics | ✅ | Upstream LB (weighted/least_conn/ip_hash/random/hash, backup), locations, `proxy_*` family, gzip, cache, `auth_basic`, allow/deny, `limit_req`/`limit_conn`, static `root`/`try_files`, `return`/`rewrite`, `error_page`; passive failover only (no active health checks) |
+| Persistence | 🚧 | Panel config writes are atomic; restart to apply. Events, stats and runtime defense state reset on restart |
+| Attack map (Geo) | ✅ | Offline DB-IP Lite by default with an operator-supplied CSV; online lookups are opt-in |
+| Trusted proxies | ✅ | Hop count and CIDR allowlists; forwarding headers are ignored by default |
+| Cloud classifier | 🚧 | Client wired; endpoint is a placeholder and credentials are not issued |
+| Rule update channel | 📋 | Rules are embedded; signed updates are not implemented |
 
 ## License and credits
 
 YingShield is licensed under **AGPL-3.0**; see [LICENSE](LICENSE).
-For commercial licensing, contact the maintainers through this
-repository.
 
 Design references excellent open-source projects; the ruleset is
 based on the OWASP CRS (Apache-2.0). See
