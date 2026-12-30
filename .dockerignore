@@ -13,11 +13,16 @@ coverage.xml
 *.coverprofile
 profile.cov
 
-# Local config and secrets
+# Local config and secrets -- the runtime config can contain
+# challenge_secret and must never be baked into an image layer.
 .env
+.env.*
+yingshield.json
 *.local.yaml
 *.local.yml
 *.local.json
+*.key
+*.pem
 
 # Editor / OS
 .idea/

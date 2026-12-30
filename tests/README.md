@@ -21,6 +21,11 @@
   `TotalScore()` 聚合、`ProtectionLevel` 取值、模块/流水线语义。
   改这些等于破坏面板、事件与商业模块的兼容，必须先在这里失败。
 - `harness_test.go`：用假模块预演下方 e2e 矩阵的全部场景。
+- `load_test.go`：负载与并发硬化——`BenchmarkProxyPipeline*`
+  基准（放行 / 拦截 / 6:2:1:1 混合 / 并行放行，含 req/s 指标）、
+  32 goroutine × 50 的并发混合流量精确计数测试（配合 `-race`）、
+  人机验证全流程演练（挑战 → 持 cookie 放行 → 伪造/丢弃 cookie
+  重新挑战）。
 
 运行：
 
@@ -28,6 +33,8 @@
 source ~/workspace/yingshield/env.sh
 cd ~/workspace/repos/YingShield
 go vet ./tests/... && go test ./tests/... -v
+CGO_ENABLED=1 go test -race ./tests/...
+go test -run '^$' -bench . -benchtime=100x ./tests/
 ```
 
 ## 计划中的 e2e 矩阵

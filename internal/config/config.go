@@ -17,7 +17,12 @@ import (
 	"strings"
 
 	"github.com/mc-yzy15/YingShield/internal/core"
+	zonepkg "github.com/mc-yzy15/YingShield/internal/zone"
 )
+
+// maxConfigBytes bounds the config file size; a CE config is a few
+// hundred bytes, anything near this limit is a mistake or abuse.
+const maxConfigBytes = 1 << 20
 
 // Community Edition limits.
 const (
@@ -40,6 +45,19 @@ type Config struct {
 	// caller is expected to generate an ephemeral one; when set it must
 	// be at least 16 characters.
 	ChallengeSecret string `json:"challenge_secret"`
+	// TrustProxy honours X-Forwarded-For for client IP. Enable only
+	// when YingShield sits behind a trusted proxy/CDN that appends it.
+	TrustProxy bool `json:"trust_proxy"`
+	// TrustedProxyHops is how many trusted proxies append to
+	// X-Forwarded-For (default 1 when TrustProxy is on).
+	TrustedProxyHops int `json:"trusted_proxy_hops"`
+	// PanelToken, when set, requires bearer-token auth on the panel.
+	// Required in practice when panel_listen is not loopback.
+	PanelToken string `json:"panel_token"`
+	// Warnings lists Community-limit rejections applied by Load:
+	// over-limit creations are rejected individually, existing
+	// entries keep working.
+	Warnings []string `json:"-"`
 }
 
 // Defaults returns the default configuration: proxy on :8080, panel on
@@ -60,9 +78,17 @@ func Load(path string) (*Config, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("config: path is empty")
 	}
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("config: read %s: %w", path, err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("config: read %s: %w", path, err)
+	}
+	if len(data) > maxConfigBytes {
+		return nil, fmt.Errorf("config: %s exceeds %d bytes", path, maxConfigBytes)
 	}
 	cfg := Defaults()
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -78,10 +104,58 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("config: parse %s: %w", path, err)
 	}
 	cfg.normalize()
+	cfg.applyCommunityLimits()
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+// applyCommunityLimits enforces Community Edition limits by rejecting
+// over-limit creations individually instead of refusing the whole
+// config: the first zone and first MaxSites hostnames keep working,
+// newer entries beyond the limit (and wildcard entries, a commercial
+// feature) are dropped with a warning. Product rule: over-limit
+// creation is rejected, existing protection never stops.
+func (c *Config) applyCommunityLimits() {
+	if len(c.Zones) > MaxZones {
+		for _, z := range c.Zones[MaxZones:] {
+			c.Warnings = append(c.Warnings, fmt.Sprintf(
+				"rejected zone %q: community edition allows %d zone (multiple zones require a commercial edition)",
+				z.Zone, MaxZones))
+		}
+		c.Zones = c.Zones[:MaxZones]
+	}
+	total := 0
+	zones := c.Zones[:0]
+	for i := range c.Zones {
+		if strings.Contains(c.Zones[i].Zone, "*") {
+			c.Warnings = append(c.Warnings, fmt.Sprintf(
+				"rejected wildcard zone %q: wildcard hosts require a commercial edition", c.Zones[i].Zone))
+			continue
+		}
+		zones = append(zones, c.Zones[i])
+	}
+	c.Zones = zones
+	for i := range c.Zones {
+		kept := c.Zones[i].Sites[:0]
+		for _, s := range c.Zones[i].Sites {
+			if strings.Contains(s.Host, "*") {
+				c.Warnings = append(c.Warnings, fmt.Sprintf(
+					"rejected wildcard site %q: wildcard hosts require a commercial edition", s.Host))
+				continue
+			}
+			total++
+			if total > MaxSites {
+				c.Warnings = append(c.Warnings, fmt.Sprintf(
+					"rejected site %q: community edition allows %d hostnames (more require a commercial edition)",
+					s.Host, MaxSites))
+				continue
+			}
+			kept = append(kept, s)
+		}
+		c.Zones[i].Sites = kept
+	}
 }
 
 // normalize trims whitespace and lowercases names that are
@@ -91,38 +165,63 @@ func (c *Config) normalize() {
 	c.PanelListen = strings.TrimSpace(c.PanelListen)
 	c.Level = core.ProtectionLevel(strings.ToLower(strings.TrimSpace(string(c.Level))))
 	for i := range c.Zones {
-		c.Zones[i].Zone = strings.ToLower(strings.TrimSpace(c.Zones[i].Zone))
+		c.Zones[i].Zone = canonicalName(c.Zones[i].Zone)
 		for j := range c.Zones[i].Sites {
-			c.Zones[i].Sites[j].Host = strings.ToLower(strings.TrimSpace(c.Zones[i].Sites[j].Host))
+			c.Zones[i].Sites[j].Host = canonicalName(c.Zones[i].Sites[j].Host)
 			c.Zones[i].Sites[j].Upstream = strings.TrimSpace(c.Zones[i].Sites[j].Upstream)
 		}
 	}
 }
 
+// canonicalName folds equivalent spellings of one host/zone to a
+// single form (case, one trailing dot, bracketed or expanded IPv6,
+// IPv4-mapped IPv6) so duplicates and limit checks cannot be dodged
+// by respelling the same name.
+func canonicalName(name string) string {
+	n := strings.ToLower(strings.TrimSpace(name))
+	n = strings.TrimSuffix(n, ".")
+	if strings.HasPrefix(n, "[") && strings.HasSuffix(n, "]") {
+		if ip := net.ParseIP(n[1 : len(n)-1]); ip != nil {
+			return ip.String()
+		}
+		return n
+	}
+	if ip := net.ParseIP(n); ip != nil {
+		return ip.String()
+	}
+	return n
+}
+
 // Validate checks the configuration against Community Edition limits
-// and basic sanity rules.
+// and basic sanity rules. It normalizes first, so direct callers get
+// the same canonicalisation Load applies.
 func (c *Config) Validate() error {
 	if c == nil {
 		return fmt.Errorf("config: nil config")
 	}
-	if err := validateListen("listen", c.Listen); err != nil {
+	c.normalize()
+	listenHost, listenPort, err := parseListen("listen", c.Listen)
+	if err != nil {
 		return err
 	}
-	if c.PanelListen != "" {
-		if err := validateListen("panel_listen", c.PanelListen); err != nil {
-			return err
-		}
-		if c.PanelListen == c.Listen {
-			return fmt.Errorf("config: panel_listen must differ from listen (%s)", c.Listen)
-		}
+	// panel_listen is required: an empty address would make Go's
+	// http.Server bind :80 on all interfaces and publish the panel.
+	panelHost, panelPort, err := parseListen("panel_listen", c.PanelListen)
+	if err != nil {
+		return err
+	}
+	if listenPort == panelPort && listenHostsOverlap(listenHost, panelHost) {
+		return fmt.Errorf("config: panel_listen %q overlaps listen %q", c.PanelListen, c.Listen)
 	}
 	switch c.Level {
 	case core.LevelLow, core.LevelMedium, core.LevelHigh, core.LevelUnderAttack:
 	default:
 		return fmt.Errorf("config: invalid level %q (want low, medium, high or under_attack)", c.Level)
 	}
-	if c.ChallengeSecret != "" && len(c.ChallengeSecret) < 16 {
-		return fmt.Errorf("config: challenge_secret must be at least 16 characters")
+	if c.ChallengeSecret != "" &&
+		(len(strings.TrimSpace(c.ChallengeSecret)) < 16 ||
+			c.ChallengeSecret != strings.TrimSpace(c.ChallengeSecret)) {
+		return fmt.Errorf("config: challenge_secret must be at least 16 non-whitespace characters without leading/trailing whitespace")
 	}
 	if len(c.Zones) > MaxZones {
 		return fmt.Errorf("config: community edition allows at most %d zone, got %d (multiple zones require a commercial edition)", MaxZones, len(c.Zones))
@@ -138,10 +237,10 @@ func (c *Config) Validate() error {
 			if totalSites > MaxSites {
 				return fmt.Errorf("config: community edition allows at most %d sites/hostnames, got more (more hostnames require a commercial edition)", MaxSites)
 			}
-			if err := validateSite(z.Zone, s); err != nil {
+			if err := validateSite(z.Zone, s, listenHost, listenPort, panelHost, panelPort); err != nil {
 				return err
 			}
-			host := strings.ToLower(s.Host)
+			host := s.Host // already canonicalised by normalize
 			if seenHosts[host] {
 				return fmt.Errorf("config: duplicate site host %q", s.Host)
 			}
@@ -151,22 +250,56 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-func validateListen(field, addr string) error {
+// parseListen validates a host:port listen address and returns its
+// canonical host ("" or an IP literal means wildcard) and port.
+func parseListen(field, addr string) (string, int, error) {
 	if addr == "" {
-		return fmt.Errorf("config: %s is required", field)
+		return "", 0, fmt.Errorf("config: %s is required", field)
 	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return fmt.Errorf("config: %s %q is not a valid host:port address: %w", field, addr, err)
+		return "", 0, fmt.Errorf("config: %s %q is not a valid host:port address: %w", field, addr, err)
 	}
-	if host != "" && net.ParseIP(host) == nil && !validHostname(host) {
-		return fmt.Errorf("config: %s %q has invalid host %q", field, addr, host)
+	for _, c := range port {
+		if c < '0' || c > '9' {
+			return "", 0, fmt.Errorf("config: %s %q has invalid port %q", field, addr, port)
+		}
 	}
 	n, err := strconv.Atoi(port)
 	if err != nil || n < 1 || n > 65535 {
-		return fmt.Errorf("config: %s %q has invalid port %q", field, addr, port)
+		return "", 0, fmt.Errorf("config: %s %q has invalid port %q", field, addr, port)
 	}
-	return nil
+	host = canonicalName(host)
+	if host != "" && net.ParseIP(host) == nil &&
+		(!validHostname(host) || zonepkg.NormalizeHost(host) != host) {
+		return "", 0, fmt.Errorf("config: %s %q has invalid host %q", field, addr, host)
+	}
+	return host, n, nil
+}
+
+// listenHostsOverlap reports whether two listen hosts on the same
+// port would collide: a wildcard overlaps everything, localhost
+// overlaps both loopback families, equal hosts overlap.
+func listenHostsOverlap(a, b string) bool {
+	if a == b {
+		return true
+	}
+	for _, h := range []string{a, b} {
+		if h == "" {
+			return true
+		}
+		if ip := net.ParseIP(h); ip != nil && ip.IsUnspecified() {
+			return true
+		}
+	}
+	loopback := func(h string) bool {
+		if h == "localhost" {
+			return true
+		}
+		ip := net.ParseIP(h)
+		return ip != nil && ip.IsLoopback()
+	}
+	return (a == "localhost" && loopback(b)) || (b == "localhost" && loopback(a))
 }
 
 func validateZoneName(zone string) error {
@@ -179,34 +312,59 @@ func validateZoneName(zone string) error {
 	if net.ParseIP(zone) != nil {
 		return nil // a bare IP occupies the single zone slot
 	}
-	if !validHostname(zone) {
+	if !validHostname(zone) || zonepkg.NormalizeHost(zone) != zone {
 		return fmt.Errorf("config: invalid zone name %q", zone)
+	}
+	// The zone must be a registrable domain. Without this, zone
+	// "com" (or "com.cn", "github.io") would smuggle up to ten
+	// unrelated registrable domains into the single CE zone slot,
+	// and a subdomain-as-zone would do the same in miniature.
+	if zonepkg.RegistrableDomain(zone) != zone {
+		return fmt.Errorf("config: zone %q is not a registrable domain (community edition protects one registrable zone, e.g. example.com or example.com.cn)", zone)
 	}
 	return nil
 }
 
-func validateSite(zone string, s core.Site) error {
+func validateSite(zone string, s core.Site, listenHost string, listenPort int, panelHost string, panelPort int) error {
 	if s.Host == "" {
 		return fmt.Errorf("config: site host is required (zone %q)", zone)
 	}
 	if strings.Contains(s.Host, "*") {
 		return fmt.Errorf("config: site host %q is a wildcard; wildcard hosts require a commercial edition", s.Host)
 	}
-	if strings.ContainsAny(s.Host, "/:") || strings.Contains(s.Host, "://") {
+	// A colon is only legitimate inside a bare IPv6 literal;
+	// otherwise it means a port or scheme snuck in.
+	if strings.Contains(s.Host, "/") ||
+		(strings.Contains(s.Host, ":") && net.ParseIP(s.Host) == nil) {
 		return fmt.Errorf("config: site host %q must be a bare hostname without scheme, port or path", s.Host)
 	}
-	if net.ParseIP(s.Host) == nil && !validHostname(s.Host) {
+	if net.ParseIP(s.Host) == nil &&
+		(!validHostname(s.Host) || zonepkg.NormalizeHost(s.Host) != s.Host) {
 		return fmt.Errorf("config: invalid site host %q", s.Host)
 	}
-	// The site must be the zone itself or a subdomain of it. A bare-IP
-	// zone only matches that exact IP.
-	host := strings.ToLower(s.Host)
-	zoneLower := strings.ToLower(zone)
-	if host != zoneLower && !strings.HasSuffix(host, "."+zoneLower) {
+	// The site must belong to the zone and share its registrable
+	// domain, so no spelling trick places a foreign domain inside.
+	if !zonepkg.IsSubdomainOf(s.Host, zone) ||
+		zonepkg.RegistrableDomain(s.Host) != zone {
 		return fmt.Errorf("config: site host %q is not inside zone %q", s.Host, zone)
 	}
+	return validateUpstream(s, listenHost, listenPort, panelHost, panelPort)
+}
+
+// validateUpstream checks the origin URL. Private and loopback
+// upstreams are deliberately allowed: the operator configures the
+// origin and it commonly sits on the same host or LAN, so blocking
+// private addresses would break the product. What is rejected is
+// ambiguity (inet_aton IP spellings, unicode IDN, empty host, bad
+// port, credentials, query/fragment) and self-reference: an
+// upstream pointing at YingShield's own proxy port loops forever,
+// and one pointing at the panel port would publish the panel.
+func validateUpstream(s core.Site, listenHost string, listenPort int, panelHost string, panelPort int) error {
 	if s.Upstream == "" {
 		return fmt.Errorf("config: site %q upstream is required", s.Host)
+	}
+	if strings.ContainsAny(s.Upstream, " \t\r\n\\?#") {
+		return fmt.Errorf("config: site %q upstream %q must not contain whitespace, backslashes, a query or a fragment", s.Host, s.Upstream)
 	}
 	u, err := url.Parse(s.Upstream)
 	if err != nil {
@@ -215,14 +373,42 @@ func validateSite(zone string, s core.Site) error {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return fmt.Errorf("config: site %q upstream %q must use http or https", s.Host, s.Upstream)
 	}
-	if u.Host == "" {
-		return fmt.Errorf("config: site %q upstream %q must include a host", s.Host, s.Upstream)
-	}
 	if u.User != nil {
 		return fmt.Errorf("config: site %q upstream %q must not contain credentials", s.Host, s.Upstream)
 	}
-	if u.RawQuery != "" || u.Fragment != "" {
-		return fmt.Errorf("config: site %q upstream %q must not contain a query or fragment", s.Host, s.Upstream)
+	host := canonicalName(u.Hostname())
+	if host == "" {
+		return fmt.Errorf("config: site %q upstream %q must include a host", s.Host, s.Upstream)
+	}
+	if net.ParseIP(host) == nil && zonepkg.NormalizeHost(host) != host {
+		return fmt.Errorf("config: site %q upstream host %q is not a canonical hostname or IP (use punycode for IDN, dotted-quad for IPv4)", s.Host, u.Hostname())
+	}
+	port := 80
+	if u.Scheme == "https" {
+		port = 443
+	}
+	if u.Port() != "" {
+		n, err := strconv.Atoi(u.Port())
+		if err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("config: site %q upstream %q has invalid port %q", s.Host, s.Upstream, u.Port())
+		}
+		port = n
+	}
+	self := func(bindHost string, bindPort int) bool {
+		if port != bindPort {
+			return false
+		}
+		if host == "localhost" || host == bindHost {
+			return true
+		}
+		ip := net.ParseIP(host)
+		return ip != nil && (ip.IsLoopback() || ip.IsUnspecified())
+	}
+	if self(listenHost, listenPort) {
+		return fmt.Errorf("config: site %q upstream %q points at YingShield's own listen port (proxy loop)", s.Host, s.Upstream)
+	}
+	if self(panelHost, panelPort) {
+		return fmt.Errorf("config: site %q upstream %q points at the panel port (would publish the panel)", s.Host, s.Upstream)
 	}
 	return nil
 }

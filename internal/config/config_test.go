@@ -78,9 +78,6 @@ func TestLoadErrors(t *testing.T) {
 		"bad port":       `{"listen": ":99999"}`,
 		"same panel":     `{"listen": ":8080", "panel_listen": ":8080"}`,
 		"empty listen":   `{"listen": ""}`,
-		"two zones":      `{"zones": [{"zone": "a.com"}, {"zone": "b.com"}]}`,
-		"wildcard site":  `{"zones": [{"zone": "a.com", "sites": [{"host": "*.a.com", "upstream": "http://127.0.0.1:80"}]}]}`,
-		"wildcard zone":  `{"zones": [{"zone": "*.a.com"}]}`,
 		"host outside":   `{"zones": [{"zone": "a.com", "sites": [{"host": "b.com", "upstream": "http://127.0.0.1:80"}]}]}`,
 		"host with port": `{"zones": [{"zone": "a.com", "sites": [{"host": "a.com:8080", "upstream": "http://127.0.0.1:80"}]}]}`,
 		"bad upstream":   `{"zones": [{"zone": "a.com", "sites": [{"host": "a.com", "upstream": "ftp://127.0.0.1"}]}]}`,
@@ -123,8 +120,15 @@ func TestSiteLimit(t *testing.T) {
 	if _, err := Load(writeConfig(t, makeSites(MaxSites))); err != nil {
 		t.Fatalf("%d sites must be allowed: %v", MaxSites, err)
 	}
-	if _, err := Load(writeConfig(t, makeSites(MaxSites+1))); err == nil {
-		t.Fatalf("%d sites must be rejected", MaxSites+1)
+	// Over-limit creations are rejected individually; existing
+	// sites keep working and the config still loads.
+	cfg, err := Load(writeConfig(t, makeSites(MaxSites+1)))
+	if err != nil {
+		t.Fatalf("over-limit config must load: %v", err)
+	}
+	if len(cfg.Zones[0].Sites) != MaxSites || len(cfg.Warnings) != 1 {
+		t.Fatalf("kept %d sites, warnings %v; want %d sites, 1 rejection",
+			len(cfg.Zones[0].Sites), cfg.Warnings, MaxSites)
 	}
 }
 
@@ -132,7 +136,7 @@ func TestValidateDirectly(t *testing.T) {
 	cfg := Defaults()
 	cfg.Zones = []core.ZoneConfig{{
 		Zone:  "203.0.113.10",
-		Sites: []core.Site{{Host: "203.0.113.10", Upstream: "http://127.0.0.1:8080"}},
+		Sites: []core.Site{{Host: "203.0.113.10", Upstream: "http://127.0.0.1:18080"}},
 	}}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("bare-IP zone should validate: %v", err)

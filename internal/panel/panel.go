@@ -5,14 +5,38 @@
 // The panel depends only on the small interfaces defined here, so the
 // events/statistics implementation can evolve (or be replaced by a
 // commercial module) without import cycles. Standard library only.
+//
+// Security model: the panel is read-only (GET only, no state-changing
+// routes, so there is no CSRF surface to token-protect), but it does
+// disclose operational data (client IPs, probed paths, block reasons,
+// zone, version). Two modes:
+//
+//   - Deps.AuthToken set: every route except /healthz requires the
+//     token (Authorization: Bearer or X-YingShield-Panel-Token).
+//     Required whenever the panel listens on a non-loopback address.
+//     TODO(integration): cmd/yingshield must generate/persist a panel
+//     token in config and pass it here; commercial builds should
+//     replace the shared token with per-operator accounts + sessions.
+//   - No token: loopback-only development mode. Requests whose Host
+//     is not a loopback name are rejected, which blocks DNS-rebinding
+//     reads of a localhost panel from attacker websites. Operators
+//     fronting the panel with a local reverse proxy under another
+//     hostname must list it in Deps.AllowedHosts (and should set a
+//     token instead).
 package panel
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"html/template"
+	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/mc-yzy15/YingShield/internal/core"
 )
@@ -66,6 +90,16 @@ type Deps struct {
 	Level core.ProtectionLevel
 	// Version is the build version string, shown in the footer area.
 	Version string
+	// AuthToken, when non-empty, is required on every route except
+	// /healthz. Set it whenever the panel is reachable beyond
+	// loopback; without it the panel serves loopback Hosts only.
+	AuthToken string
+	// AllowedHosts optionally restricts acceptable Host headers
+	// (hostnames or IPs, port ignored). Loopback hosts are always
+	// allowed. When empty and AuthToken is set, any Host is accepted
+	// (authentication is the gate); when empty and no token is set,
+	// only loopback Hosts are accepted.
+	AllowedHosts []string
 }
 
 type handler struct {
@@ -89,7 +123,7 @@ func New(deps Deps) http.Handler {
 	mux.HandleFunc("GET /api/events", h.apiEvents)
 	mux.HandleFunc("GET /credits", h.credits)
 	mux.HandleFunc("GET /healthz", h.healthz)
-	return securityHeaders(mux)
+	return securityHeaders(h.guard(mux))
 }
 
 func securityHeaders(next http.Handler) http.Handler {
@@ -98,11 +132,98 @@ func securityHeaders(next http.Handler) http.Handler {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("X-Frame-Options", "DENY")
+		// The panel ships no scripts, images, fonts or forms; the
+		// only inline content is the <style> block.
 		h.Set("Content-Security-Policy",
-			"default-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'")
+			"default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'")
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
+		h.Set("Cross-Origin-Opener-Policy", "same-origin")
+		h.Set("X-Permitted-Cross-Domain-Policies", "none")
+		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
 		h.Set("Cache-Control", "no-store")
+		if r.TLS != nil {
+			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// guard enforces Host allowlisting (DNS-rebinding defence),
+// cross-site fetch rejection for the JSON API, and token auth.
+// /healthz is exempt from all three and discloses nothing beyond
+// liveness, so local monitoring keeps working.
+func (h *handler) guard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !h.hostAllowed(r.Host) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "host not allowed"})
+			return
+		}
+		// Browsers tag subresource/fetch requests; a cross-site tag
+		// on the API means another origin is probing the panel.
+		if strings.HasPrefix(r.URL.Path, "/api/") &&
+			r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-site request rejected"})
+			return
+		}
+		if h.deps.AuthToken != "" && !h.tokenOK(r) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="yingshield-panel"`)
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (h *handler) hostAllowed(hostport string) bool {
+	host := hostport
+	if hst, _, err := net.SplitHostPort(hostport); err == nil {
+		host = hst
+	}
+	host = strings.Trim(strings.ToLower(strings.TrimSpace(host)), "[]")
+	if isLoopbackHost(host) {
+		return true
+	}
+	for _, allowed := range h.deps.AllowedHosts {
+		a := strings.Trim(strings.ToLower(strings.TrimSpace(allowed)), "[]")
+		if hst, _, err := net.SplitHostPort(a); err == nil {
+			a = hst
+		}
+		if host == a {
+			return true
+		}
+	}
+	// No allowlist configured: authenticated mode accepts any Host
+	// (the token is the gate); unauthenticated mode is loopback-only.
+	return len(h.deps.AllowedHosts) == 0 && h.deps.AuthToken != ""
+}
+
+func isLoopbackHost(host string) bool {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// tokenOK compares SHA-256 digests in constant time so neither the
+// token length nor a matching prefix leaks through timing.
+func (h *handler) tokenOK(r *http.Request) bool {
+	presented := r.Header.Get("X-YingShield-Panel-Token")
+	if presented == "" {
+		if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+			presented = strings.TrimPrefix(auth, "Bearer ")
+		}
+	}
+	if presented == "" {
+		return false
+	}
+	want := sha256.Sum256([]byte(h.deps.AuthToken))
+	got := sha256.Sum256([]byte(presented))
+	return subtle.ConstantTimeCompare(want[:], got[:]) == 1
 }
 
 func (h *handler) stats() Stats {
@@ -116,7 +237,46 @@ func (h *handler) events(limit int) []Event {
 	if h.deps.Events == nil || limit <= 0 {
 		return nil
 	}
-	return h.deps.Events.Events(limit)
+	evts := h.deps.Events.Events(limit)
+	// Never trust the provider to honour the limit: a buggy or
+	// hostile EventLister must not bloat the response.
+	if len(evts) > limit {
+		evts = evts[:limit]
+	}
+	out := make([]Event, len(evts))
+	for i, e := range evts {
+		out[i] = sanitizeEvent(e)
+	}
+	return out
+}
+
+// Event fields are attacker-controlled (paths, hosts, reasons quoting
+// request data). html/template and encoding/json escape them, but
+// control/bidi characters and unbounded lengths still enable display
+// spoofing and response bloat, so fields are cleaned and capped.
+func sanitizeEvent(e Event) Event {
+	e.Host = cleanField(e.Host, 255)
+	e.ClientIP = cleanField(e.ClientIP, 64)
+	e.Method = cleanField(e.Method, 16)
+	e.Path = cleanField(e.Path, 512)
+	e.Action = cleanField(e.Action, 32)
+	e.Module = cleanField(e.Module, 64)
+	e.RuleID = cleanField(e.RuleID, 64)
+	e.Reason = cleanField(e.Reason, 256)
+	return e
+}
+
+func cleanField(s string, maxRunes int) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
+	if runes := []rune(s); len(runes) > maxRunes {
+		s = string(runes[:maxRunes]) + "…"
+	}
+	return s
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -126,17 +286,15 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func (h *handler) healthz(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"service": "yingshield-panel",
-	})
+	// Liveness only: no service/version fingerprint for scanners.
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (h *handler) apiStats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"zone":             h.deps.Zone,
-		"protection_level": string(h.deps.Level),
-		"version":          h.deps.Version,
+		"zone":             cleanField(h.deps.Zone, 255),
+		"protection_level": cleanField(string(h.deps.Level), 32),
+		"version":          cleanField(h.deps.Version, 64),
 		"stats":            h.stats(),
 		"generated_at":     time.Now().UTC().Format(time.RFC3339),
 	})
@@ -165,14 +323,16 @@ func (h *handler) apiEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 // credit is one third-party project listed on the credits page.
-// Kind distinguishes code we integrate from projects we only
-// reference, so attribution stays honest.
+// Kind records how each project relates to YingShield, so
+// attribution stays honest: YingShield's human verification is an
+// original implementation and no third-party CAPTCHA code is
+// integrated.
 type credit struct {
 	Name    string
 	Author  string
 	Repo    string
 	License string
-	Kind    string // 整合使用 / 功能参照 / 机制参照
+	Kind    string // 设计参照 / 功能参照 / 机制参照
 	Note    string
 }
 
@@ -182,8 +342,8 @@ var credits = []credit{
 		Author:  "altcha-org (BAU Software s.r.o.)",
 		Repo:    "https://github.com/altcha-org/altcha",
 		License: "MIT",
-		Kind:    "整合使用",
-		Note:    "人机验证 widget 与服务端库，PoW 机制，完全自部署。",
+		Kind:    "设计参照",
+		Note:    "自部署 PoW 人机验证的设计参照；瀛盾的人机验证为原创实现，未整合其代码。",
 	},
 	{
 		Name:    "Cap",
@@ -214,9 +374,9 @@ type pageData struct {
 
 func (h *handler) data() pageData {
 	return pageData{
-		Zone:    h.deps.Zone,
-		Level:   string(h.deps.Level),
-		Version: h.deps.Version,
+		Zone:    cleanField(h.deps.Zone, 255),
+		Level:   cleanField(string(h.deps.Level), 32),
+		Version: cleanField(h.deps.Version, 64),
 		Stats:   h.stats(),
 		Events:  h.events(20),
 		Credits: credits,
@@ -232,12 +392,16 @@ func (h *handler) credits(w http.ResponseWriter, r *http.Request) {
 }
 
 func render(w http.ResponseWriter, tmpl *template.Template, data pageData) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := tmpl.Execute(w, data); err != nil {
-		// Headers may already be sent; nothing useful left to do
-		// beyond ending the response.
+	// Buffer first so a template error yields a clean 500 instead of
+	// a truncated 200 page.
+	var buf bytes.Buffer
+	if err := tmpl.Execute(&buf, data); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "render failed"})
 		return
 	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+	_, _ = w.Write(buf.Bytes())
 }
 
 // Flat ink plus one accent; adapts to the system appearance via
@@ -336,8 +500,8 @@ var creditsTemplate = template.Must(template.New("credits").Parse(
 	pageHead + `
 {{define "title"}}开源致谢{{end}}
 <h1>开源致谢</h1>
-<p class="sub">YingShield 使用或参照了以下开源项目，在此致谢。
-整合使用的项目保留其版权与许可证声明；功能/机制参照为学习思路后自行实现。</p>
+<p class="sub">YingShield 参照了以下开源项目，在此致谢。
+瀛盾的人机验证为原创实现；设计/功能/机制参照均为学习思路后自行实现，未整合其代码。</p>
 <nav><a href="/">概览</a><a href="/credits">开源致谢</a><a href="/api/stats">API</a></nav>
 
 <table>

@@ -1,15 +1,18 @@
 # 开源致谢 / Credits
 
-瀛盾站在开源社区的肩膀上。以下项目被整合进瀛盾，或在功能与机制
-上被参照。我们把作者和仓库挂出来，是因为用了人家的成果，就该
-让人家被看见。
+瀛盾站在开源社区的肩膀上。以下项目在功能、机制或代码设计上
+被瀛盾参照。我们把作者和仓库挂出来，是因为参照了人家的成果，
+就该让人家被看见。
 
-YingShield builds on open-source work. The projects below are
-integrated into YingShield or referenced in its design. We credit
-their authors and repositories here, and in the product panel's
-credits page.
+瀛盾的人机验证是**原创实现**：不整合、不 vendor 以下任何项目
+的代码，ALTCHA、Cap、Anubis 都只是设计参照。
 
-## 整合使用 / Integrated
+YingShield's human verification is an **original implementation**.
+The projects below are design references only — none of their code
+is integrated or vendored. We credit their authors and
+repositories here, and in the product panel's credits page.
+
+## 设计参照 / Design reference
 
 ### ALTCHA
 
@@ -17,8 +20,9 @@ credits page.
 - 仓库：https://github.com/altcha-org/altcha
 - 官网：https://altcha.org
 - 许可证：MIT
-- 在瀛盾中的用途：人机验证组件与服务端工作量证明挑战的
-  发放/校验，完全自部署，访客数据不经过任何第三方。
+- 参照点：完全自部署的 PoW 人机验证形态、签名挑战参数、
+  无状态校验与难度成本模型。瀛盾的实现为自行编写，
+  不使用其 widget 或服务端库。
 
 ## 功能参照 / Feature reference
 

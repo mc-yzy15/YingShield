@@ -65,7 +65,9 @@ func testHandler() (http.Handler, *fakeEvents) {
 func get(t *testing.T, h http.Handler, path string) *httptest.ResponseRecorder {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Host = "127.0.0.1:8081" // unauthenticated panel is loopback-Host only
+	h.ServeHTTP(rec, req)
 	return rec
 }
 
@@ -171,7 +173,7 @@ func TestCredits(t *testing.T) {
 	body := rec.Body.String()
 	for _, want := range []string{
 		"开源致谢",
-		"ALTCHA", "MIT", "整合使用", "https://github.com/altcha-org/altcha",
+		"ALTCHA", "MIT", "设计参照", "原创实现", "https://github.com/altcha-org/altcha",
 		"Cap", "Apache-2.0", "功能参照", "https://github.com/tiagozip/cap",
 		"Anubis", "机制参照", "https://github.com/TecharoHQ/anubis",
 		"本项目由瀛光 AI 赞助", "https://ai.yzy15.dpdns.org",
@@ -179,6 +181,11 @@ func TestCredits(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("credits missing %q", want)
 		}
+	}
+	// Human verification is original; ALTCHA is a design reference
+	// only and must not be claimed as integrated.
+	if strings.Contains(body, "整合使用") {
+		t.Errorf("credits must not claim ALTCHA integration")
 	}
 }
 
@@ -218,7 +225,9 @@ func TestNilDeps(t *testing.T) {
 func TestMethodAndNotFound(t *testing.T) {
 	h, _ := testHandler()
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", nil))
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	req.Host = "127.0.0.1:8081"
+	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("POST / status = %d, want 405", rec.Code)
 	}

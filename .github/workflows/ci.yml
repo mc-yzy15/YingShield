@@ -7,10 +7,16 @@ on:
 permissions:
   contents: read
 
+# Cancel superseded runs on the same ref.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: gofmt, vet, test
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -34,4 +40,51 @@ jobs:
         run: go vet ./...
 
       - name: Test
-        run: go test ./...
+        run: go test -count=1 -shuffle=on ./...
+
+      - name: Build binary
+        run: CGO_ENABLED=0 go build -trimpath -o /tmp/yingshield ./cmd/yingshield
+
+  race:
+    name: race detector
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # ubuntu-latest ships gcc, which -race requires via CGO.
+      - name: Test with race detector
+        run: CGO_ENABLED=1 go test -race -count=1 ./...
+
+  staticcheck:
+    name: staticcheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Non-blocking for now: staticcheck supports the last two Go
+    # minor releases and may lag go.mod's Go version, which would
+    # fail this job for reasons unrelated to our code. Remove
+    # continue-on-error once it supports our Go version cleanly.
+    continue-on-error: true
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Staticcheck
+        uses: dominikh/staticcheck-action@v1
+        with:
+          version: latest
+          install-go: false
+          min-go-version: module

@@ -21,6 +21,61 @@ import (
 // constructed with a non-positive capacity.
 const DefaultCapacity = 10000
 
+// MaxCapacity caps NewMemoryStore so a bad config value cannot make
+// the process allocate an unbounded ring up front.
+const MaxCapacity = 1000000
+
+// Field length caps applied on Add. The ring bounds event count, but
+// Path/Host/Reason are attacker-influenced: without byte caps, a
+// flood of megabyte-long URLs would turn 10000 retained events into
+// gigabytes. Truncation keeps the identifying prefix.
+const (
+	maxRequestIDLen = 64
+	maxZoneLen      = 255
+	maxHostLen      = 255
+	maxIPLen        = 64
+	maxMethodLen    = 16
+	maxPathLen      = 512
+	maxModuleLen    = 64
+	maxRuleLen      = 64
+	maxReasonLen    = 512
+	maxEventScore   = 1000
+)
+
+func truncate(s string, max int) string {
+	if len(s) > max {
+		return s[:max]
+	}
+	return s
+}
+
+// sanitize bounds an event before storage: field lengths, score
+// range, and a known action (unknown actions record as Block, the
+// fail-closed verdict, so stored events always round-trip as JSON).
+func sanitize(e Event) Event {
+	e.RequestID = truncate(e.RequestID, maxRequestIDLen)
+	e.Zone = truncate(e.Zone, maxZoneLen)
+	e.Host = truncate(e.Host, maxHostLen)
+	e.IP = truncate(e.IP, maxIPLen)
+	e.Method = truncate(e.Method, maxMethodLen)
+	e.Path = truncate(e.Path, maxPathLen)
+	e.Module = truncate(e.Module, maxModuleLen)
+	e.Rule = truncate(e.Rule, maxRuleLen)
+	e.Reason = truncate(e.Reason, maxReasonLen)
+	if e.Score < 0 {
+		e.Score = 0
+	}
+	if e.Score > maxEventScore {
+		e.Score = maxEventScore
+	}
+	switch e.Action {
+	case core.ActionAllow, core.ActionBlock, core.ActionChallenge, core.ActionRateLimit, core.ActionLog:
+	default:
+		e.Action = core.ActionBlock
+	}
+	return e
+}
+
 // Event is one recorded decision about one request.
 type Event struct {
 	Time      time.Time
@@ -56,6 +111,11 @@ type eventJSON struct {
 
 // MarshalJSON encodes the event with Action as its string name.
 func (e Event) MarshalJSON() ([]byte, error) {
+	switch e.Action {
+	case core.ActionAllow, core.ActionBlock, core.ActionChallenge, core.ActionRateLimit, core.ActionLog:
+	default:
+		return nil, fmt.Errorf("events: cannot marshal unknown action %d", int(e.Action))
+	}
 	return json.Marshal(eventJSON{
 		Time:      e.Time,
 		RequestID: e.RequestID,
@@ -203,16 +263,27 @@ type MemoryStore struct {
 }
 
 // NewMemoryStore returns a store retaining at most capacity events.
-// A non-positive capacity uses DefaultCapacity.
+// A non-positive capacity uses DefaultCapacity; anything above
+// MaxCapacity is clamped to MaxCapacity.
 func NewMemoryStore(capacity int) *MemoryStore {
 	if capacity <= 0 {
 		capacity = DefaultCapacity
+	}
+	if capacity > MaxCapacity {
+		capacity = MaxCapacity
 	}
 	return &MemoryStore{buf: make([]Event, capacity)}
 }
 
 // Capacity returns the maximum number of retained events.
-func (s *MemoryStore) Capacity() int { return len(s.buf) }
+func (s *MemoryStore) Capacity() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.buf)
+}
 
 // Record implements Store.
 func (s *MemoryStore) Record(rc *core.RequestContext, d core.Decision) Event {
@@ -239,12 +310,20 @@ func (s *MemoryStore) Record(rc *core.RequestContext, d core.Decision) Event {
 	return e
 }
 
-// Add implements Store.
+// Add implements Store. The zero-value MemoryStore is usable: its
+// ring is allocated lazily at DefaultCapacity on first Add.
 func (s *MemoryStore) Add(e Event) {
+	if s == nil {
+		return
+	}
+	e = sanitize(e)
 	if e.Time.IsZero() {
 		e.Time = time.Now()
 	}
 	s.mu.Lock()
+	if len(s.buf) == 0 {
+		s.buf = make([]Event, DefaultCapacity)
+	}
 	if s.count == len(s.buf) {
 		s.dropped++
 	} else {
@@ -256,59 +335,86 @@ func (s *MemoryStore) Add(e Event) {
 	s.mu.Unlock()
 }
 
-// snapshot copies retained events in chronological order. Caller must
-// hold at least a read lock.
-func (s *MemoryStore) snapshot() []Event {
-	out := make([]Event, 0, s.count)
-	if s.count < len(s.buf) {
-		return append(out, s.buf[:s.count]...)
+// forEach calls fn for each retained event in chronological order.
+// Caller must hold at least a read lock. Iterating in place avoids
+// copying the whole ring on every panel poll.
+func (s *MemoryStore) forEach(fn func(Event)) {
+	if s.count == 0 || len(s.buf) == 0 {
+		return
 	}
-	out = append(out, s.buf[s.head:]...)
-	return append(out, s.buf[:s.head]...)
+	start := (s.head + len(s.buf) - s.count) % len(s.buf)
+	for i := 0; i < s.count; i++ {
+		fn(s.buf[(start+i)%len(s.buf)])
+	}
 }
 
 // Query implements Store.
 func (s *MemoryStore) Query(f Filter) []Event {
+	if s == nil {
+		return []Event{}
+	}
 	s.mu.RLock()
-	all := s.snapshot()
-	s.mu.RUnlock()
-
-	out := make([]Event, 0, len(all))
-	for _, e := range all {
+	defer s.mu.RUnlock()
+	if f.Limit > 0 {
+		// Keep only the most recent Limit matches in a small ring,
+		// so a broad filter cannot allocate for every retained event.
+		ring := make([]Event, 0, min(f.Limit, s.count))
+		next := 0
+		s.forEach(func(e Event) {
+			if !f.matches(e) {
+				return
+			}
+			if len(ring) < f.Limit {
+				ring = append(ring, e)
+			} else {
+				ring[next] = e
+				next = (next + 1) % f.Limit
+			}
+		})
+		if len(ring) < f.Limit || next == 0 {
+			return ring
+		}
+		out := make([]Event, 0, len(ring))
+		out = append(out, ring[next:]...)
+		return append(out, ring[:next]...)
+	}
+	out := []Event{}
+	s.forEach(func(e Event) {
 		if f.matches(e) {
 			out = append(out, e)
 		}
-	}
-	if f.Limit > 0 && len(out) > f.Limit {
-		out = out[len(out)-f.Limit:]
-	}
+	})
 	return out
 }
 
 // Stats implements Store.
 func (s *MemoryStore) Stats() Stats {
-	s.mu.RLock()
-	all := s.snapshot()
 	st := Stats{
-		Total:    len(all),
-		Recorded: s.recorded,
-		Dropped:  s.dropped,
 		ByAction: make(map[string]int),
 		ByModule: make(map[string]int),
 		ByHost:   make(map[string]int),
 	}
-	s.mu.RUnlock()
-
-	for _, e := range all {
+	if s == nil {
+		return st
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	st.Total = s.count
+	st.Recorded = s.recorded
+	st.Dropped = s.dropped
+	s.forEach(func(e Event) {
 		st.ByAction[e.Action.String()]++
 		st.ByModule[e.Module]++
 		st.ByHost[e.Host]++
-	}
+	})
 	return st
 }
 
 // Len implements Store.
 func (s *MemoryStore) Len() int {
+	if s == nil {
+		return 0
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.count

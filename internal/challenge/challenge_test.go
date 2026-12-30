@@ -95,7 +95,7 @@ func TestIssueEmptySecretFailsClosed(t *testing.T) {
 
 func TestDifficultyClamped(t *testing.T) {
 	challenge, _ := Issue(testSecret, 1000, time.Minute)
-	difficulty, _, ok := parseChallenge(testSecret, challenge)
+	difficulty, _, _, ok := parseChallenge(testSecret, challenge)
 	if !ok || difficulty != MaxDifficulty {
 		t.Errorf("difficulty = %d, ok = %v; want %d", difficulty, ok, MaxDifficulty)
 	}
@@ -155,7 +155,7 @@ func TestCookieExpired(t *testing.T) {
 }
 
 func TestProofCookie(t *testing.T) {
-	challenge, _ := Issue(testSecret, 10, time.Minute)
+	challenge, _ := IssueForHost(testSecret, "example.com", 10, time.Minute)
 	nonce := solve(t, challenge, 10)
 	cookie := &http.Cookie{Name: CookieName, Value: ProofCookieValue(challenge, nonce)}
 	if !IsProofCookie(cookie) {
@@ -183,7 +183,7 @@ func TestChallengePageGET(t *testing.T) {
 		t.Errorf("Cache-Control = %q, want no-store", got)
 	}
 	body := rec.Body.String()
-	for _, want := range []string{"Verifying your browser", "sha256Hex", "DIFFICULTY = 10", "v1.10."} {
+	for _, want := range []string{"Verifying your browser", "sha256Hex", "DIFFICULTY = 10", "v2.10."} {
 		if !strings.Contains(body, want) {
 			t.Errorf("page missing %q", want)
 		}
@@ -192,12 +192,13 @@ func TestChallengePageGET(t *testing.T) {
 
 func TestChallengePageVerifyPOST(t *testing.T) {
 	c := New(testSecret, 10)
-	challenge, _ := Issue(testSecret, 10, time.Minute)
+	challenge, _ := IssueForHost(testSecret, "example.com", 10, time.Minute)
 	nonce := solve(t, challenge, 10)
 
 	payload, _ := json.Marshal(map[string]string{"challenge": challenge, "nonce": nonce})
 	req := httptest.NewRequest(http.MethodPost,
 		"http://example.com/login?__yingshield_verify=1", strings.NewReader(string(payload)))
+	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	c.ChallengePage(rec, req)
 
@@ -231,6 +232,7 @@ func TestChallengePageVerifyPOSTRejectsBadProof(t *testing.T) {
 	}
 	req := httptest.NewRequest(http.MethodPost,
 		"http://example.com/login?__yingshield_verify=1", strings.NewReader(string(payload)))
+	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	c.ChallengePage(rec, req)
 	if rec.Code != http.StatusForbidden {

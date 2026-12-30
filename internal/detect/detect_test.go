@@ -201,8 +201,15 @@ func TestWindowExpiry(t *testing.T) {
 	}
 	clock.Advance(3 * time.Minute) // beyond the 2m window
 	d := inspect(t, m, browserReq("203.0.113.13", "/"))
+	// Short-window signals expire, but slow-probing memory
+	// (LongWindow) intentionally still remembers the 5 probes.
+	if !strings.Contains(d.Reason, "slow-probed") {
+		t.Fatalf("after window expiry score=%d reason=%q, want slow-probe memory", d.Score, d.Reason)
+	}
+	clock.Advance(2 * time.Hour) // beyond LongWindow too
+	d = inspect(t, m, browserReq("203.0.113.13", "/"))
 	if d.Score != 0 {
-		t.Fatalf("after window expiry score=%d reason=%q, want 0", d.Score, d.Reason)
+		t.Fatalf("after long window expiry score=%d reason=%q, want 0", d.Score, d.Reason)
 	}
 }
 

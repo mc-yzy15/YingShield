@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -97,17 +98,22 @@ func buildHandlers(cfg *config.Config, secret []byte) (proxyHandler, panelHandle
 	store := events.NewMemoryStore(0)
 	challenger := challenge.New(secret, preset.difficulty)
 
+	// Shared module instances: verified and unverified traffic draw
+	// from the same rate-limit buckets, so solving a challenge does
+	// not double a client's quota.
+	ruleEngine := rules.Default()
+	limiter := ratelimit.New(preset.rateLimit, preset.rateWindow)
 	pipe := pipeline.New(
-		rules.Default(),
+		ruleEngine,
 		detect.New(),
-		ratelimit.New(preset.rateLimit, preset.rateWindow),
+		limiter,
 	).WithOptions(pipeline.WithScoreThreshold(preset.scoreThreshold))
 
 	inspect := func(ctx context.Context, rc *core.RequestContext) core.Decision {
 		if cookie := cookieFromHeaders(rc.Headers); cookie != nil &&
 			challenge.CheckCookie(secret, rc.Host, cookie) {
 			rc.Verified = true
-			decision := core.Decision{Action: core.ActionAllow, Module: "challenge", Reason: "verified cookie"}
+			decision := inspectVerified(ctx, rc, ruleEngine, limiter)
 			store.Record(rc, decision)
 			return decision
 		}
@@ -116,7 +122,15 @@ func buildHandlers(cfg *config.Config, secret []byte) (proxyHandler, panelHandle
 		return decision
 	}
 
-	proxyHandler = proxy.New(cfg.Zones, inspect, proxy.WithChallengeHandler(challenger))
+	proxyOpts := []proxy.Option{proxy.WithChallengeHandler(challenger)}
+	if cfg.TrustProxy {
+		hops := cfg.TrustedProxyHops
+		if hops <= 0 {
+			hops = 1
+		}
+		proxyOpts = append(proxyOpts, proxy.WithTrustedProxyHops(hops))
+	}
+	proxyHandler = proxy.New(cfg.Zones, inspect, proxyOpts...)
 
 	zone := ""
 	if len(cfg.Zones) > 0 {
@@ -125,9 +139,32 @@ func buildHandlers(cfg *config.Config, secret []byte) (proxyHandler, panelHandle
 	adapter := panelAdapter{store: store}
 	panelHandler = panel.New(panel.Deps{
 		Stats: adapter, Events: adapter, Zone: zone,
-		Level: cfg.Level, Version: version,
+		Level: cfg.Level, Version: version, AuthToken: cfg.PanelToken,
 	})
 	return proxyHandler, panelHandler
+}
+
+// inspectVerified is the narrowed bypass for clients holding a valid
+// challenge cookie. Solving a PoW proves CPU was spent, not that the
+// client is benign, so a verified cookie must never be a free pass:
+// hard rule blocks (e.g. .env probes, injection shapes) and rate
+// limits still apply. What verification does skip is behaviour-chain
+// scoring and score-threshold challenges — re-challenging a client
+// that just solved one would loop — and rule-level Challenge actions
+// are treated as satisfied. Rule Log/score decisions are recorded on
+// rc for the event log but do not enforce.
+func inspectVerified(ctx context.Context, rc *core.RequestContext, ruleEngine, limiter core.Module) core.Decision {
+	ruleDecision := ruleEngine.Inspect(ctx, rc)
+	rc.Decisions = append(rc.Decisions, ruleDecision)
+	if ruleDecision.Action == core.ActionBlock {
+		return ruleDecision
+	}
+	limitDecision := limiter.Inspect(ctx, rc)
+	rc.Decisions = append(rc.Decisions, limitDecision)
+	if limitDecision.Action == core.ActionRateLimit {
+		return limitDecision
+	}
+	return core.Decision{Action: core.ActionAllow, Module: "challenge", Reason: "verified cookie (rules and rate limit still applied)"}
 }
 
 func cookieFromHeaders(h http.Header) *http.Cookie {
@@ -137,6 +174,108 @@ func cookieFromHeaders(h http.Header) *http.Cookie {
 		return nil
 	}
 	return cookie
+}
+
+// newServers builds the proxy and panel servers with slowloris
+// defences. The proxy deliberately has no WriteTimeout and no
+// whole-request ReadTimeout: it fronts streaming (SSE/LLM) and
+// long-upload upstreams, and a fixed cap would sever legitimate
+// traffic; header trickle and idle keep-alives — the cheap
+// slowloris vectors — are bounded instead. The panel serves only
+// small local pages, so it gets strict timeouts across the board.
+// A nil panel server means the panel is disabled (empty
+// panel_listen); it must never fall through to http.Server's
+// default ":http" on all interfaces.
+func newServers(cfg *config.Config, proxyHandler, panelHandler http.Handler) (proxySrv, panelSrv *http.Server) {
+	proxySrv = &http.Server{
+		Addr:              cfg.Listen,
+		Handler:           proxyHandler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    256 << 10,
+	}
+	if cfg.PanelListen == "" {
+		return proxySrv, nil
+	}
+	panelSrv = &http.Server{
+		Addr:              cfg.PanelListen,
+		Handler:           panelHandler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	}
+	return proxySrv, panelSrv
+}
+
+// isLoopbackListen reports whether addr binds only loopback. Empty
+// host, wildcards, hostnames and non-loopback IPs are all treated as
+// exposed: the panel has no authentication yet, so anything that is
+// not provably loopback must be called out.
+func isLoopbackListen(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// serveServers binds every listener before serving any of them, so a
+// bind failure (port taken, proxy/panel address collision that
+// string comparison missed) fails startup cleanly instead of
+// leaving a half-up process. On shutdown signal or a serve error it
+// gracefully drains the rest, force-closing whatever outlives the
+// drain deadline, and reports shutdown failures instead of
+// swallowing them. A second signal during drain restores the
+// default disposition via stop, so an impatient operator can kill.
+func serveServers(ctx context.Context, stop context.CancelFunc, servers ...*http.Server) error {
+	type bound struct {
+		srv *http.Server
+		ln  net.Listener
+	}
+	var boundServers []bound
+	for _, srv := range servers {
+		if srv == nil {
+			continue
+		}
+		ln, err := net.Listen("tcp", srv.Addr)
+		if err != nil {
+			for _, b := range boundServers {
+				_ = b.ln.Close()
+			}
+			return fmt.Errorf("listen %s: %w", srv.Addr, err)
+		}
+		boundServers = append(boundServers, bound{srv, ln})
+	}
+
+	errCh := make(chan error, len(boundServers))
+	for _, b := range boundServers {
+		go func(b bound) { errCh <- b.srv.Serve(b.ln) }(b)
+	}
+
+	var serveErr error
+	select {
+	case <-ctx.Done():
+		slog.Info("shutting down")
+		stop() // second signal now terminates immediately
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErr = err
+		}
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, b := range boundServers {
+		if err := b.srv.Shutdown(shutdownCtx); err != nil {
+			slog.Warn("graceful shutdown incomplete, force-closing", "addr", b.srv.Addr, "err", err)
+			_ = b.srv.Close()
+		}
+	}
+	slog.Info("shutdown complete")
+	return serveErr
 }
 
 func loadConfig(path string, explicit bool) (*config.Config, error) {
@@ -157,6 +296,9 @@ func run(args []string, stdout io.Writer) error {
 	configPath := fs.String("config", defaultConfigPath, "path to JSON config file")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 	if fs.NArg() > 0 {
@@ -177,8 +319,23 @@ func run(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	for _, warning := range cfg.Warnings {
+		slog.Warn("community limit", "detail", warning)
+	}
+	warnConfigPermissions(*configPath)
+	if len(cfg.Zones) == 0 {
+		slog.Warn("no zone configured; proxy will 404 every host until a zone is added")
+	}
+	if cfg.PanelListen == "" {
+		slog.Info("panel disabled (panel_listen is empty)")
+	} else if !isLoopbackListen(cfg.PanelListen) {
+		slog.Warn("panel is bound beyond loopback and has no authentication; anyone who can reach it can read stats and events", "addr", cfg.PanelListen)
+	}
 
 	secret := []byte(cfg.ChallengeSecret)
+	if len(secret) > 0 && len(secret) < 32 {
+		slog.Warn("challenge_secret is short; use at least 32 random characters — it signs verified cookies", "length", len(secret))
+	}
 	if len(secret) == 0 {
 		buf := make([]byte, 32)
 		if _, err := rand.Read(buf); err != nil {
@@ -189,37 +346,26 @@ func run(args []string, stdout io.Writer) error {
 	}
 
 	proxyHandler, panelHandler := buildHandlers(cfg, secret)
-	proxySrv := &http.Server{Addr: cfg.Listen, Handler: proxyHandler, ReadHeaderTimeout: 10 * time.Second}
-	panelSrv := &http.Server{Addr: cfg.PanelListen, Handler: panelHandler, ReadHeaderTimeout: 10 * time.Second}
+	proxySrv, panelSrv := newServers(cfg, proxyHandler, panelHandler)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	errCh := make(chan error, 2)
-	go func() {
-		slog.Info("yingshield proxy listening", "addr", cfg.Listen, "level", cfg.Level, "zones", len(cfg.Zones), "version", version)
-		errCh <- proxySrv.ListenAndServe()
-	}()
-	go func() {
-		slog.Info("yingshield panel listening", "addr", cfg.PanelListen)
-		errCh <- panelSrv.ListenAndServe()
-	}()
+	slog.Info("yingshield starting", "proxy_addr", cfg.Listen, "panel_addr", cfg.PanelListen, "level", cfg.Level, "zones", len(cfg.Zones), "version", version)
+	return serveServers(ctx, stop, proxySrv, panelSrv)
+}
 
-	select {
-	case <-ctx.Done():
-		slog.Info("shutting down")
-	case err := <-errCh:
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return err
-		}
+// warnConfigPermissions flags a group/world-readable config file: it
+// may carry challenge_secret, and anyone who reads it can forge
+// verified cookies.
+func warnConfigPermissions(path string) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return // missing default config already warned about
 	}
-
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_ = proxySrv.Shutdown(shutdownCtx)
-	_ = panelSrv.Shutdown(shutdownCtx)
-	slog.Info("shutdown complete")
-	return nil
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		slog.Warn("config file is group/world-accessible; chmod 600 it if it contains challenge_secret", "path", path, "perm", perm.String())
+	}
 }
 
 func main() {

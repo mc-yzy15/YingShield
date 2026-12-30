@@ -1,9 +1,13 @@
 package challenge
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -17,6 +21,45 @@ type Challenger struct {
 	// SecureCookies sets the Secure attribute on the verified
 	// cookie. It is also set automatically on TLS requests.
 	SecureCookies bool
+
+	// spent records redeemed challenges (hash -> challenge expiry)
+	// so one solution mints exactly one verified cookie, instead
+	// of being replayable by anyone until the challenge expires.
+	// In-memory only: a restart (or a second replica) forgets.
+	mu    sync.Mutex
+	spent map[[32]byte]time.Time
+}
+
+// maxSpentEntries bounds the single-use registry. Entries live at
+// most MaxChallengeTTL; filling it requires that many valid PoW
+// solutions, which is the expensive part by design.
+const maxSpentEntries = 100000
+
+// redeem marks challenge as spent, reporting false if it already
+// was (replay) or the registry is full of unexpired entries.
+func (c *Challenger) redeem(challenge string, expires time.Time) bool {
+	key := sha256.Sum256([]byte(challenge))
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.spent == nil {
+		c.spent = make(map[[32]byte]time.Time)
+	}
+	if _, seen := c.spent[key]; seen {
+		return false
+	}
+	if len(c.spent) >= 1024 {
+		for k, exp := range c.spent {
+			if !now.Before(exp) {
+				delete(c.spent, k)
+			}
+		}
+	}
+	if len(c.spent) >= maxSpentEntries {
+		return false
+	}
+	c.spent[key] = expires
+	return true
 }
 
 // New returns a Challenger with default TTLs.
@@ -24,11 +67,45 @@ func New(secret []byte, difficulty int) *Challenger {
 	return &Challenger{Secret: secret, Difficulty: difficulty}
 }
 
+// MinDifficulty floors Challenger difficulty: a negative or tiny
+// configured value must not silently turn the check into a no-op.
+const MinDifficulty = 8
+
 func (c *Challenger) difficulty() int {
+	// One clamped value feeds both Issue and the page's JS.
+	// Previously Difficulty > MaxDifficulty issued a 32-bit
+	// challenge while the page told JS to solve the raw value,
+	// which could never finish.
 	if c.Difficulty == 0 {
 		return DefaultDifficulty
 	}
+	if c.Difficulty < MinDifficulty {
+		return MinDifficulty
+	}
+	if c.Difficulty > MaxDifficulty {
+		return MaxDifficulty
+	}
 	return c.Difficulty
+}
+
+func (c *Challenger) challengeTTL() time.Duration {
+	if c.ChallengeTTL <= 0 {
+		return DefaultChallengeTTL
+	}
+	if c.ChallengeTTL > MaxChallengeTTL {
+		return MaxChallengeTTL
+	}
+	return c.ChallengeTTL
+}
+
+func (c *Challenger) cookieTTL() time.Duration {
+	if c.CookieTTL <= 0 {
+		return DefaultCookieTTL
+	}
+	if c.CookieTTL > MaxCookieTTL {
+		return MaxCookieTTL
+	}
+	return c.CookieTTL
 }
 
 // ServeHTTP lets a Challenger be used directly as an http.Handler.
@@ -46,7 +123,7 @@ func (c *Challenger) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 //     verifies the proof and, on success, sets the signed,
 //     host-bound verified cookie (204). Failure is 403.
 func (c *Challenger) ChallengePage(w http.ResponseWriter, r *http.Request) {
-	if len(c.Secret) == 0 {
+	if !validSecret(c.Secret) {
 		http.Error(w, "challenge unavailable", http.StatusInternalServerError)
 		return
 	}
@@ -54,7 +131,7 @@ func (c *Challenger) ChallengePage(w http.ResponseWriter, r *http.Request) {
 		c.verifySubmission(w, r)
 		return
 	}
-	challenge, _ := Issue(c.Secret, c.difficulty(), c.ChallengeTTL)
+	challenge, _ := IssueForHost(c.Secret, r.Host, c.difficulty(), c.challengeTTL())
 	if challenge == "" {
 		http.Error(w, "challenge unavailable", http.StatusInternalServerError)
 		return
@@ -66,22 +143,54 @@ func (c *Challenger) ChallengePage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-YingShield-Challenge", "1")
+	w.Header().Set("Content-Security-Policy",
+		"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.WriteHeader(http.StatusOK)
 	fmt.Fprintf(w, challengePageHTML, challengeJSON, c.difficulty(), cookieNameJSON)
 }
 
 func (c *Challenger) verifySubmission(w http.ResponseWriter, r *http.Request) {
+	reject := func() {
+		w.Header().Set("Cache-Control", "no-store")
+		http.Error(w, "verification failed", http.StatusForbidden)
+	}
+	// Require JSON: a cross-site simple request (text/plain form
+	// post) must not be able to redeem a solution into a cookie
+	// in a victim's browser.
+	if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		reject()
+		return
+	}
 	var body struct {
 		Challenge string `json:"challenge"`
 		Nonce     string `json:"nonce"`
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
-	if err := dec.Decode(&body); err != nil || !Verify(c.Secret, body.Challenge, body.Nonce) {
-		w.Header().Set("Cache-Control", "no-store")
-		http.Error(w, "verification failed", http.StatusForbidden)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		reject()
 		return
 	}
-	cookie := MakeCookie(c.Secret, r.Host, c.CookieTTL)
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		reject()
+		return
+	}
+	if !VerifyForHost(c.Secret, r.Host, body.Challenge, body.Nonce) {
+		reject()
+		return
+	}
+	_, expires, _, ok := parseChallenge(c.Secret, body.Challenge)
+	if !ok || !c.redeem(body.Challenge, expires) {
+		reject() // replay of an already-redeemed solution
+		return
+	}
+	cookie := MakeCookie(c.Secret, r.Host, c.cookieTTL())
+	if cookie == nil {
+		reject()
+		return
+	}
 	if c.SecureCookies || r.TLS != nil {
 		cookie.Secure = true
 	}
@@ -200,12 +309,14 @@ function leadingZeroBitsHex(hex) {
 }
 
 var nonce = 0;
+var deadline = Date.now() + 240000; // challenge expires; get a fresh one
 function finish(found) {
   var status = document.getElementById("status");
   status.textContent = "Check complete. Continuing...";
   function fallback() {
+    var secure = window.location.protocol === "https:" ? "; secure" : "";
     document.cookie = COOKIE_NAME + "=p1." + CHALLENGE + "." + found +
-      "; path=/; max-age=300; samesite=lax";
+      "; path=/; max-age=300; samesite=lax" + secure;
     window.location.reload();
   }
   if (!window.fetch) { fallback(); return; }
@@ -215,10 +326,14 @@ function finish(found) {
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify({challenge: CHALLENGE, nonce: String(found)})
   }).then(function (resp) {
-    if (resp.ok) { window.location.reload(); } else { fallback(); }
+    // On HTTP rejection (expired/replayed) a proof cookie would
+    // be rejected too; reload for a fresh challenge instead of
+    // looping on a dead proof. Fallback is for network failure.
+    window.location.reload();
   }).catch(fallback);
 }
 function step() {
+  if (Date.now() > deadline) { window.location.reload(); return; }
   var end = nonce + 4000;
   while (nonce < end) {
     var hex = sha256Hex(CHALLENGE + ":" + nonce);

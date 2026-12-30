@@ -20,6 +20,8 @@ package pipeline
 import (
 	"context"
 	"fmt"
+	"reflect"
+	"sync/atomic"
 
 	"github.com/mc-yzy15/YingShield/internal/core"
 )
@@ -28,13 +30,20 @@ import (
 // pipeline issues a Challenge when no module enforced anything itself.
 const DefaultScoreThreshold = 100
 
+// MaxDecisionScore caps one module's score contribution. Scores are
+// clamped into [0, MaxDecisionScore]: a negative score must never
+// cancel other modules' findings, and a huge score must never
+// overflow the accumulated total past the threshold check.
+const MaxDecisionScore = 1000
+
 // Pipeline is an ordered chain of detection modules. It is safe for
 // concurrent use as long as its modules are; each request must use its
-// own RequestContext. Configure options before first use.
+// own RequestContext. Options may be applied while serving (they are
+// stored atomically), but the module list is fixed at New.
 type Pipeline struct {
 	modules         []core.Module
-	scoreThreshold  int
-	observationMode bool
+	scoreThreshold  atomic.Int64
+	observationMode atomic.Bool
 }
 
 // Option configures a Pipeline. Apply options with WithOptions.
@@ -44,14 +53,14 @@ type Option func(*Pipeline)
 // pipeline-issued Challenge. A non-positive threshold disables the
 // score check entirely.
 func WithScoreThreshold(threshold int) Option {
-	return func(p *Pipeline) { p.scoreThreshold = threshold }
+	return func(p *Pipeline) { p.scoreThreshold.Store(int64(threshold)) }
 }
 
 // WithObservationMode enables or disables observation mode, in which
 // Block, Challenge and RateLimit decisions are converted to Log and
 // never enforced.
 func WithObservationMode(enabled bool) Option {
-	return func(p *Pipeline) { p.observationMode = enabled }
+	return func(p *Pipeline) { p.observationMode.Store(enabled) }
 }
 
 // ObservationMode enables observation mode. It is shorthand for
@@ -63,13 +72,29 @@ func ObservationMode() Option {
 // New returns a Pipeline that runs modules in the order given.
 // Nil modules are ignored.
 func New(modules ...core.Module) *Pipeline {
-	p := &Pipeline{scoreThreshold: DefaultScoreThreshold}
+	p := &Pipeline{}
+	p.scoreThreshold.Store(DefaultScoreThreshold)
 	for _, m := range modules {
-		if m != nil {
+		if !isNilModule(m) {
 			p.modules = append(p.modules, m)
 		}
 	}
 	return p
+}
+
+// isNilModule reports whether m is nil, including a typed nil
+// ((*T)(nil)) hiding inside the interface, which would panic on use.
+func isNilModule(m core.Module) bool {
+	if m == nil {
+		return true
+	}
+	v := reflect.ValueOf(m)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
+	}
 }
 
 // WithOptions applies options and returns the pipeline, for chaining:
@@ -93,48 +118,82 @@ func (p *Pipeline) Modules() []core.Module {
 }
 
 // ScoreThreshold returns the configured score threshold.
-func (p *Pipeline) ScoreThreshold() int { return p.scoreThreshold }
+func (p *Pipeline) ScoreThreshold() int { return int(p.scoreThreshold.Load()) }
 
 // IsObservationMode reports whether observation mode is enabled.
-func (p *Pipeline) IsObservationMode() bool { return p.observationMode }
+func (p *Pipeline) IsObservationMode() bool { return p.observationMode.Load() }
 
 // Inspect runs the pipeline against one request and returns the final
 // verdict. Each module decision is appended to rc.Decisions.
+//
+// Fail-closed rules: an unknown Action, a panicking module, or a
+// cancelled context all become Block (Log in observation mode, which
+// must never enforce). A buggy or hostile module must not be able to
+// wave a request through by returning garbage.
 func (p *Pipeline) Inspect(ctx context.Context, rc *core.RequestContext) core.Decision {
 	if rc == nil {
 		return core.Decision{Action: core.ActionAllow, Module: "pipeline", Reason: "no request context"}
 	}
+	if p == nil {
+		return core.Decision{Action: core.ActionBlock, Module: "pipeline", RuleID: "nil_pipeline", Reason: "pipeline not configured"}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	observation := p.observationMode.Load()
+	threshold := int(p.scoreThreshold.Load())
 
 	var firstObserved *core.Decision
+	enforce := func(d core.Decision) (core.Decision, bool) {
+		// Returns (verdict, stop). In observation mode enforcing
+		// decisions become Log and the pipeline keeps running.
+		if !observation {
+			rc.Decisions = append(rc.Decisions, d)
+			return d, true
+		}
+		d = observe(d)
+		rc.Decisions = append(rc.Decisions, d)
+		if firstObserved == nil {
+			observed := d
+			firstObserved = &observed
+		}
+		return d, false
+	}
+
 	for _, m := range p.modules {
-		d := m.Inspect(ctx, rc)
-		if d.Module == "" {
-			d.Module = m.Name()
+		if ctx.Err() != nil {
+			d := core.Decision{Action: core.ActionBlock, Module: "pipeline", RuleID: "context_cancelled", Reason: "request context cancelled"}
+			if verdict, stop := enforce(d); stop {
+				return verdict
+			}
+			break
+		}
+		d := inspectModule(ctx, m, rc)
+		d.Score = clampScore(d.Score)
+		if !validAction(d.Action) {
+			d.Action = core.ActionBlock
+			if d.RuleID == "" {
+				d.RuleID = "invalid_action"
+			}
+			d.Reason = "module returned an unknown action; failing closed"
 		}
 		if isEnforcing(d.Action) {
-			if !p.observationMode {
-				rc.Decisions = append(rc.Decisions, d)
-				return d
-			}
-			d = observe(d)
-			rc.Decisions = append(rc.Decisions, d)
-			if firstObserved == nil {
-				observed := d
-				firstObserved = &observed
+			if verdict, stop := enforce(d); stop {
+				return verdict
 			}
 			continue
 		}
 		rc.Decisions = append(rc.Decisions, d)
 	}
 
-	if p.scoreThreshold > 0 && rc.TotalScore() >= p.scoreThreshold {
+	if threshold > 0 && totalScore(rc) >= threshold {
 		d := core.Decision{
 			Action: core.ActionChallenge,
 			Module: "pipeline",
 			RuleID: "score_threshold",
-			Reason: fmt.Sprintf("risk score %d reached threshold %d", rc.TotalScore(), p.scoreThreshold),
+			Reason: fmt.Sprintf("risk score %d reached threshold %d", totalScore(rc), threshold),
 		}
-		if p.observationMode {
+		if observation {
 			d = observe(d)
 			rc.Decisions = append(rc.Decisions, d)
 			if firstObserved != nil {
@@ -150,6 +209,69 @@ func (p *Pipeline) Inspect(ctx context.Context, rc *core.RequestContext) core.De
 		return *firstObserved
 	}
 	return core.Decision{Action: core.ActionAllow, Module: "pipeline", Reason: "no module enforced an action"}
+}
+
+// inspectModule runs one module, converting a panic into a Block
+// decision. The panic value is deliberately not copied into the
+// reason: it may contain secrets, and it reaches logs and the panel.
+func inspectModule(ctx context.Context, m core.Module, rc *core.RequestContext) (d core.Decision) {
+	defer func() {
+		if recover() != nil {
+			d = core.Decision{
+				Action: core.ActionBlock,
+				Module: safeName(m),
+				RuleID: "module_panic",
+				Reason: "module panicked; failing closed",
+			}
+		}
+	}()
+	d = m.Inspect(ctx, rc)
+	if d.Module == "" {
+		d.Module = m.Name()
+	}
+	return d
+}
+
+func safeName(m core.Module) (name string) {
+	defer func() {
+		if recover() != nil || name == "" {
+			name = "unknown"
+		}
+	}()
+	return m.Name()
+}
+
+func validAction(a core.Action) bool {
+	switch a {
+	case core.ActionAllow, core.ActionBlock, core.ActionChallenge, core.ActionRateLimit, core.ActionLog:
+		return true
+	default:
+		return false
+	}
+}
+
+func clampScore(score int) int {
+	if score < 0 {
+		return 0
+	}
+	if score > MaxDecisionScore {
+		return MaxDecisionScore
+	}
+	return score
+}
+
+// totalScore sums decision scores with saturation, so pre-populated
+// or extreme scores cannot overflow int and wrap below the threshold.
+func totalScore(rc *core.RequestContext) int {
+	total := 0
+	for _, d := range rc.Decisions {
+		s := clampScore(d.Score)
+		if total > MaxDecisionScore*1024-s {
+			return MaxDecisionScore * 1024
+		}
+		total += s
+	}
+	return total
 }
 
 func isEnforcing(a core.Action) bool {

@@ -9,6 +9,16 @@
 // too. When several rules match, Inspect returns the decision with
 // the highest severity action (block > rate_limit > challenge > log
 // > allow), breaking ties by the higher score, then by rule order.
+//
+// Before matching, request fields and rule patterns are canonicalised
+// the same way (see normalize.go): bounded repeated percent-decoding,
+// %u and numeric HTML entity decoding, overlong UTF-8 and fullwidth /
+// homoglyph separator folding, backslash-to-slash, semicolon path
+// parameter stripping, duplicate-slash and "/./" collapsing, and SQL
+// comment / whitespace folding in the query. This closes the classic
+// encoding evasions (double encoding, /..;/, union%20select, ...)
+// without each rule having to enumerate encodings. A literal NUL byte
+// canonicalises to the text "%00" so rules can still match it.
 package rules
 
 import (
@@ -30,6 +40,7 @@ type Rule struct {
 
 	PathContains      string
 	PathPrefix        string
+	PathSuffix        string // canonicalised path must end with this
 	QueryContains     string
 	UserAgentContains string
 	Method            string
@@ -55,15 +66,16 @@ var _ core.Module = (*Engine)(nil)
 func New(rules []Rule) *Engine {
 	normalised := make([]Rule, len(rules))
 	for i, r := range rules {
-		r.PathContains = strings.ToLower(r.PathContains)
-		r.PathPrefix = strings.ToLower(r.PathPrefix)
-		r.QueryContains = strings.ToLower(r.QueryContains)
-		r.UserAgentContains = strings.ToLower(r.UserAgentContains)
+		r.PathContains = normalizePathPattern(r.PathContains)
+		r.PathPrefix = normalizePathPattern(r.PathPrefix)
+		r.PathSuffix = normalizePathPattern(r.PathSuffix)
+		r.QueryContains = normalizeQuery(r.QueryContains)
+		r.UserAgentContains = normalizeText(r.UserAgentContains)
 		r.Method = strings.ToUpper(r.Method)
 		if r.HeaderName != "" {
 			r.HeaderName = textproto.CanonicalMIMEHeaderKey(r.HeaderName)
 		}
-		r.HeaderContains = strings.ToLower(r.HeaderContains)
+		r.HeaderContains = normalizeText(r.HeaderContains)
 		normalised[i] = r
 	}
 	return &Engine{rules: normalised}
@@ -109,9 +121,9 @@ func (e *Engine) Inspect(_ context.Context, rc *core.RequestContext) core.Decisi
 		return allow
 	}
 
-	path := strings.ToLower(rc.Path)
-	query := strings.ToLower(rc.Query)
-	ua := strings.ToLower(rc.UserAgent)
+	path := normalizePath(rc.Path)
+	query := normalizeQuery(rc.Query)
+	ua := normalizeText(rc.UserAgent)
 	method := strings.ToUpper(rc.Method)
 
 	var best *Rule
@@ -152,6 +164,9 @@ func (r *Rule) matches(path, query, ua, method string, rc *core.RequestContext) 
 	if r.PathPrefix != "" && !strings.HasPrefix(path, r.PathPrefix) {
 		return false
 	}
+	if r.PathSuffix != "" && !strings.HasSuffix(path, r.PathSuffix) {
+		return false
+	}
 	if r.QueryContains != "" && !strings.Contains(query, r.QueryContains) {
 		return false
 	}
@@ -167,7 +182,7 @@ func (r *Rule) matches(path, query, ua, method string, rc *core.RequestContext) 
 		}
 		found := false
 		for _, v := range rc.Headers.Values(r.HeaderName) {
-			if strings.Contains(strings.ToLower(v), r.HeaderContains) {
+			if strings.Contains(normalizeText(v), r.HeaderContains) {
 				found = true
 				break
 			}
@@ -195,28 +210,45 @@ func (r *Rule) matches(path, query, ua, method string, rc *core.RequestContext) 
 func DefaultRules() []Rule {
 	return []Rule{
 		// --- Sensitive file / source disclosure probes: block. ---
-		{ID: "YS-R-001", Name: "environment file probe", Action: core.ActionBlock, Score: 70, PathContains: "/.env"},
-		{ID: "YS-R-002", Name: "git metadata probe", Action: core.ActionBlock, Score: 70, PathContains: "/.git/"},
-		{ID: "YS-R-003", Name: "cloud credentials probe", Action: core.ActionBlock, Score: 80, PathContains: "/.aws/credentials"},
-		{ID: "YS-R-004", Name: "ssh key material probe", Action: core.ActionBlock, Score: 80, PathContains: "/.ssh/"},
-		{ID: "YS-R-005", Name: "web server config probe", Action: core.ActionBlock, Score: 60, PathContains: "/web.config"},
-		{ID: "YS-R-006", Name: "backup file probe", Action: core.ActionChallenge, Score: 50, PathContains: ".bak"},
-		{ID: "YS-R-007", Name: "database dump probe", Action: core.ActionChallenge, Score: 50, PathContains: ".sql"},
+		// Patterns anchor on segment boundaries (suffix or "/x." /
+		// "/x/") so look-alike legitimate paths such as /.env-guide,
+		// /.environment or /.gitignore do not match.
+		{ID: "YS-R-001", Name: "environment file probe", Action: core.ActionBlock, Score: 70, PathSuffix: "/.env"},
+		{ID: "YS-R-002", Name: "environment file variant probe", Action: core.ActionBlock, Score: 70, PathContains: "/.env."},
+		{ID: "YS-R-003", Name: "git metadata probe", Action: core.ActionBlock, Score: 70, PathContains: "/.git/"},
+		{ID: "YS-R-004", Name: "git directory probe", Action: core.ActionBlock, Score: 70, PathSuffix: "/.git"},
+		{ID: "YS-R-005", Name: "cloud credentials probe", Action: core.ActionBlock, Score: 80, PathContains: "/.aws/"},
+		{ID: "YS-R-006", Name: "ssh key material probe", Action: core.ActionBlock, Score: 80, PathContains: "/.ssh/"},
+		{ID: "YS-R-007", Name: "web server config probe", Action: core.ActionBlock, Score: 60, PathSuffix: "/web.config"},
+		{ID: "YS-R-008", Name: "backup file probe", Action: core.ActionChallenge, Score: 50, PathSuffix: ".bak"},
+		{ID: "YS-R-009", Name: "database dump probe", Action: core.ActionChallenge, Score: 50, PathSuffix: ".sql"},
+		{ID: "YS-R-050", Name: "svn metadata probe", Action: core.ActionBlock, Score: 70, PathContains: "/.svn/"},
+		{ID: "YS-R-051", Name: "mercurial metadata probe", Action: core.ActionBlock, Score: 70, PathContains: "/.hg/"},
+		{ID: "YS-R-052", Name: "git credentials probe", Action: core.ActionBlock, Score: 80, PathContains: "/.git-credentials"},
+		{ID: "YS-R-053", Name: "wordpress config probe", Action: core.ActionBlock, Score: 80, PathSuffix: "/wp-config.php"},
+		{ID: "YS-R-054", Name: "npmrc credentials probe", Action: core.ActionBlock, Score: 70, PathSuffix: "/.npmrc"},
+		{ID: "YS-R-055", Name: "private key file probe", Action: core.ActionBlock, Score: 80, PathSuffix: "/id_rsa"},
+		{ID: "YS-R-056", Name: "ds store probe", Action: core.ActionBlock, Score: 50, PathSuffix: "/.ds_store"},
+		{ID: "YS-R-057", Name: "envrc secrets probe", Action: core.ActionBlock, Score: 70, PathSuffix: "/.envrc"},
+		{ID: "YS-R-058", Name: "compressed database dump probe", Action: core.ActionChallenge, Score: 50, PathSuffix: ".sql.gz"},
 
-		// --- Path traversal and encoding tricks: block. ---
+		// --- Path traversal: block. Encoded forms (%2e%2e, ..%5c,
+		// ..;/, double encoding, overlong UTF-8) canonicalise to
+		// "../" before matching, so one rule covers them all. ---
 		{ID: "YS-R-010", Name: "path traversal in path", Action: core.ActionBlock, Score: 80, PathContains: "../"},
-		{ID: "YS-R-011", Name: "windows path traversal in path", Action: core.ActionBlock, Score: 80, PathContains: `..\`},
+		{ID: "YS-R-011", Name: "trailing path traversal", Action: core.ActionBlock, Score: 80, PathSuffix: "/.."},
 		{ID: "YS-R-012", Name: "path traversal in query", Action: core.ActionBlock, Score: 80, QueryContains: "../"},
-		{ID: "YS-R-013", Name: "encoded traversal in path", Action: core.ActionBlock, Score: 80, PathContains: "%2e%2e"},
-		{ID: "YS-R-014", Name: "system password file probe", Action: core.ActionBlock, Score: 90, PathContains: "/etc/passwd"},
-		{ID: "YS-R-015", Name: "system password file in query", Action: core.ActionBlock, Score: 90, QueryContains: "/etc/passwd"},
+		{ID: "YS-R-013", Name: "system password file probe", Action: core.ActionBlock, Score: 90, PathContains: "/etc/passwd"},
+		{ID: "YS-R-014", Name: "system password file in query", Action: core.ActionBlock, Score: 90, QueryContains: "/etc/passwd"},
+		{ID: "YS-R-015", Name: "null byte in path", Action: core.ActionBlock, Score: 70, PathContains: "%00"},
 		{ID: "YS-R-016", Name: "null byte in query", Action: core.ActionBlock, Score: 70, QueryContains: "%00"},
 
-		// --- Injection shapes in the query string: block. ---
+		// --- Injection shapes in the query string: block. Query
+		// canonicalisation folds %20/+/tabs/SQL comments, so encoded
+		// spellings meet these same rules. ---
 		{ID: "YS-R-020", Name: "sql union select shape", Action: core.ActionBlock, Score: 80, QueryContains: "union select"},
 		{ID: "YS-R-021", Name: "sql tautology shape", Action: core.ActionBlock, Score: 70, QueryContains: "or 1=1"},
 		{ID: "YS-R-022", Name: "script tag in query", Action: core.ActionBlock, Score: 70, QueryContains: "<script"},
-		{ID: "YS-R-023", Name: "script tag encoded in query", Action: core.ActionBlock, Score: 70, QueryContains: "%3cscript"},
 
 		// --- Known scanner / attack-tool user agents: block. ---
 		{ID: "YS-R-030", Name: "sqlmap user agent", Action: core.ActionBlock, Score: 90, UserAgentContains: "sqlmap"},
@@ -224,18 +256,26 @@ func DefaultRules() []Rule {
 		{ID: "YS-R-032", Name: "nmap scripting user agent", Action: core.ActionBlock, Score: 80, UserAgentContains: "nmap scripting engine"},
 		{ID: "YS-R-033", Name: "masscan user agent", Action: core.ActionBlock, Score: 80, UserAgentContains: "masscan"},
 		{ID: "YS-R-034", Name: "zgrab user agent", Action: core.ActionBlock, Score: 80, UserAgentContains: "zgrab"},
-		{ID: "YS-R-035", Name: "hydra user agent", Action: core.ActionBlock, Score: 80, UserAgentContains: "hydra"},
+		{ID: "YS-R-035", Name: "thc hydra user agent", Action: core.ActionBlock, Score: 80, UserAgentContains: "thc-hydra"},
 
 		// --- Admin / management path probing: score, do not block.
 		// Legitimate operators use these paths; the score feeds the
-		// behaviour-chain detection that spots enumeration. ---
-		{ID: "YS-R-040", Name: "admin path access", Action: core.ActionLog, Score: 25, PathContains: "/admin"},
-		{ID: "YS-R-041", Name: "wordpress admin probe", Action: core.ActionLog, Score: 35, PathContains: "/wp-admin"},
-		{ID: "YS-R-042", Name: "wordpress login probe", Action: core.ActionLog, Score: 35, PathContains: "/wp-login"},
-		{ID: "YS-R-043", Name: "phpmyadmin probe", Action: core.ActionChallenge, Score: 50, PathContains: "/phpmyadmin"},
-		{ID: "YS-R-044", Name: "phpinfo probe", Action: core.ActionChallenge, Score: 50, PathContains: "phpinfo"},
-		{ID: "YS-R-045", Name: "actuator endpoint probe", Action: core.ActionLog, Score: 40, PathContains: "/actuator"},
-		{ID: "YS-R-046", Name: "api docs enumeration", Action: core.ActionLog, Score: 20, PathContains: "/swagger"},
-		{ID: "YS-R-047", Name: "debug endpoint probe", Action: core.ActionLog, Score: 40, PathPrefix: "/debug"},
+		// behaviour-chain detection that spots enumeration. Segment
+		// boundaries keep /administrator or /blog/phpinfo-tips out. ---
+		{ID: "YS-R-040", Name: "admin path access", Action: core.ActionLog, Score: 25, PathContains: "/admin/"},
+		{ID: "YS-R-041", Name: "admin root access", Action: core.ActionLog, Score: 25, PathSuffix: "/admin"},
+		{ID: "YS-R-042", Name: "wordpress admin probe", Action: core.ActionLog, Score: 35, PathContains: "/wp-admin/"},
+		{ID: "YS-R-043", Name: "wordpress login probe", Action: core.ActionLog, Score: 35, PathSuffix: "/wp-login.php"},
+		{ID: "YS-R-044", Name: "phpmyadmin probe", Action: core.ActionChallenge, Score: 50, PathContains: "/phpmyadmin/"},
+		{ID: "YS-R-045", Name: "phpmyadmin root probe", Action: core.ActionChallenge, Score: 50, PathSuffix: "/phpmyadmin"},
+		{ID: "YS-R-046", Name: "phpinfo probe", Action: core.ActionChallenge, Score: 50, PathSuffix: "/phpinfo.php"},
+		{ID: "YS-R-047", Name: "actuator endpoint probe", Action: core.ActionLog, Score: 40, PathContains: "/actuator/"},
+		{ID: "YS-R-048", Name: "api docs enumeration", Action: core.ActionLog, Score: 20, PathContains: "/swagger/"},
+		{ID: "YS-R-059", Name: "api docs root enumeration", Action: core.ActionLog, Score: 20, PathSuffix: "/swagger"},
+		{ID: "YS-R-060", Name: "swagger ui enumeration", Action: core.ActionLog, Score: 20, PathContains: "/swagger-ui"},
+		{ID: "YS-R-061", Name: "actuator root probe", Action: core.ActionLog, Score: 40, PathSuffix: "/actuator"},
+		{ID: "YS-R-062", Name: "debug root probe", Action: core.ActionLog, Score: 40, PathSuffix: "/debug"},
+		{ID: "YS-R-063", Name: "wordpress admin root probe", Action: core.ActionLog, Score: 35, PathSuffix: "/wp-admin"},
+		{ID: "YS-R-049", Name: "debug endpoint probe", Action: core.ActionLog, Score: 40, PathContains: "/debug/"},
 	}
 }

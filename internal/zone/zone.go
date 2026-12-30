@@ -102,6 +102,8 @@ var multiLevelSuffixes = map[string]bool{
 	"pages.dev":   true, "workers.dev": true, "vercel.app": true,
 	"netlify.app": true, "fly.dev": true, "onrender.com": true,
 	"azurewebsites.net": true, "cloudfront.net": true,
+	"blogspot.com": true, "wordpress.com": true, "tumblr.com": true,
+	"firebaseapp.com": true, "web.app": true,
 }
 
 // NormalizeHost canonicalises a hostname as it may arrive in a Host
@@ -113,6 +115,18 @@ func NormalizeHost(host string) string {
 	h := strings.TrimSpace(host)
 	if h == "" {
 		return ""
+	}
+	// Backslashes and embedded whitespace/control characters are
+	// never valid in a host; some parsers reinterpret them as
+	// separators (example.com\@evil.com), so reject rather than
+	// guess which side was meant.
+	if strings.ContainsAny(h, "\\ \t\r\n") {
+		return ""
+	}
+	for _, c := range h {
+		if c < 0x20 || c == 0x7f {
+			return ""
+		}
 	}
 	if i := strings.Index(h, "://"); i >= 0 {
 		h = h[i+3:]
@@ -157,7 +171,6 @@ func NormalizeHost(host string) string {
 	h = strings.ToLower(h)
 	h = strings.TrimSuffix(h, ".")
 	h = strings.TrimPrefix(h, "*.")
-	h = strings.TrimPrefix(h, ".")
 
 	if h == "" {
 		return ""
@@ -172,14 +185,69 @@ func NormalizeHost(host string) string {
 }
 
 func validPort(p string) bool {
+	if p == "" || len(p) > 5 {
+		return false
+	}
+	for _, c := range p {
+		if c < '0' || c > '9' {
+			return false // no sign, no spaces: "+80" is not a port
+		}
+	}
 	n, err := strconv.Atoi(p)
 	return err == nil && n >= 0 && n <= 65535
+}
+
+// isIPLike reports whether h is an inet_aton-style numeric address
+// form (127.1, 0177.0.0.1, 0x7f000001, 2130706433) rather than a DNS
+// name. Go's net.ParseIP rejects these, but other resolvers and
+// HTTP clients accept them as loopback, so they must never be
+// treated as ordinary hostnames or zones.
+func isIPLike(h string) bool {
+	labels := strings.Split(h, ".")
+	if len(labels) > 4 {
+		return false
+	}
+	for _, l := range labels {
+		if l == "" {
+			return false
+		}
+		if strings.HasPrefix(l, "0x") {
+			if len(l) == 2 {
+				return false
+			}
+			for _, c := range l[2:] {
+				if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+					return false
+				}
+			}
+			continue
+		}
+		for _, c := range l {
+			if c < '0' || c > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // validHostname checks DNS label syntax. Underscores are tolerated
 // because they occur in real-world internal hostnames.
 func validHostname(h string) bool {
-	if len(h) > 253 {
+	if len(h) > 253 || isIPLike(h) {
+		return false
+	}
+	// A numeric final label is not a TLD (example.123, 1.2.3.4.5);
+	// it is either a malformed IP or an inet_aton form.
+	labels := strings.Split(h, ".")
+	last := labels[len(labels)-1]
+	numeric := last != ""
+	for _, c := range last {
+		if c < '0' || c > '9' {
+			numeric = false
+		}
+	}
+	if numeric {
 		return false
 	}
 	for _, label := range strings.Split(h, ".") {

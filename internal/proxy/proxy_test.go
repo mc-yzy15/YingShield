@@ -173,10 +173,12 @@ func TestTrustProxyClientIP(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
 	req.Host = "example.com"
 	req.RemoteAddr = "10.0.0.1:1234"
-	req.Header.Set("X-Forwarded-For", "192.0.2.55, 10.0.0.1")
+	// The client supplied a spoofed first entry; the trusted proxy
+	// appended the address it actually observed last.
+	req.Header.Set("X-Forwarded-For", "198.51.100.99, 192.0.2.55")
 	h.ServeHTTP(httptest.NewRecorder(), req)
 	if got.ClientIP != "192.0.2.55" {
-		t.Errorf("ClientIP = %q, want left-most XFF entry", got.ClientIP)
+		t.Errorf("ClientIP = %q, want entry appended by trusted proxy", got.ClientIP)
 	}
 
 	// Garbage XFF falls back to RemoteAddr.

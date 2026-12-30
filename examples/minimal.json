@@ -1,0 +1,20 @@
+{
+  "listen": ":8080",
+  "panel_listen": "127.0.0.1:8081",
+  "level": "medium",
+  "zones": [
+    {
+      "zone": "example.com",
+      "sites": [
+        {
+          "host": "example.com",
+          "upstream": "http://127.0.0.1:3000"
+        },
+        {
+          "host": "www.example.com",
+          "upstream": "http://127.0.0.1:3000"
+        }
+      ]
+    }
+  ]
+}
