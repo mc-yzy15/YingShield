@@ -66,7 +66,8 @@ func get(t *testing.T, h http.Handler, path string) *httptest.ResponseRecorder {
 	t.Helper()
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, path, nil)
-	req.Host = "127.0.0.1:8081" // unauthenticated panel is loopback-Host only
+	req.Host = "127.0.0.1:8081" // unauthenticated panel is loopback only
+	req.RemoteAddr = "127.0.0.1:54321"
 	h.ServeHTTP(rec, req)
 	return rec
 }
@@ -227,6 +228,7 @@ func TestMethodAndNotFound(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/", nil)
 	req.Host = "127.0.0.1:8081"
+	req.RemoteAddr = "127.0.0.1:54321"
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("POST / status = %d, want 405", rec.Code)

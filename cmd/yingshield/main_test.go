@@ -78,6 +78,7 @@ func TestBuildHandlersEndToEnd(t *testing.T) {
 
 	// Panel credits page lists ALTCHA and the sponsor footer.
 	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1/credits", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
 	rec = httptest.NewRecorder()
 	panelHandler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK ||

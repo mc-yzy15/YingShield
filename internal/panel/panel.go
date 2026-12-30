@@ -17,12 +17,15 @@
 //     TODO(integration): cmd/yingshield must generate/persist a panel
 //     token in config and pass it here; commercial builds should
 //     replace the shared token with per-operator accounts + sessions.
-//   - No token: loopback-only development mode. Requests whose Host
-//     is not a loopback name are rejected, which blocks DNS-rebinding
-//     reads of a localhost panel from attacker websites. Operators
-//     fronting the panel with a local reverse proxy under another
-//     hostname must list it in Deps.AllowedHosts (and should set a
-//     token instead).
+//   - No token: loopback-only development mode. Only requests whose
+//     RemoteAddr is a loopback address are served, and their Host
+//     must also be a loopback name (or listed in Deps.AllowedHosts,
+//     for a local reverse proxy under another hostname). The Host
+//     check alone is not access control — a remote client can forge
+//     "Host: localhost" — so the source-address check is what keeps
+//     an unauthenticated panel off the network even if it is bound
+//     to a non-loopback address; the Host check additionally blocks
+//     DNS-rebinding reads from attacker websites.
 package panel
 
 import (
@@ -92,13 +95,13 @@ type Deps struct {
 	Version string
 	// AuthToken, when non-empty, is required on every route except
 	// /healthz. Set it whenever the panel is reachable beyond
-	// loopback; without it the panel serves loopback Hosts only.
+	// loopback; without it the panel serves loopback sources only.
 	AuthToken string
 	// AllowedHosts optionally restricts acceptable Host headers
 	// (hostnames or IPs, port ignored). Loopback hosts are always
 	// allowed. When empty and AuthToken is set, any Host is accepted
 	// (authentication is the gate); when empty and no token is set,
-	// only loopback Hosts are accepted.
+	// only loopback Hosts from loopback sources are accepted.
 	AllowedHosts []string
 }
 
@@ -158,7 +161,7 @@ func (h *handler) guard(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if !h.hostAllowed(r.Host) {
+		if !h.hostAllowed(r) {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "host not allowed"})
 			return
 		}
@@ -178,7 +181,18 @@ func (h *handler) guard(next http.Handler) http.Handler {
 	})
 }
 
-func (h *handler) hostAllowed(hostport string) bool {
+// hostAllowed decides whether the request may reach the panel at
+// all. Without a token the panel is loopback-only: the source
+// address must be loopback, because the Host header is
+// client-controlled and a remote attacker can forge
+// "Host: localhost". With a token, remote sources are allowed and
+// the token check in guard is the gate; the Host rules below then
+// only narrow which virtual hosts are served.
+func (h *handler) hostAllowed(r *http.Request) bool {
+	if h.deps.AuthToken == "" && !isLoopbackRemoteAddr(r.RemoteAddr) {
+		return false
+	}
+	hostport := r.Host
 	host := hostport
 	if hst, _, err := net.SplitHostPort(hostport); err == nil {
 		host = hst
@@ -204,6 +218,22 @@ func (h *handler) hostAllowed(hostport string) bool {
 func isLoopbackHost(host string) bool {
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// isLoopbackRemoteAddr reports whether a request's RemoteAddr is a
+// loopback IP. Anything unparseable (including an empty RemoteAddr)
+// is not loopback, so unauthenticated access fails closed.
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	host := remoteAddr
+	if hst, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		host = hst
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i] // strip IPv6 zone, e.g. ::1%lo
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()

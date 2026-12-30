@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -44,7 +45,9 @@ const (
 
 func truncate(s string, max int) string {
 	if len(s) > max {
-		return s[:max]
+		// Clone so the retained prefix does not pin the (possibly
+		// megabyte-long, attacker-controlled) backing array.
+		return strings.Clone(s[:max])
 	}
 	return s
 }
@@ -306,6 +309,10 @@ func (s *MemoryStore) Record(rc *core.RequestContext, d core.Decision) Event {
 		e.Method = rc.Method
 		e.Path = rc.Path
 	}
+	// Sanitize before Add so the returned copy is exactly what is
+	// stored (truncated/clamped), not the raw untruncated input.
+	// Add re-sanitizes, which is a no-op on already-bounded fields.
+	e = sanitize(e)
 	s.Add(e)
 	return e
 }

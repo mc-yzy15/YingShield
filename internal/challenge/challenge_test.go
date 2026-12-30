@@ -164,9 +164,19 @@ func TestProofCookie(t *testing.T) {
 	if !CheckCookie(testSecret, "example.com", cookie) {
 		t.Error("CheckCookie rejected valid proof cookie")
 	}
-	bad := &http.Cookie{Name: CookieName, Value: ProofCookieValue(challenge, "999999999")}
-	if CheckCookie(testSecret, "example.com", bad) {
-		t.Error("CheckCookie accepted invalid proof cookie")
+	// Pick a nonce verified insufficient by checking its hash: a
+	// fixed "bad" nonce meets difficulty 10 with probability 1/1024
+	// for a random-salt challenge (see flaky_investigation_test.go).
+	for n := 0; ; n++ {
+		s := strconv.Itoa(n)
+		sum := sha256.Sum256([]byte(challenge + ":" + s))
+		if LeadingZeroBits(sum[:]) < 10 {
+			bad := &http.Cookie{Name: CookieName, Value: ProofCookieValue(challenge, s)}
+			if CheckCookie(testSecret, "example.com", bad) {
+				t.Error("CheckCookie accepted invalid proof cookie")
+			}
+			break
+		}
 	}
 }
 

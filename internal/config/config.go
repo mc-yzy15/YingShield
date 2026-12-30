@@ -88,8 +88,14 @@ type Config struct {
 	// X-Forwarded-For (default 1 when TrustProxy is on).
 	TrustedProxyHops int `json:"trusted_proxy_hops"`
 	// PanelToken, when set, requires bearer-token auth on the panel.
-	// Required in practice when panel_listen is not loopback.
+	// Required when panel_listen is not loopback (Validate refuses to
+	// start otherwise); when set it must be at least 16 characters.
 	PanelToken string `json:"panel_token"`
+	// AIDefense is the coarse AI-defense preset. Estimated local
+	// classifier cost: ~100 MB download, ~300 MB memory, 1 CPU
+	// core cap, tens of ms per triggered request (estimates, not
+	// measurements). See AIDefenseConfig.ResourceSummary.
+	AIDefense AIDefenseConfig `json:"ai_defense"`
 	// Warnings lists Community-limit rejections applied by Load:
 	// over-limit creations are rejected individually, existing
 	// entries keep working.
@@ -106,6 +112,7 @@ func Defaults() *Config {
 		Level:              core.LevelMedium,
 		Ruleset:            RulesetFiltered,
 		BodyInspectLimitKB: DefaultBodyInspectLimitKB,
+		AIDefense:          DefaultAIDefense(),
 	}
 }
 
@@ -171,41 +178,83 @@ func Load(path string) (*Config, error) {
 // newer entries beyond the limit (and wildcard entries, a commercial
 // feature) are dropped with a warning. Product rule: over-limit
 // creation is rejected, existing protection never stops.
+//
+// Order matters: wildcard, empty, invalid and duplicate entries are
+// filtered out (duplicate zones merged) BEFORE the zone/site quotas
+// are applied, so a bad or repeated entry listed first cannot eat
+// the single zone slot or a hostname slot and squeeze out a later
+// legitimate entry, and the outcome does not depend on whether a
+// bad entry happens to sit inside or beyond the quota. Invalid
+// zone/site entries are rejected one by one with a warning; truly
+// fatal errors (global settings, and the upstream format of a kept
+// site) still fail the whole load via Validate.
 func (c *Config) applyCommunityLimits() {
-	if len(c.Zones) > MaxZones {
-		for _, z := range c.Zones[MaxZones:] {
+	// Phase 1: drop wildcard/empty/invalid zones and merge zones
+	// that canonicalise to the same name (e.g. split by a config
+	// generator, differing only in case or a trailing dot).
+	zones := make([]core.ZoneConfig, 0, len(c.Zones))
+	zoneIndex := make(map[string]int, len(c.Zones))
+	for _, z := range c.Zones {
+		if strings.Contains(z.Zone, "*") {
+			c.Warnings = append(c.Warnings, fmt.Sprintf(
+				"rejected wildcard zone %q: wildcard hosts require a commercial edition", z.Zone))
+			continue
+		}
+		if err := validateZoneName(z.Zone); err != nil {
+			c.Warnings = append(c.Warnings, fmt.Sprintf(
+				"rejected zone %q: %s", z.Zone, strings.TrimPrefix(err.Error(), "config: ")))
+			continue
+		}
+		if i, dup := zoneIndex[z.Zone]; dup {
+			zones[i].Sites = append(zones[i].Sites, z.Sites...)
+			c.Warnings = append(c.Warnings, fmt.Sprintf(
+				"merged duplicate zone %q: its sites were combined into the first entry", z.Zone))
+			continue
+		}
+		zoneIndex[z.Zone] = len(zones)
+		zones = append(zones, z)
+	}
+	// Phase 2: only now apply the zone quota to what survived.
+	if len(zones) > MaxZones {
+		for _, z := range zones[MaxZones:] {
 			c.Warnings = append(c.Warnings, fmt.Sprintf(
 				"rejected zone %q: community edition allows %d zone (multiple zones require a commercial edition)",
 				z.Zone, MaxZones))
 		}
-		c.Zones = c.Zones[:MaxZones]
-	}
-	total := 0
-	zones := c.Zones[:0]
-	for i := range c.Zones {
-		if strings.Contains(c.Zones[i].Zone, "*") {
-			c.Warnings = append(c.Warnings, fmt.Sprintf(
-				"rejected wildcard zone %q: wildcard hosts require a commercial edition", c.Zones[i].Zone))
-			continue
-		}
-		zones = append(zones, c.Zones[i])
+		zones = zones[:MaxZones]
 	}
 	c.Zones = zones
+	// Phase 3: per kept zone, drop wildcard/empty/invalid/outside
+	// and duplicate sites before counting them against the
+	// hostname quota; the first occurrence of a host is kept.
+	total := 0
+	seenHosts := make(map[string]bool)
 	for i := range c.Zones {
-		kept := c.Zones[i].Sites[:0]
+		kept := make([]core.Site, 0, len(c.Zones[i].Sites))
 		for _, s := range c.Zones[i].Sites {
 			if strings.Contains(s.Host, "*") {
 				c.Warnings = append(c.Warnings, fmt.Sprintf(
 					"rejected wildcard site %q: wildcard hosts require a commercial edition", s.Host))
 				continue
 			}
-			total++
-			if total > MaxSites {
+			if err := validateSiteHost(c.Zones[i].Zone, s.Host); err != nil {
+				c.Warnings = append(c.Warnings, fmt.Sprintf(
+					"rejected site %q: %s", s.Host, strings.TrimPrefix(err.Error(), "config: ")))
+				continue
+			}
+			if seenHosts[s.Host] {
+				c.Warnings = append(c.Warnings, fmt.Sprintf(
+					"rejected duplicate site %q: host already configured, first entry kept", s.Host))
+				continue
+			}
+			if total >= MaxSites {
 				c.Warnings = append(c.Warnings, fmt.Sprintf(
 					"rejected site %q: community edition allows %d hostnames (more require a commercial edition)",
 					s.Host, MaxSites))
 				continue
 			}
+			seenHosts[s.Host] = true
+			total++
 			kept = append(kept, s)
 		}
 		c.Zones[i].Sites = kept
@@ -261,6 +310,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("config: nil config")
 	}
 	c.normalize()
+	if err := c.AIDefense.Validate(); err != nil {
+		return err
+	}
 	listenHost, listenPort, err := parseListen("listen", c.Listen)
 	if err != nil {
 		return err
@@ -273,6 +325,21 @@ func (c *Config) Validate() error {
 	}
 	if listenPort == panelPort && listenHostsOverlap(listenHost, panelHost) {
 		return fmt.Errorf("config: panel_listen %q overlaps listen %q", c.PanelListen, c.Listen)
+	}
+	// The panel discloses operational data, so exposing it beyond
+	// loopback without a token is refused outright instead of warned
+	// about: a forged "Host: localhost" header must never be the only
+	// thing between the network and the panel. A token that is set
+	// must be strong enough not to be guessed online, and free of
+	// surrounding whitespace (HTTP header trimming would make such a
+	// token unpresentable and lock the operator out).
+	if c.PanelToken != "" &&
+		(len(strings.TrimSpace(c.PanelToken)) < 16 ||
+			c.PanelToken != strings.TrimSpace(c.PanelToken)) {
+		return fmt.Errorf("config: panel_token must be at least 16 non-whitespace characters without leading/trailing whitespace")
+	}
+	if c.PanelToken == "" && !isLoopbackListenHost(panelHost) {
+		return fmt.Errorf("config: panel_token is required when panel_listen %q is not loopback (set a panel_token of at least 16 characters, or bind the panel to a loopback address such as 127.0.0.1)", c.PanelListen)
 	}
 	switch c.Level {
 	case core.LevelLow, core.LevelMedium, core.LevelHigh, core.LevelUnderAttack:
@@ -345,6 +412,19 @@ func parseListen(field, addr string) (string, int, error) {
 	return host, n, nil
 }
 
+// isLoopbackListenHost reports whether a canonical listen host (from
+// parseListen) binds loopback only: a loopback IP literal or a
+// localhost name. Wildcards ("", 0.0.0.0, ::), other IPs and other
+// hostnames are not loopback — a hostname that merely resolves to
+// loopback today is not trusted, since resolution can change.
+func isLoopbackListenHost(host string) bool {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 // listenHostsOverlap reports whether two listen hosts on the same
 // port would collide: a wildcard overlaps everything, localhost
 // overlaps both loopback families, equal hosts overlap.
@@ -394,29 +474,41 @@ func validateZoneName(zone string) error {
 }
 
 func validateSite(zone string, s core.Site, listenHost string, listenPort int, panelHost string, panelPort int) error {
-	if s.Host == "" {
+	if err := validateSiteHost(zone, s.Host); err != nil {
+		return err
+	}
+	return validateUpstream(s, listenHost, listenPort, panelHost, panelPort)
+}
+
+// validateSiteHost checks only the site hostname (presence, wildcard,
+// bare-hostname form, membership of the zone), not its upstream.
+// applyCommunityLimits uses it to reject bad entries one by one
+// before quota counting, while upstream errors of kept sites stay
+// fatal in Validate.
+func validateSiteHost(zone, host string) error {
+	if host == "" {
 		return fmt.Errorf("config: site host is required (zone %q)", zone)
 	}
-	if strings.Contains(s.Host, "*") {
-		return fmt.Errorf("config: site host %q is a wildcard; wildcard hosts require a commercial edition", s.Host)
+	if strings.Contains(host, "*") {
+		return fmt.Errorf("config: site host %q is a wildcard; wildcard hosts require a commercial edition", host)
 	}
 	// A colon is only legitimate inside a bare IPv6 literal;
 	// otherwise it means a port or scheme snuck in.
-	if strings.Contains(s.Host, "/") ||
-		(strings.Contains(s.Host, ":") && net.ParseIP(s.Host) == nil) {
-		return fmt.Errorf("config: site host %q must be a bare hostname without scheme, port or path", s.Host)
+	if strings.Contains(host, "/") ||
+		(strings.Contains(host, ":") && net.ParseIP(host) == nil) {
+		return fmt.Errorf("config: site host %q must be a bare hostname without scheme, port or path", host)
 	}
-	if net.ParseIP(s.Host) == nil &&
-		(!validHostname(s.Host) || zonepkg.NormalizeHost(s.Host) != s.Host) {
-		return fmt.Errorf("config: invalid site host %q", s.Host)
+	if net.ParseIP(host) == nil &&
+		(!validHostname(host) || zonepkg.NormalizeHost(host) != host) {
+		return fmt.Errorf("config: invalid site host %q", host)
 	}
 	// The site must belong to the zone and share its registrable
 	// domain, so no spelling trick places a foreign domain inside.
-	if !zonepkg.IsSubdomainOf(s.Host, zone) ||
-		zonepkg.RegistrableDomain(s.Host) != zone {
-		return fmt.Errorf("config: site host %q is not inside zone %q", s.Host, zone)
+	if !zonepkg.IsSubdomainOf(host, zone) ||
+		zonepkg.RegistrableDomain(host) != zone {
+		return fmt.Errorf("config: site host %q is not inside zone %q", host, zone)
 	}
-	return validateUpstream(s, listenHost, listenPort, panelHost, panelPort)
+	return nil
 }
 
 // validateUpstream checks the origin URL. Private and loopback

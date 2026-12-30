@@ -69,23 +69,21 @@ func TestLoadEmptyObjectUsesDefaults(t *testing.T) {
 
 func TestLoadErrors(t *testing.T) {
 	for name, content := range map[string]string{
-		"not json":       `{`,
-		"unknown field":  `{"bogus": 1}`,
-		"trailing data":  `{} {}`,
-		"invalid level":  `{"level": "extreme"}`,
-		"short secret":   `{"challenge_secret": "short"}`,
-		"bad listen":     `{"listen": "8080"}`,
-		"bad port":       `{"listen": ":99999"}`,
-		"same panel":     `{"listen": ":8080", "panel_listen": ":8080"}`,
-		"empty listen":   `{"listen": ""}`,
-		"host outside":   `{"zones": [{"zone": "a.com", "sites": [{"host": "b.com", "upstream": "http://127.0.0.1:80"}]}]}`,
-		"host with port": `{"zones": [{"zone": "a.com", "sites": [{"host": "a.com:8080", "upstream": "http://127.0.0.1:80"}]}]}`,
+		"not json":      `{`,
+		"unknown field": `{"bogus": 1}`,
+		"trailing data": `{} {}`,
+		"invalid level": `{"level": "extreme"}`,
+		"short secret":  `{"challenge_secret": "short"}`,
+		"bad listen":    `{"listen": "8080"}`,
+		"bad port":      `{"listen": ":99999"}`,
+		"same panel":    `{"listen": ":8080", "panel_listen": ":8080"}`,
+		"empty listen":  `{"listen": ""}`,
+		// Invalid/duplicate/outside site entries are rejected one
+		// by one with a warning (see community_limits_test.go);
+		// a kept site's upstream format stays fatal.
 		"bad upstream":   `{"zones": [{"zone": "a.com", "sites": [{"host": "a.com", "upstream": "ftp://127.0.0.1"}]}]}`,
 		"upstream creds": `{"zones": [{"zone": "a.com", "sites": [{"host": "a.com", "upstream": "http://user:pass@127.0.0.1"}]}]}`,
 		"no upstream":    `{"zones": [{"zone": "a.com", "sites": [{"host": "a.com"}]}]}`,
-		"duplicate host": `{"zones": [{"zone": "a.com", "sites": [
-			{"host": "a.com", "upstream": "http://127.0.0.1:80"},
-			{"host": "A.COM", "upstream": "http://127.0.0.1:81"}]}]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := Load(writeConfig(t, content)); err == nil {

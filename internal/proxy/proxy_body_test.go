@@ -228,20 +228,82 @@ func TestBodyReadErrorFailsClosed(t *testing.T) {
 	}
 }
 
-func TestUpgradeRequestBodyNotInspected(t *testing.T) {
+// TestForgedUpgradeBodyInspectedAndBlocked is the H1 regression
+// test: an Upgrade header must not wave a body past inspection.
+// Only a genuine WebSocket handshake (GET, no body, websocket)
+// skips the body read; every other shape is inspected normally,
+// so an injection payload wearing a forged header is blocked.
+func TestForgedUpgradeBodyInspectedAndBlocked(t *testing.T) {
+	payload := `q=1' OR '1'='1`
+	cases := []struct {
+		name    string
+		method  string
+		upgrade string
+	}{
+		{"post websocket", http.MethodPost, "websocket"},
+		{"get websocket with body", http.MethodGet, "websocket"},
+		{"post other protocol", http.MethodPost, "h2c"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hits := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits++
+			}))
+			t.Cleanup(srv.Close)
+			var rc *core.RequestContext
+			inspect := func(_ context.Context, got *core.RequestContext) core.Decision {
+				rc = got
+				if strings.Contains(string(got.Body), "' OR '1'='1") {
+					return core.Decision{Action: core.ActionBlock, Module: "test"}
+				}
+				return core.Decision{Action: core.ActionAllow, Module: "test"}
+			}
+			h := New(zones(srv.URL), inspect)
+			req := httptest.NewRequest(tc.method, "http://example.com/api", strings.NewReader(payload))
+			req.Host = "example.com"
+			req.RemoteAddr = "203.0.113.7:54321"
+			req.Header.Set("Connection", "Upgrade")
+			req.Header.Set("Upgrade", tc.upgrade)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403 (forged upgrade body must be inspected and blocked)", rec.Code)
+			}
+			if hits != 0 {
+				t.Fatal("blocked forged-upgrade request reached upstream")
+			}
+			if rc == nil || string(rc.Body) != payload {
+				t.Fatalf("rc.Body = %q, want inspected payload %q", rc.Body, payload)
+			}
+		})
+	}
+}
+
+// TestWebSocketHandshakeBodyNotInspectedAndAllowed: a genuine
+// handshake (GET, no body, Upgrade: websocket in any case) still
+// skips the body read and is proxied.
+func TestWebSocketHandshakeBodyNotInspectedAndAllowed(t *testing.T) {
 	var rc *core.RequestContext
 	h := New(zones(echoUpstream(t).URL), captureInspect(&rc, core.ActionAllow))
-	req := httptest.NewRequest(http.MethodGet, "http://example.com/ws", strings.NewReader("x"))
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/ws", nil)
+	// A body that errors on any read proves the handshake path
+	// really skips the inspection read (a read would 400).
+	req.Body = &failingBody{}
+	req.ContentLength = 0
 	req.Host = "example.com"
 	req.RemoteAddr = "203.0.113.7:54321"
 	req.Header.Set("Connection", "Upgrade")
-	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Upgrade", "WebSocket")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (genuine handshake proxied)", rec.Code)
+	}
 	if rc == nil {
 		t.Fatal("inspect not called")
 	}
 	if len(rc.Body) != 0 || rc.BodyTruncated {
-		t.Fatalf("upgrade rc.Body=%q truncated=%v, want empty/false", rc.Body, rc.BodyTruncated)
+		t.Fatalf("handshake rc.Body=%q truncated=%v, want empty/false", rc.Body, rc.BodyTruncated)
 	}
 }

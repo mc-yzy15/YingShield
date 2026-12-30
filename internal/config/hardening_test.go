@@ -92,6 +92,46 @@ func TestPanelListenRequiredAndOverlap(t *testing.T) {
 	}
 }
 
+// A non-loopback panel without a token must refuse to start: the
+// panel discloses client IPs, probed paths and block reasons, and a
+// forged "Host: localhost" header is not access control. Loopback
+// panels may run tokenless; a token that is set must be >= 16 chars.
+func TestPanelTokenRequiredOffLoopback(t *testing.T) {
+	for _, listen := range []string{"127.0.0.1:8081", "127.0.0.2:8081", "[::1]:8081", "localhost:8081", "panel.localhost:8081"} {
+		cfg := Defaults()
+		cfg.PanelListen = listen
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("loopback panel %q without token should validate: %v", listen, err)
+		}
+	}
+	for _, listen := range []string{"0.0.0.0:8081", "[::]:8081", ":8081", "192.168.1.10:8081", "203.0.113.10:8081", "panel.internal:8081"} {
+		cfg := Defaults()
+		cfg.PanelListen = listen
+		err := cfg.Validate()
+		if err == nil {
+			t.Errorf("non-loopback panel %q without token must be rejected", listen)
+		} else if !strings.Contains(err.Error(), "panel_token") {
+			t.Errorf("non-loopback panel %q error should name panel_token: %v", listen, err)
+		}
+		cfg.PanelToken = "0123456789abcdef" // exactly 16
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("non-loopback panel %q with 16-char token should validate: %v", listen, err)
+		}
+	}
+	// Short or whitespace-padded tokens are rejected wherever the
+	// panel listens; a single space must not count as "set".
+	for _, token := range []string{"x", "0123456789abcde", " ", "                ", " 0123456789abcdef ", "0123456789abcdef\n"} {
+		for _, listen := range []string{"127.0.0.1:8081", "0.0.0.0:8081"} {
+			cfg := Defaults()
+			cfg.PanelListen = listen
+			cfg.PanelToken = token
+			if err := cfg.Validate(); err == nil {
+				t.Errorf("panel %q token %q must be rejected", listen, token)
+			}
+		}
+	}
+}
+
 func TestUpstreamValidation(t *testing.T) {
 	bad := []string{
 		"http://:18080",                 // empty host

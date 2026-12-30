@@ -1,0 +1,1275 @@
+// Package endpoint maintains the API endpoint inventory for one
+// YingShield site: which (method, path-template) pairs are known
+// APIs, where that knowledge came from, and a summary of each
+// endpoint's parameters.
+//
+// The inventory has three sources, in decreasing authority:
+//
+//   - SourceManual:  declared by the operator.
+//   - SourceOpenAPI: imported from an OpenAPI 3.x document
+//     (see ImportOpenAPI).
+//   - SourceLearned: promoted from observed traffic once an
+//     API-shaped request pattern has been seen LearnThreshold
+//     times AND carries multi-source evidence (see Observe: at
+//     least two distinct client IPs, and either three or more
+//     distinct IPs or an observation span of at least ten
+//     minutes). A single source can never promote a pattern, no
+//     matter how often or how long it probes — otherwise an
+//     automated prober could mint its own "known endpoint" pass
+//     by repeating a request. Patterns below the bar are "shadow
+//     candidates": they are tracked (bounded, LRU-evicted) but do
+//     not match.
+//
+// The point of the inventory is the split it enables downstream:
+// requests that Match a known endpoint get schema-aware inspection,
+// static assets pass by default, and API-shaped requests that match
+// nothing (IsAPIShaped && Match == nil) are exactly the unknown /
+// shadow-API surface that AI-automated probing hits first, so they
+// can be escalated to deeper inspection.
+//
+// Memory is bounded on every axis an attacker controls: the number
+// of endpoints, the number of shadow candidates, the length of a
+// learned path, and the number of parameters recorded per learned
+// endpoint all have caps. Learned endpoints and candidates are
+// evicted least-recently-observed first; manual and OpenAPI
+// endpoints are never evicted to make room — if the registry is
+// full of them, new additions are rejected instead (ErrRegistryFull
+// for Add/ImportOpenAPI, a silent no-promotion for Observe).
+//
+// A Registry is safe for concurrent use. Endpoint values handed out
+// (Match, Endpoints) are deep copies; mutating them does not affect
+// the registry.
+package endpoint
+
+import (
+	"bytes"
+	"container/list"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"path"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/mc-yzy15/YingShield/internal/core"
+)
+
+// Source records where an endpoint definition came from.
+type Source string
+
+const (
+	// SourceOpenAPI: imported from an OpenAPI 3.x document.
+	SourceOpenAPI Source = "openapi"
+	// SourceLearned: promoted from observed traffic (see Observe).
+	SourceLearned Source = "learned"
+	// SourceManual: declared by the operator via Add.
+	SourceManual Source = "manual"
+)
+
+// Valid reports whether s is one of the defined sources.
+func (s Source) Valid() bool {
+	switch s {
+	case SourceOpenAPI, SourceLearned, SourceManual:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s Source) String() string {
+	if s.Valid() {
+		return string(s)
+	}
+	return "unknown"
+}
+
+// authority ranks sources for match tie-breaking and eviction
+// protection: manual beats OpenAPI beats learned.
+func (s Source) authority() int {
+	switch s {
+	case SourceManual:
+		return 3
+	case SourceOpenAPI:
+		return 2
+	case SourceLearned:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// ParamLocation is where a parameter travels in the request.
+type ParamLocation string
+
+const (
+	ParamPath   ParamLocation = "path"
+	ParamQuery  ParamLocation = "query"
+	ParamHeader ParamLocation = "header"
+	ParamCookie ParamLocation = "cookie"
+	ParamBody   ParamLocation = "body"
+)
+
+// Param is one entry of an endpoint's schema summary: a parameter's
+// name, location, JSON-ish type ("string", "integer", "number",
+// "boolean", "object", "array"; empty means unknown) and whether it
+// is required. For learned endpoints Required means "present in
+// every observation so far", so it can only flip from true to false
+// as more traffic is seen.
+type Param struct {
+	Name     string        `json:"name"`
+	In       ParamLocation `json:"in"`
+	Type     string        `json:"type,omitempty"`
+	Format   string        `json:"format,omitempty"`
+	Required bool          `json:"required,omitempty"`
+}
+
+// Schema is the parameter summary of an endpoint. ContentTypes
+// lists the request media types the endpoint is known to accept
+// (from OpenAPI requestBody, or observed Content-Type values for
+// learned endpoints); it is empty when unknown.
+type Schema struct {
+	Params       []Param  `json:"params,omitempty"`
+	ContentTypes []string `json:"content_types,omitempty"`
+}
+
+// Endpoint is one known API operation. Path is a template such as
+// "/api/users/{id}": a "{name}" placeholder matches one non-empty
+// path segment (or part of a segment, e.g. "/files/{name}.json").
+// Method is an upper-case HTTP method; "" matches any method and is
+// only meaningful for manual entries. Observations counts how many
+// observed requests matched this endpoint (for learned endpoints it
+// includes the observations that promoted it).
+type Endpoint struct {
+	Method       string    `json:"method"`
+	Path         string    `json:"path"`
+	Source       Source    `json:"source"`
+	Schema       Schema    `json:"schema"`
+	Observations int64     `json:"observations,omitempty"`
+	FirstSeen    time.Time `json:"first_seen,omitempty"`
+	LastSeen     time.Time `json:"last_seen,omitempty"`
+}
+
+// Candidate is a shadow-API pattern: an API-shaped (method,
+// normalized path template) seen in traffic but not yet carrying
+// enough evidence to promote to a learned endpoint. Sources is
+// the number of distinct client IPs observed (capped, see
+// Observe); a candidate stuck at Sources == 1 is exactly what a
+// single prober looks like.
+type Candidate struct {
+	Method    string    `json:"method"`
+	Path      string    `json:"path"`
+	Count     int64     `json:"count"`
+	Sources   int       `json:"sources,omitempty"`
+	FirstSeen time.Time `json:"first_seen,omitempty"`
+	LastSeen  time.Time `json:"last_seen,omitempty"`
+}
+
+// Stats is a point-in-time snapshot of registry occupancy.
+type Stats struct {
+	Endpoints  int   `json:"endpoints"`
+	Candidates int   `json:"candidates"`
+	Promoted   int64 `json:"promoted_total"`
+	Evicted    int64 `json:"evicted_total"`
+}
+
+// ErrRegistryFull is returned by Add and ImportOpenAPI when the
+// endpoint cap is reached and no learned endpoint can be evicted
+// to make room (manual/OpenAPI endpoints are never evicted).
+var ErrRegistryFull = errors.New("endpoint: registry full")
+
+// Hard caps on Config values. withDefaults clamps every field
+// into [default, cap] (or the default when unset), so no
+// configuration — hostile or merely fat-fingered — can unbound
+// registry memory.
+const (
+	maxConfigEndpoints  = 65536
+	maxConfigCandidates = 65536
+	maxConfigThreshold  = 100000
+)
+
+// Config bounds a Registry. Zero fields take the defaults from
+// DefaultConfig; negative values are clamped to the defaults and
+// oversized values to the hard caps above, so a misconfiguration
+// can never unbound memory.
+type Config struct {
+	// LearnThreshold is how many times an API-shaped pattern must
+	// be observed before it is promoted to a learned endpoint.
+	LearnThreshold int
+	// MaxEndpoints caps known endpoints (all sources combined).
+	MaxEndpoints int
+	// MaxCandidates caps shadow candidates awaiting promotion.
+	MaxCandidates int
+}
+
+// DefaultConfig returns the production defaults: promote after 5
+// observations, at most 4096 endpoints and 4096 shadow candidates.
+func DefaultConfig() Config {
+	return Config{LearnThreshold: 5, MaxEndpoints: 4096, MaxCandidates: 4096}
+}
+
+func (c Config) withDefaults() Config {
+	d := DefaultConfig()
+	if c.LearnThreshold <= 0 {
+		c.LearnThreshold = d.LearnThreshold
+	}
+	if c.LearnThreshold > maxConfigThreshold {
+		c.LearnThreshold = maxConfigThreshold
+	}
+	if c.MaxEndpoints <= 0 {
+		c.MaxEndpoints = d.MaxEndpoints
+	}
+	if c.MaxEndpoints > maxConfigEndpoints {
+		c.MaxEndpoints = maxConfigEndpoints
+	}
+	if c.MaxCandidates <= 0 {
+		c.MaxCandidates = d.MaxCandidates
+	}
+	if c.MaxCandidates > maxConfigCandidates {
+		c.MaxCandidates = maxConfigCandidates
+	}
+	return c
+}
+
+// Bounds on attacker-controlled strings recorded during learning.
+const (
+	maxLearnPathLen   = 2048 // longer paths are never learned
+	maxLearnSegments  = 64
+	maxParamsPerLearn = 64  // parameters recorded per learned endpoint
+	maxParamNameLen   = 128 // longer parameter names are skipped
+	maxBodyScanBytes  = 64 << 10
+)
+
+// entry is the internal, mutable form of an Endpoint.
+type entry struct {
+	ep     Endpoint
+	segs   []string // template segments, pre-split for matching
+	static int      // number of fully static segments (specificity)
+	params int      // number of {placeholder}s (specificity)
+	// Learned-endpoint parameter statistics; nil for other sources,
+	// whose schema is authoritative and never rewritten by traffic.
+	paramStats map[string]*paramStat
+	// lruElem is this entry's slot in Registry.learnedLRU, set only
+	// while the endpoint's source is learned.
+	lruElem *list.Element
+}
+
+type paramStat struct {
+	param Param
+	seen  int64
+}
+
+// Promotion evidence bar (see Observe). Promotion requires at
+// least minPromoteSources distinct client IPs, and either
+// fastPromoteSources distinct IPs or an observation span of at
+// least minPromoteSpan. Distinct IPs are only tracked up to
+// maxTrackedSources per candidate — enough to clear the bar,
+// never enough to bloat memory.
+const (
+	minPromoteSources  = 2
+	fastPromoteSources = 3
+	minPromoteSpan     = 10 * time.Minute
+	maxTrackedSources  = 8
+)
+
+// candidate is the internal form of Candidate plus learning state.
+type candidate struct {
+	cand       Candidate
+	sources    map[string]struct{} // distinct ClientIPs, capped
+	paramStats map[string]*paramStat
+	ctypes     map[string]bool
+	lruElem    *list.Element
+}
+
+// promotable reports whether the candidate's evidence clears the
+// anti-poisoning bar: count at threshold, never a single source,
+// and either enough distinct sources or a long enough span.
+func (c *candidate) promotable(threshold int) bool {
+	if c.cand.Count < int64(threshold) {
+		return false
+	}
+	n := len(c.sources)
+	if n < minPromoteSources {
+		return false // one prober can never mint a known endpoint
+	}
+	if n >= fastPromoteSources {
+		return true
+	}
+	return c.cand.LastSeen.Sub(c.cand.FirstSeen) >= minPromoteSpan
+}
+
+// Registry is the endpoint inventory for one site. The zero value
+// is not usable; construct with NewRegistry.
+type Registry struct {
+	mu  sync.RWMutex
+	cfg Config
+	now func() time.Time
+
+	endpoints  map[string]*entry // key: method + "\x00" + template
+	index      map[indexKey]map[string]*entry
+	learnedLRU *list.List // of *entry, front = least recently observed
+	candidates map[string]*candidate
+	candLRU    *list.List // of *candidate, front = least recently observed
+
+	promoted int64
+	evicted  int64
+}
+
+// indexKey buckets endpoints by method, segment count and the first
+// two segments (each "*" when that segment contains a placeholder),
+// so Match only scans templates that could possibly match.
+type indexKey struct {
+	method string
+	segs   int
+	s0, s1 string
+}
+
+// NewRegistry returns an empty registry bounded by cfg.
+func NewRegistry(cfg Config) *Registry {
+	return &Registry{
+		cfg:        cfg.withDefaults(),
+		now:        time.Now,
+		endpoints:  make(map[string]*entry),
+		index:      make(map[indexKey]map[string]*entry),
+		learnedLRU: list.New(),
+		candidates: make(map[string]*candidate),
+		candLRU:    list.New(),
+	}
+}
+
+func keyOf(method, template string) string { return method + "\x00" + template }
+
+// Add registers one endpoint. An empty Source means SourceManual.
+// The method is upper-cased and the path template cleaned (duplicate
+// slashes and a trailing slash are removed); an invalid template
+// (no leading slash, query/fragment, malformed placeholder) is an
+// error. Adding an endpoint whose (method, template) already exists
+// replaces its definition, keeping the observation counters; a
+// learned endpoint replaced by a manual/OpenAPI one stops being
+// evictable. If the registry is full, the least recently observed
+// learned endpoint is evicted to make room; if none can be, Add
+// returns ErrRegistryFull and changes nothing.
+func (r *Registry) Add(ep Endpoint) error {
+	ep, err := normalizeEndpoint(ep)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.addLocked(ep)
+}
+
+// addLocked inserts or replaces one already-normalized endpoint.
+func (r *Registry) addLocked(ep Endpoint) error {
+	key := keyOf(ep.Method, ep.Path)
+	if old, ok := r.endpoints[key]; ok {
+		r.replaceLocked(old, ep)
+		return nil
+	}
+	if len(r.endpoints) >= r.cfg.MaxEndpoints {
+		if !r.evictLearnedLocked() {
+			return ErrRegistryFull
+		}
+	}
+	e := newEntry(ep)
+	r.endpoints[key] = e
+	r.indexAddLocked(key, e)
+	if ep.Source == SourceLearned {
+		e.lruElem = r.learnedLRU.PushBack(e)
+	}
+	return nil
+}
+
+// replaceLocked swaps an existing entry's definition in place,
+// preserving observation counters and first-seen time.
+func (r *Registry) replaceLocked(old *entry, ep Endpoint) {
+	ep.Observations = old.ep.Observations
+	ep.FirstSeen = old.ep.FirstSeen
+	ep.LastSeen = old.ep.LastSeen
+	elem := old.lruElem
+	*old = *newEntry(ep)
+	old.lruElem = elem
+	if ep.Source != SourceLearned {
+		if old.lruElem != nil {
+			r.learnedLRU.Remove(old.lruElem)
+			old.lruElem = nil
+		}
+	} else if old.lruElem == nil {
+		old.lruElem = r.learnedLRU.PushBack(old)
+	}
+	// Index key cannot change: method, template and segment shape
+	// are identical by construction (same map key).
+}
+
+func newEntry(ep Endpoint) *entry {
+	segs := splitPath(ep.Path)
+	e := &entry{ep: ep, segs: segs}
+	for _, s := range segs {
+		n := strings.Count(s, "{")
+		e.params += n
+		if n == 0 {
+			e.static++
+		}
+	}
+	return e
+}
+
+func indexKeyFor(e *entry) indexKey {
+	k := indexKey{method: e.ep.Method, segs: len(e.segs), s0: "*", s1: "*"}
+	if len(e.segs) > 0 && !strings.Contains(e.segs[0], "{") {
+		k.s0 = e.segs[0]
+	}
+	if len(e.segs) > 1 && !strings.Contains(e.segs[1], "{") {
+		k.s1 = e.segs[1]
+	}
+	return k
+}
+
+func (r *Registry) indexAddLocked(key string, e *entry) {
+	ik := indexKeyFor(e)
+	bucket := r.index[ik]
+	if bucket == nil {
+		bucket = make(map[string]*entry)
+		r.index[ik] = bucket
+	}
+	bucket[key] = e
+}
+
+func (r *Registry) removeLocked(key string, e *entry) {
+	delete(r.endpoints, key)
+	ik := indexKeyFor(e)
+	if bucket := r.index[ik]; bucket != nil {
+		delete(bucket, key)
+		if len(bucket) == 0 {
+			delete(r.index, ik)
+		}
+	}
+	if e.lruElem != nil {
+		r.learnedLRU.Remove(e.lruElem)
+		e.lruElem = nil
+	}
+}
+
+// evictLearnedLocked drops the least recently observed learned
+// endpoint. It reports whether one was evicted.
+func (r *Registry) evictLearnedLocked() bool {
+	front := r.learnedLRU.Front()
+	if front == nil {
+		return false
+	}
+	e := front.Value.(*entry)
+	r.removeLocked(keyOf(e.ep.Method, e.ep.Path), e)
+	r.evicted++
+	return true
+}
+
+// Match returns the known endpoint for (method, path), or nil if
+// the request hits no known endpoint. The path may carry a query
+// string and redundant slashes; percent-escapes are decoded per
+// segment. An empty method matches endpoints of any method;
+// endpoints registered with an empty method match any query method.
+// When several templates match, the most specific wins: more static
+// segments, then fewer placeholders, then higher source authority
+// (manual > OpenAPI > learned). The returned Endpoint is a copy.
+func (r *Registry) Match(method, p string) *Endpoint {
+	segs := splitPath(cleanConcretePath(p))
+	method = strings.ToUpper(strings.TrimSpace(method))
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	e := r.matchLocked(method, segs)
+	if e == nil {
+		return nil
+	}
+	ep := e.snapshot()
+	return &ep
+}
+
+// matchLocked finds the best matching entry; caller holds mu (read
+// or write).
+func (r *Registry) matchLocked(method string, segs []string) *entry {
+	s0, s1 := "*", "*"
+	if len(segs) > 0 {
+		s0 = segs[0]
+	}
+	if len(segs) > 1 {
+		s1 = segs[1]
+	}
+	methods := []string{method, ""}
+	if method == "" {
+		// Any-method query: every method bucket is a candidate.
+		// This is a panel/diagnostic path, not the hot path, so a
+		// full scan is acceptable and simpler than bucket fan-out.
+		var best *entry
+		for _, e := range r.endpoints {
+			if len(e.segs) == len(segs) && templateMatches(e.segs, segs) {
+				if best == nil || moreSpecific(e, best) {
+					best = e
+				}
+			}
+		}
+		return best
+	}
+	var best *entry
+	seen := make(map[*entry]bool)
+	for _, m := range methods {
+		for _, a := range [2]string{s0, "*"} {
+			for _, b := range [2]string{s1, "*"} {
+				bucket := r.index[indexKey{method: m, segs: len(segs), s0: a, s1: b}]
+				for _, e := range bucket {
+					if seen[e] {
+						continue
+					}
+					seen[e] = true
+					if templateMatches(e.segs, segs) && (best == nil || moreSpecific(e, best)) {
+						best = e
+					}
+				}
+			}
+		}
+	}
+	return best
+}
+
+// moreSpecific reports whether a should win over b for the same
+// concrete path. Ties keep the incumbent, so results are stable
+// within one call regardless of map iteration order only when the
+// templates differ in specificity or authority; fully tied
+// templates (same shape, same source) are interchangeable.
+func moreSpecific(a, b *entry) bool {
+	if a.static != b.static {
+		return a.static > b.static
+	}
+	if a.params != b.params {
+		return a.params < b.params
+	}
+	return a.ep.Source.authority() > b.ep.Source.authority()
+}
+
+// templateMatches reports whether concrete segments match template
+// segments. A "{name}" placeholder matches any non-empty run of
+// characters within its segment.
+func templateMatches(tmpl, segs []string) bool {
+	if len(tmpl) != len(segs) {
+		return false
+	}
+	for i := range tmpl {
+		if !segmentMatches(tmpl[i], segs[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func segmentMatches(tmpl, seg string) bool {
+	if !strings.Contains(tmpl, "{") {
+		return tmpl == seg
+	}
+	// A placeholder matches within one segment only. A decoded
+	// segment containing a separator came from an encoded slash
+	// (%2f / %5c) — e.g. /api/files/..%2f..%2f.env decoding to
+	// "../../.env" — and must not satisfy {id}; dot segments
+	// (%2e%2e) likewise never fill a placeholder.
+	if strings.ContainsAny(seg, `/\`) || seg == "." || seg == ".." {
+		return false
+	}
+	// Walk literal/placeholder alternation. Each placeholder must
+	// consume at least one character; literals must appear in
+	// order, the last one anchored at the end.
+	rest := seg
+	for {
+		open := strings.IndexByte(tmpl, '{')
+		if open < 0 {
+			return rest == tmpl
+		}
+		lit := tmpl[:open]
+		if !strings.HasPrefix(rest, lit) {
+			return false
+		}
+		rest = rest[len(lit):]
+		close := strings.IndexByte(tmpl[open:], '}')
+		if close < 0 {
+			return false // invalid template; Add rejects these
+		}
+		tmpl = tmpl[open+close+1:]
+		if tmpl == "" {
+			return rest != ""
+		}
+		// Placeholder consumes up to the next literal.
+		next := tmpl
+		if i := strings.IndexByte(tmpl, '{'); i >= 0 {
+			next = tmpl[:i]
+		}
+		idx := strings.Index(rest[1:], next) // at least one char consumed
+		if idx < 0 {
+			return false
+		}
+		rest = rest[1+idx:]
+	}
+}
+
+// Observe records one request for traffic learning; it is
+// ObserveWithStatus with an unknown (0) response status. Callers
+// that know the upstream status should prefer ObserveWithStatus
+// so 404/403 probing never counts as a learning sample.
+func (r *Registry) Observe(rc *core.RequestContext) (promoted bool) {
+	return r.ObserveWithStatus(rc, 0)
+}
+
+// ObserveWithStatus records one request and its upstream response
+// status for traffic learning. Only API-shaped requests
+// (IsAPIShaped) are recorded; anything else is ignored. A 404 or
+// 403 response is never a learning sample — the endpoint does not
+// exist or refused the caller, so counting it would let a prober
+// teach the registry its own target list — and is ignored
+// entirely (status 0 means unknown and does count; the
+// multi-source bar below still applies).
+//
+// If the request already matches a known endpoint, that endpoint's
+// observation counter is bumped (and, for learned endpoints, its
+// parameter summary refined). Otherwise the path is normalized to
+// a template (NormalizePath) and counted as a shadow candidate.
+// A candidate is promoted to a learned endpoint (and this returns
+// true) only when ALL of the following hold:
+//
+//   - at least LearnThreshold observations;
+//   - at least two distinct client IPs (rc.ClientIP; an empty IP
+//     is one shared "unknown" source) — a single source NEVER
+//     promotes, however often or however long it probes;
+//   - and either three or more distinct client IPs, or an
+//     observation span (first to last) of at least ten minutes.
+//
+// So a lone automated prober repeating POST /api/admin/delete
+// stays a shadow candidate forever, while a real endpoint used by
+// several clients, or by two clients over time, is learned.
+// Promotion respects the endpoint cap: the least recently
+// observed learned endpoint is evicted to make room, and if the
+// registry is full of manual/OpenAPI endpoints the candidate
+// simply stays a candidate and promotion is retried on the next
+// observation. ObserveWithStatus never retains rc.
+func (r *Registry) ObserveWithStatus(rc *core.RequestContext, status int) (promoted bool) {
+	if status == 404 || status == 403 {
+		return false
+	}
+	if rc == nil || rc.Path == "" || len(rc.Path) > maxLearnPathLen {
+		return false
+	}
+	if !IsAPIShaped(rc) {
+		return false
+	}
+	method := strings.ToUpper(strings.TrimSpace(rc.Method))
+	if method == "" {
+		method = "GET"
+	}
+	clean := cleanConcretePath(rc.Path)
+	segs := splitPath(clean)
+	if len(segs) > maxLearnSegments {
+		return false
+	}
+	// A decoded segment carrying a separator (%2f/%5c) or a dot
+	// segment (%2e%2e) is a traversal-shaped probe, not an
+	// endpoint shape: never learn it into a template.
+	for _, s := range segs {
+		if strings.ContainsAny(s, `/\`) || s == "." || s == ".." {
+			return false
+		}
+	}
+	now := r.now()
+	params := observedParams(rc)
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if e := r.matchLocked(method, segs); e != nil {
+		e.ep.Observations++
+		if e.ep.FirstSeen.IsZero() {
+			e.ep.FirstSeen = now
+		}
+		e.ep.LastSeen = now
+		if e.ep.Source == SourceLearned {
+			if e.paramStats == nil {
+				e.paramStats = make(map[string]*paramStat)
+			}
+			mergeParamStats(e.paramStats, params)
+			noteContentType(&e.ep.Schema, rc)
+			if e.lruElem != nil {
+				r.learnedLRU.MoveToBack(e.lruElem)
+			}
+		}
+		return false
+	}
+
+	template := NormalizePath(clean)
+	key := keyOf(method, template)
+	c := r.candidates[key]
+	if c == nil {
+		if len(r.candidates) >= r.cfg.MaxCandidates {
+			r.evictCandidateLocked()
+		}
+		c = &candidate{
+			cand:       Candidate{Method: method, Path: template, FirstSeen: now},
+			sources:    make(map[string]struct{}),
+			paramStats: make(map[string]*paramStat),
+			ctypes:     make(map[string]bool),
+		}
+		c.lruElem = r.candLRU.PushBack(c)
+		r.candidates[key] = c
+	} else {
+		r.candLRU.MoveToBack(c.lruElem)
+	}
+	c.cand.Count++
+	c.cand.LastSeen = now
+	// Track distinct sources for the promotion bar. An empty
+	// ClientIP is a single shared "unknown" source, so traffic
+	// without client identity can never look multi-source.
+	if len(c.sources) < maxTrackedSources {
+		c.sources[rc.ClientIP] = struct{}{}
+	}
+	c.cand.Sources = len(c.sources)
+	mergeParamStats(c.paramStats, params)
+	if ct := mediaTypeOf(rc); ct != "" && len(c.ctypes) < 4 {
+		c.ctypes[ct] = true
+	}
+
+	if !c.promotable(r.cfg.LearnThreshold) {
+		return false
+	}
+	// Promote. Make room first; if we cannot, stay a candidate.
+	if len(r.endpoints) >= r.cfg.MaxEndpoints && !r.evictLearnedLocked() {
+		return false
+	}
+	ep := Endpoint{
+		Method:       method,
+		Path:         template,
+		Source:       SourceLearned,
+		Observations: c.cand.Count,
+		FirstSeen:    c.cand.FirstSeen,
+		LastSeen:     now,
+	}
+	for ct := range c.ctypes {
+		ep.Schema.ContentTypes = append(ep.Schema.ContentTypes, ct)
+	}
+	sort.Strings(ep.Schema.ContentTypes)
+	e := newEntry(ep)
+	e.paramStats = c.paramStats
+	r.endpoints[key] = e
+	r.indexAddLocked(key, e)
+	e.lruElem = r.learnedLRU.PushBack(e)
+	r.candLRU.Remove(c.lruElem)
+	delete(r.candidates, key)
+	r.promoted++
+	return true
+}
+
+func (r *Registry) evictCandidateLocked() {
+	front := r.candLRU.Front()
+	if front == nil {
+		return
+	}
+	c := front.Value.(*candidate)
+	r.candLRU.Remove(front)
+	delete(r.candidates, keyOf(c.cand.Method, c.cand.Path))
+	r.evicted++
+}
+
+// Endpoints returns a snapshot of all known endpoints, sorted by
+// path then method. The values are deep copies.
+func (r *Registry) Endpoints() []Endpoint {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]Endpoint, 0, len(r.endpoints))
+	for _, e := range r.endpoints {
+		out = append(out, e.snapshot())
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Path != out[j].Path {
+			return out[i].Path < out[j].Path
+		}
+		return out[i].Method < out[j].Method
+	})
+	return out
+}
+
+// Candidates returns the current shadow candidates, most-observed
+// first. These are API-shaped patterns below the promotion
+// threshold — the raw material of shadow-API discovery.
+func (r *Registry) Candidates() []Candidate {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]Candidate, 0, len(r.candidates))
+	for _, c := range r.candidates {
+		out = append(out, c.cand)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		if out[i].Path != out[j].Path {
+			return out[i].Path < out[j].Path
+		}
+		return out[i].Method < out[j].Method
+	})
+	return out
+}
+
+// Len returns the number of known endpoints.
+func (r *Registry) Len() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.endpoints)
+}
+
+// Stats returns registry occupancy and lifetime counters.
+func (r *Registry) Stats() Stats {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return Stats{
+		Endpoints:  len(r.endpoints),
+		Candidates: len(r.candidates),
+		Promoted:   r.promoted,
+		Evicted:    r.evicted,
+	}
+}
+
+// snapshot deep-copies the entry's endpoint, deriving the schema
+// parameter list from learning statistics for learned endpoints.
+func (e *entry) snapshot() Endpoint {
+	ep := e.ep
+	ep.Schema.Params = nil
+	ep.Schema.ContentTypes = append([]string(nil), e.ep.Schema.ContentTypes...)
+	if e.ep.Source == SourceLearned && e.paramStats != nil {
+		ep.Schema.Params = paramsFromStats(e.paramStats, e.ep.Observations)
+	} else if len(e.ep.Schema.Params) > 0 {
+		ep.Schema.Params = append([]Param(nil), e.ep.Schema.Params...)
+	}
+	return ep
+}
+
+func paramsFromStats(stats map[string]*paramStat, observations int64) []Param {
+	if len(stats) == 0 {
+		return nil
+	}
+	out := make([]Param, 0, len(stats))
+	for _, st := range stats {
+		p := st.param
+		p.Required = observations > 0 && st.seen >= observations
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].In != out[j].In {
+			return out[i].In < out[j].In
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+// normalizeEndpoint validates and canonicalizes an endpoint being
+// added manually or via OpenAPI import.
+func normalizeEndpoint(ep Endpoint) (Endpoint, error) {
+	ep.Method = strings.ToUpper(strings.TrimSpace(ep.Method))
+	if ep.Method != "" && !validMethodToken(ep.Method) {
+		return Endpoint{}, fmt.Errorf("endpoint: invalid method %q", ep.Method)
+	}
+	if ep.Source == "" {
+		ep.Source = SourceManual
+	}
+	if !ep.Source.Valid() {
+		return Endpoint{}, fmt.Errorf("endpoint: invalid source %q", ep.Source)
+	}
+	tmpl, err := normalizeTemplate(ep.Path)
+	if err != nil {
+		return Endpoint{}, err
+	}
+	ep.Path = tmpl
+	// Bound the stored schema: parameter count and every string
+	// in it are attacker-influenced when the document is
+	// untrusted, so each is capped (count and length alike).
+	if len(ep.Schema.Params) > 512 {
+		ep.Schema.Params = ep.Schema.Params[:512]
+	}
+	for i := range ep.Schema.Params {
+		p := &ep.Schema.Params[i]
+		p.Name = truncate(p.Name, maxParamNameLen)
+		p.Type = truncate(p.Type, 64)
+		p.Format = truncate(p.Format, 64)
+		p.In = ParamLocation(truncate(string(p.In), 32))
+	}
+	if len(ep.Schema.ContentTypes) > 16 {
+		ep.Schema.ContentTypes = ep.Schema.ContentTypes[:16]
+	}
+	for i := range ep.Schema.ContentTypes {
+		ep.Schema.ContentTypes[i] = truncate(ep.Schema.ContentTypes[i], 128)
+	}
+	ep.Observations = 0
+	ep.FirstSeen = time.Time{}
+	ep.LastSeen = time.Time{}
+	return ep, nil
+}
+
+func truncate(s string, max int) string {
+	if len(s) > max {
+		return s[:max]
+	}
+	return s
+}
+
+func validMethodToken(m string) bool {
+	for _, c := range []byte(m) {
+		if !(c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return len(m) > 0 && len(m) <= 32
+}
+
+// normalizeTemplate cleans a path template and validates its
+// placeholders. It does not rewrite placeholder names.
+func normalizeTemplate(p string) (string, error) {
+	if p == "" || p[0] != '/' {
+		return "", fmt.Errorf("endpoint: path template %q must start with /", p)
+	}
+	if strings.ContainsAny(p, "?#") {
+		return "", fmt.Errorf("endpoint: path template %q must not contain query or fragment", p)
+	}
+	if lower := strings.ToLower(p); strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") {
+		return "", fmt.Errorf("endpoint: path template %q must not contain encoded separators", p)
+	}
+	if len(p) > maxLearnPathLen {
+		return "", fmt.Errorf("endpoint: path template too long (%d bytes)", len(p))
+	}
+	clean := path.Clean(p)
+	for _, seg := range splitPath(clean) {
+		if err := validateSegment(seg); err != nil {
+			return "", fmt.Errorf("endpoint: path template %q: %w", p, err)
+		}
+	}
+	return clean, nil
+}
+
+func validateSegment(seg string) error {
+	for {
+		open := strings.IndexByte(seg, '{')
+		close := strings.IndexByte(seg, '}')
+		if open < 0 && close < 0 {
+			return nil
+		}
+		if open < 0 || close < open {
+			return errors.New("unbalanced braces")
+		}
+		name := seg[open+1 : close]
+		if name == "" {
+			return errors.New("empty placeholder")
+		}
+		for _, c := range []byte(name) {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') {
+				return fmt.Errorf("invalid placeholder name %q", name)
+			}
+		}
+		seg = seg[close+1:]
+	}
+}
+
+// cleanConcretePath strips any query/fragment and cleans redundant
+// slashes and dot segments from a concrete request path.
+func cleanConcretePath(p string) string {
+	if i := strings.IndexAny(p, "?#"); i >= 0 {
+		p = p[:i]
+	}
+	if p == "" {
+		return "/"
+	}
+	if p[0] != '/' {
+		p = "/" + p
+	}
+	return path.Clean(p)
+}
+
+// splitPath splits a cleaned absolute path into percent-decoded
+// segments. "/" yields no segments.
+func splitPath(p string) []string {
+	p = strings.Trim(p, "/")
+	if p == "" {
+		return nil
+	}
+	raw := strings.Split(p, "/")
+	for i, s := range raw {
+		if u, err := url.PathUnescape(s); err == nil {
+			raw[i] = u
+		}
+	}
+	return raw
+}
+
+// NormalizePath turns a concrete request path into a template by
+// replacing identifier-looking segments with "{id}":
+//
+//   - all-digit segments ("42", "007")
+//   - UUIDs ("550e8400-e29b-41d4-a716-446655440000", any version)
+//   - long hex strings (>= 16 hex chars, e.g. Mongo ObjectIds)
+//   - ULIDs (26 Crockford-base32 chars)
+//   - ISO dates ("2026-12-30")
+//
+// Everything else is kept verbatim, so version segments ("v1"),
+// slugs ("getting-started") and short hex-ish words ("deadbeef")
+// survive. Query strings are stripped and redundant slashes
+// cleaned. NormalizePath is purely syntactic; it does not consult
+// the registry.
+func NormalizePath(p string) string {
+	segs := splitPath(cleanConcretePath(p))
+	if len(segs) == 0 {
+		return "/"
+	}
+	for i, s := range segs {
+		if isIdentifierSegment(s) {
+			segs[i] = "{id}"
+		}
+	}
+	return "/" + strings.Join(segs, "/")
+}
+
+func isIdentifierSegment(s string) bool {
+	if s == "" {
+		return false
+	}
+	if isAllDigits(s) {
+		return true
+	}
+	if isUUID(s) || isISODate(s) {
+		return true
+	}
+	if len(s) >= 16 && isHex(s) {
+		return true
+	}
+	if len(s) == 26 && isULID(s) {
+		return true
+	}
+	return false
+}
+
+func isAllDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func isHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+// isUUID matches the canonical 8-4-4-4-12 hex layout, any version
+// or variant: for template purposes all of them are identifiers.
+func isUUID(s string) bool {
+	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func isISODate(s string) bool {
+	if len(s) != 10 || s[4] != '-' || s[7] != '-' {
+		return false
+	}
+	return isAllDigits(s[:4]) && isAllDigits(s[5:7]) && isAllDigits(s[8:10])
+}
+
+// isULID matches Crockford base32 (digits and letters except
+// I, L, O, U), case-insensitively, and requires at least one digit
+// so a 26-letter word is not mistaken for an identifier.
+func isULID(s string) bool {
+	hasDigit := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c >= 'A' && c <= 'Z' && c != 'I' && c != 'L' && c != 'O' && c != 'U':
+		case c >= 'a' && c <= 'z' && c != 'i' && c != 'l' && c != 'o' && c != 'u':
+		default:
+			return false
+		}
+	}
+	return hasDigit
+}
+
+// observedParams extracts the parameter summary of one request for
+// learning: query parameters (types inferred from values) and, when
+// the body is a JSON object within the scan cap, its top-level
+// keys. The result is bounded and sorted for determinism.
+func observedParams(rc *core.RequestContext) []Param {
+	var out []Param
+	if rc.Query != "" {
+		if vals, err := url.ParseQuery(rc.Query); err == nil {
+			names := make([]string, 0, len(vals))
+			for name := range vals {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			for _, name := range names {
+				if !learnableParamName(name) {
+					continue
+				}
+				typ := "string"
+				if len(vals[name]) > 0 {
+					typ = inferScalarType(vals[name][0])
+				}
+				out = append(out, Param{Name: name, In: ParamQuery, Type: typ})
+			}
+		}
+	}
+	if body := rc.Body; len(body) > 0 && len(body) <= maxBodyScanBytes && !rc.BodyTruncated {
+		trimmed := bytes.TrimSpace(body)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			dec := json.NewDecoder(bytes.NewReader(trimmed))
+			dec.UseNumber()
+			var obj map[string]any
+			if err := dec.Decode(&obj); err == nil {
+				names := make([]string, 0, len(obj))
+				for name := range obj {
+					names = append(names, name)
+				}
+				sort.Strings(names)
+				for _, name := range names {
+					if !learnableParamName(name) {
+						continue
+					}
+					out = append(out, Param{Name: name, In: ParamBody, Type: jsonValueType(obj[name])})
+				}
+			}
+		}
+	}
+	if len(out) > maxParamsPerLearn {
+		out = out[:maxParamsPerLearn]
+	}
+	return out
+}
+
+func learnableParamName(name string) bool {
+	if name == "" || len(name) > maxParamNameLen {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] < 0x20 || name[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// inferScalarType guesses a JSON-ish type for a query value.
+func inferScalarType(v string) string {
+	switch v {
+	case "true", "false":
+		return "boolean"
+	}
+	if v != "" {
+		if _, err := strconv.ParseInt(v, 10, 64); err == nil {
+			return "integer"
+		}
+		if _, err := strconv.ParseFloat(v, 64); err == nil &&
+			strings.ContainsAny(v, ".eE") {
+			return "number"
+		}
+	}
+	return "string"
+}
+
+func jsonValueType(v any) string {
+	switch n := v.(type) {
+	case nil:
+		return "null"
+	case bool:
+		return "boolean"
+	case json.Number:
+		if _, err := n.Int64(); err == nil {
+			return "integer"
+		}
+		return "number"
+	case string:
+		return "string"
+	case []any:
+		return "array"
+	case map[string]any:
+		return "object"
+	default:
+		return "string"
+	}
+}
+
+// mergeParamStats folds one request's parameters into learning
+// statistics, widening types on conflict (integer+number → number,
+// anything else → string) and respecting the per-endpoint cap.
+func mergeParamStats(stats map[string]*paramStat, params []Param) {
+	for _, p := range params {
+		k := string(p.In) + "\x00" + p.Name
+		if st, ok := stats[k]; ok {
+			st.seen++
+			st.param.Type = widenType(st.param.Type, p.Type)
+			continue
+		}
+		if len(stats) >= maxParamsPerLearn {
+			continue
+		}
+		stats[k] = &paramStat{param: p, seen: 1}
+	}
+}
+
+func widenType(a, b string) string {
+	if a == b || a == "" {
+		return b
+	}
+	if b == "" {
+		return a
+	}
+	if (a == "integer" && b == "number") || (a == "number" && b == "integer") {
+		return "number"
+	}
+	return "string"
+}
+
+// mediaTypeOf returns the request's bare media type (lower-case,
+// parameters stripped), or "".
+func mediaTypeOf(rc *core.RequestContext) string {
+	ct := rc.ContentType
+	if ct == "" && rc.Headers != nil {
+		ct = rc.Headers.Get("Content-Type")
+	}
+	if i := strings.IndexByte(ct, ';'); i >= 0 {
+		ct = ct[:i]
+	}
+	return strings.ToLower(strings.TrimSpace(ct))
+}
+
+func noteContentType(schema *Schema, rc *core.RequestContext) {
+	ct := mediaTypeOf(rc)
+	if ct == "" || len(schema.ContentTypes) >= 4 {
+		return
+	}
+	for _, have := range schema.ContentTypes {
+		if have == ct {
+			return
+		}
+	}
+	schema.ContentTypes = append(schema.ContentTypes, ct)
+	sort.Strings(schema.ContentTypes)
+}

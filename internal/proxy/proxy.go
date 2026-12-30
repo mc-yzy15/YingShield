@@ -361,9 +361,12 @@ func (h *Handler) requestContext(r *http.Request, host, zone string) *core.Reque
 // and break byte-exact restoration, so modules that care must check
 // the Content-Encoding header and treat compressed bodies as opaque.
 //
-// Upgrade requests (WebSocket) are skipped: they carry no inspectable
+// Genuine WebSocket handshakes are skipped: they carry no inspectable
 // body and reading would stall the handshake. rc.Body stays empty
-// and BodyTruncated stays false for them.
+// and BodyTruncated stays false for them. Anything else wearing an
+// Upgrade header is inspected like a normal request (see
+// isUpgradeRequest), so a forged header cannot smuggle a body past
+// inspection.
 func (h *Handler) populateBody(r *http.Request, rc *core.RequestContext) error {
 	if h.maxBodyInspect <= 0 || r.Body == nil || r.Body == http.NoBody || isUpgradeRequest(r) {
 		return nil
@@ -398,11 +401,19 @@ type restoredBody struct {
 
 func (b *restoredBody) Close() error { return b.closer.Close() }
 
-// isUpgradeRequest reports whether r asks to switch protocols
-// (WebSocket and friends): an Upgrade header plus "upgrade" in the
-// Connection token list.
+// isUpgradeRequest reports whether r is a genuine WebSocket
+// handshake whose body may be skipped: a GET with no body
+// (ContentLength == 0 and no Transfer-Encoding; chunked bodies are inspected), an Upgrade header naming websocket
+// (case-insensitive), and "upgrade" in the Connection token list.
+// A forged Upgrade header on any other shape — a POST, a request
+// carrying a body, another protocol — returns false, so the body
+// is read and inspected normally instead of being waved through
+// to an upstream that ignores the header.
 func isUpgradeRequest(r *http.Request) bool {
-	if r.Header.Get("Upgrade") == "" {
+	if r.Method != http.MethodGet || r.ContentLength != 0 || len(r.TransferEncoding) > 0 {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
 		return false
 	}
 	for _, line := range r.Header.Values("Connection") {

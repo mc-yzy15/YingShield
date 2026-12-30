@@ -24,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mc-yzy15/YingShield/internal/aidefense"
 	"github.com/mc-yzy15/YingShield/internal/challenge"
 	"github.com/mc-yzy15/YingShield/internal/config"
 	"github.com/mc-yzy15/YingShield/internal/core"
@@ -120,6 +121,11 @@ func buildHandlers(cfg *config.Config, secret []byte) (proxyHandler, panelHandle
 	}
 	limiter := ratelimit.New(preset.rateLimit, preset.rateWindow)
 	modules := append(append([]core.Module{}, ruleModules...), detect.New(), limiter)
+	if ai := aidefense.New(cfg.AIDefense); ai != nil {
+		modules = append(modules, ai)
+		slog.Info("AI defense enabled", "provider", ai.ProviderName(),
+			"resources", cfg.AIDefense.ResourceSummary())
+	}
 	pipe := pipeline.New(modules...).WithOptions(pipeline.WithScoreThreshold(preset.scoreThreshold))
 
 	inspect := func(ctx context.Context, rc *core.RequestContext) core.Decision {

@@ -8,9 +8,17 @@ import (
 )
 
 func reqWith(h http.Handler, path, host string, headers map[string]string) *httptest.ResponseRecorder {
+	// Unauthenticated panel access is loopback-source only, so the
+	// default test request comes from loopback (httptest defaults
+	// RemoteAddr to the non-loopback 192.0.2.1).
+	return reqFrom(h, path, host, "127.0.0.1:54321", headers)
+}
+
+func reqFrom(h http.Handler, path, host, remoteAddr string, headers map[string]string) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, path, nil)
 	req.Host = host
+	req.RemoteAddr = remoteAddr
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
@@ -46,6 +54,54 @@ func TestAllowedHosts(t *testing.T) {
 	}
 	if rec := reqWith(h, "/", "other.internal", nil); rec.Code != http.StatusForbidden {
 		t.Errorf("unlisted host status = %d, want 403", rec.Code)
+	}
+}
+
+// Without a token, a forged loopback Host header from a remote
+// source must not reach the panel: Host is client-controlled, so
+// only a loopback RemoteAddr is served.
+func TestUnauthenticatedRemoteAddrMustBeLoopback(t *testing.T) {
+	h := New(Deps{})
+	for _, path := range []string{"/", "/api/stats", "/api/events", "/credits"} {
+		for _, host := range []string{"localhost", "127.0.0.1:8081", "[::1]:8081", "panel.localhost"} {
+			if rec := reqFrom(h, path, host, "203.0.113.9:12345", nil); rec.Code != http.StatusForbidden {
+				t.Errorf("remote forged host %q %s status = %d, want 403", host, path, rec.Code)
+			}
+		}
+	}
+	// An AllowedHosts entry does not help a remote source either.
+	hAllowed := New(Deps{AllowedHosts: []string{"panel.internal"}})
+	if rec := reqFrom(hAllowed, "/", "panel.internal", "203.0.113.9:12345", nil); rec.Code != http.StatusForbidden {
+		t.Errorf("remote allowed-host status = %d, want 403", rec.Code)
+	}
+	if rec := reqFrom(hAllowed, "/", "panel.internal", "127.0.0.1:12345", nil); rec.Code != http.StatusOK {
+		t.Errorf("loopback allowed-host status = %d, want 200", rec.Code)
+	}
+	// Loopback sources in their various spellings are served.
+	for _, remote := range []string{"127.0.0.1:12345", "127.0.0.2:12345", "[::1]:12345", "[::ffff:127.0.0.1]:12345", "[::1%lo]:12345"} {
+		if rec := reqFrom(h, "/", "localhost", remote, nil); rec.Code != http.StatusOK {
+			t.Errorf("loopback source %q status = %d, want 200", remote, rec.Code)
+		}
+	}
+	// Missing or unparseable source addresses fail closed.
+	for _, remote := range []string{"", "garbage", "192.168.1.5:12345", "[fe80::1]:12345"} {
+		if rec := reqFrom(h, "/", "localhost", remote, nil); rec.Code != http.StatusForbidden {
+			t.Errorf("source %q status = %d, want 403", remote, rec.Code)
+		}
+	}
+	// healthz stays reachable for monitoring and leaks nothing.
+	if rec := reqFrom(h, "/healthz", "localhost", "203.0.113.9:12345", nil); rec.Code != http.StatusOK {
+		t.Errorf("remote healthz status = %d, want 200", rec.Code)
+	}
+	// With a token, remote sources are served once authenticated;
+	// without the token they get 401, not data.
+	hToken := New(Deps{AuthToken: "correct horse battery staple"})
+	if rec := reqFrom(hToken, "/", "panel.example.com", "203.0.113.9:12345",
+		map[string]string{"Authorization": "Bearer correct horse battery staple"}); rec.Code != http.StatusOK {
+		t.Errorf("remote with token status = %d, want 200", rec.Code)
+	}
+	if rec := reqFrom(hToken, "/", "localhost", "203.0.113.9:12345", nil); rec.Code != http.StatusUnauthorized {
+		t.Errorf("remote forged host without token status = %d, want 401", rec.Code)
 	}
 }
 
