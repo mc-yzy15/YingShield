@@ -94,11 +94,97 @@ function initPanel() {
     refreshBtn.addEventListener("click", () => window.location.reload());
   }
 
+  // ---- Modal dialogs (add zone / add subdomain) ----
+  // The add forms live in modals opened from "+ 添加…" buttons in the
+  // card heads, so no resident form occupies the page. Without JS
+  // the buttons are inert, the backdrops stay hidden, and a
+  // <noscript> note points at the config file instead.
+  let openBackdrop = null;
+  let modalOpener = null;
+
+  function modalFocusables(backdrop) {
+    return Array.from(backdrop.querySelectorAll(
+      "a[href], button, input, select, textarea, [tabindex]"
+    )).filter((el) => !el.disabled && el.tabIndex >= 0 &&
+      el.type !== "hidden" && !el.hidden);
+  }
+
+  function openModal(backdrop, opener) {
+    if (!backdrop) return;
+    if (openBackdrop && openBackdrop !== backdrop) closeModal(false);
+    openBackdrop = backdrop;
+    modalOpener = opener || document.activeElement;
+    backdrop.hidden = false;
+    document.body.classList.add("modal-open");
+    // Focus the first editable field; read-only panels fall back to
+    // the first focusable control (the close button).
+    const firstField = backdrop.querySelector(
+      "input:not([disabled]), select:not([disabled]), textarea:not([disabled])");
+    const target = firstField || modalFocusables(backdrop)[0];
+    if (target) target.focus();
+  }
+
+  function closeModal(restoreFocus) {
+    if (!openBackdrop) return;
+    openBackdrop.hidden = true;
+    openBackdrop = null;
+    document.body.classList.remove("modal-open");
+    if (restoreFocus !== false && modalOpener &&
+        document.contains(modalOpener)) {
+      modalOpener.focus();
+    }
+    modalOpener = null;
+  }
+
+  for (const btn of document.querySelectorAll("[data-modal-open]")) {
+    btn.addEventListener("click", () => {
+      openModal(document.getElementById(btn.dataset.modalOpen), btn);
+    });
+  }
+  for (const backdrop of document.querySelectorAll(".modal-backdrop")) {
+    // Click on the backdrop itself (not the dialog) dismisses.
+    backdrop.addEventListener("click", (ev) => {
+      if (ev.target === backdrop) closeModal();
+    });
+    for (const btn of backdrop.querySelectorAll("[data-modal-close]")) {
+      btn.addEventListener("click", () => closeModal());
+    }
+    backdrop.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        closeModal();
+      } else if (ev.key === "Tab") {
+        // Simple focus trap: wrap Tab / Shift+Tab inside the dialog.
+        const items = modalFocusables(backdrop);
+        if (!items.length) return;
+        const first = items[0];
+        const last = items[items.length - 1];
+        if (ev.shiftKey && document.activeElement === first) {
+          ev.preventDefault();
+          last.focus();
+        } else if (!ev.shiftKey && document.activeElement === last) {
+          ev.preventDefault();
+          first.focus();
+        } else if (!backdrop.contains(document.activeElement)) {
+          ev.preventDefault();
+          first.focus();
+        }
+      }
+    });
+  }
+  // Navigating away (e.g. the upgrade link inside a modal) must not
+  // leave a dialog floating over the next page.
+  window.addEventListener("hashchange", () => closeModal(false));
+  // Escape closes even if focus somehow left the dialog.
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && openBackdrop) closeModal();
+  });
+
   // ---- Configuration changes ----
   const csrfMeta = document.querySelector('meta[name="yingshield-csrf"]');
   const csrfToken = csrfMeta ? csrfMeta.getAttribute("content") : "";
 
-  async function applyConfig(patch, msgEl) {
+  async function applyConfig(patch, msgEl, onSuccess) {
     const show = (text, isError) => {
       if (!msgEl) return;
       msgEl.textContent = text;
@@ -122,6 +208,7 @@ function initPanel() {
       show(data.restart_required
         ? "已保存，重启后生效。"
         : (data.message || "已保存并生效。"));
+      if (onSuccess) onSuccess(data);
       window.setTimeout(() => window.location.reload(), 900);
       return data;
     } catch (err) {
@@ -156,19 +243,44 @@ function initPanel() {
     return sites;
   }
 
+  // Modal form submit: errors stay inside the modal (.form-msg);
+  // on success the modal closes and the page reloads through the
+  // existing applyConfig refresh. The submit button is disabled
+  // while saving so a double click cannot post twice.
+  async function submitModalForm(form, patch) {
+    const submitBtn = form.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
+    const result = await applyConfig(
+      patch, form.querySelector(".form-msg"),
+      // Let the success message show briefly, then close; the
+      // reload scheduled by applyConfig refreshes the data.
+      () => window.setTimeout(() => closeModal(), 650));
+    if (!result && submitBtn) submitBtn.disabled = false;
+    return result;
+  }
+
   const addSiteForm = document.getElementById("add-site-form");
   if (addSiteForm) {
+    const used = Number(addSiteForm.dataset.sitesUsed || 0);
+    const max = Number(addSiteForm.dataset.sitesMax || 10);
+    const overLimit = used >= max;
+    // Quota exhausted: inline upgrade guidance at the button's card
+    // and inside the modal; only the new entry is rejected,
+    // existing sites keep their protection either way.
+    if (overLimit) {
+      const pageNote = document.getElementById("sites-upgrade-note");
+      if (pageNote) pageNote.hidden = false;
+      const modalNote = document.getElementById("sites-upgrade-note-modal");
+      if (modalNote) modalNote.hidden = false;
+    }
     addSiteForm.addEventListener("submit", (ev) => {
       ev.preventDefault();
-      const used = Number(addSiteForm.dataset.sitesUsed || 0);
-      const max = Number(addSiteForm.dataset.sitesMax || 10);
-      const note = document.getElementById("sites-upgrade-note");
-      if (used >= max) {
-        // Quota exhausted: inline guidance, no popup; existing
-        // sites keep their protection either way.
-        if (note) note.hidden = false;
+      if (overLimit) {
         const msg = addSiteForm.querySelector(".form-msg");
-        if (msg) msg.textContent = "主机名额度已用完，未添加新站点。";
+        if (msg) {
+          msg.textContent = "主机名额度已用完，未添加新站点。";
+          msg.classList.add("error");
+        }
         return;
       }
       const data = new FormData(addSiteForm);
@@ -180,25 +292,26 @@ function initPanel() {
       };
       const zone = String(data.get("zone") || "").trim();
       if (zone) patch.zone = zone;
-      applyConfig(patch, addSiteForm.querySelector(".form-msg"));
+      submitModalForm(addSiteForm, patch);
     });
   }
 
   // First zone creation from the zone list: zone + first subdomain
   // in one patch. Community Edition allows exactly one zone; the
-  // form only renders while no zone exists.
+  // form (and its modal) only renders while no zone exists, and the
+  // add button renders disabled with a quota note otherwise.
   const addZoneForm = document.getElementById("add-zone-form");
   if (addZoneForm) {
     addZoneForm.addEventListener("submit", (ev) => {
       ev.preventDefault();
       const data = new FormData(addZoneForm);
-      applyConfig({
+      submitModalForm(addZoneForm, {
         zone: String(data.get("zone") || "").trim(),
         sites: [{
           host: String(data.get("host") || "").trim(),
           upstream: String(data.get("upstream") || "").trim(),
         }],
-      }, addZoneForm.querySelector(".form-msg"));
+      });
     });
   }
 
