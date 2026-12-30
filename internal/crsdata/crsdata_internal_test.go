@@ -50,7 +50,7 @@ func TestDecodeRulesFailClosed(t *testing.T) {
 		{"one rule", syntheticRulesJSON(t, 1), "below the fail-closed floor"},
 		{"just below floor", syntheticRulesJSON(t, MinRules-1), "below the fail-closed floor"},
 		{"at floor", syntheticRulesJSON(t, MinRules), ""},
-		{"pinned subset size", syntheticRulesJSON(t, 124), ""},
+		{"pinned subset size", syntheticRulesJSON(t, 131), ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

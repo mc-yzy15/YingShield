@@ -39,6 +39,10 @@ var transforms = map[string]func(string) string{
 	"cmdline":            transform.CmdLine,
 	"sha1":               transform.SHA1Hex,
 	"md5":                transform.MD5Hex,
+	"normalizepathwin":   transform.NormalizePathWin,
+	"normalisepathwin":   transform.NormalizePathWin,
+	"removecommentschar": transform.RemoveCommentsChar,
+	"escapeseqdecode":    transform.EscapeSeqDecode,
 }
 
 func knownTransform(name string) bool {

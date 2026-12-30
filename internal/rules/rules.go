@@ -59,6 +59,12 @@ type Rule struct {
 	// HeaderContains without HeaderName never matches.
 	HeaderName     string
 	HeaderContains string
+
+	// Shape names a structural payload-shape check (see
+	// shapes.go) evaluated over the extracted arguments and the
+	// canonicalised body. It composes with the substring
+	// conditions above under the same logical AND.
+	Shape ShapeKind
 }
 
 // Scores for bodies the engine cannot fully see. One blindness
@@ -143,8 +149,10 @@ func New(rules []Rule) *Engine {
 	}
 	e := &Engine{rules: normalised}
 	for _, r := range normalised {
-		e.needBody = e.needBody || r.BodyContains != ""
-		e.needArgs = e.needArgs || r.ArgContains != ""
+		// Shape checks read arguments and (where safe) the raw
+		// body, so they need both extracted.
+		e.needBody = e.needBody || r.BodyContains != "" || r.Shape != ""
+		e.needArgs = e.needArgs || r.ArgContains != "" || r.Shape != ""
 	}
 	return e
 }
@@ -364,6 +372,9 @@ func (r *Rule) matches(path, query, ua, method, body string, args []string, rc *
 			return false
 		}
 	}
+	if r.Shape != "" && !matchShape(r.Shape, args, body) {
+		return false
+	}
 	if r.HeaderContains != "" {
 		if r.HeaderName == "" || rc.Headers == nil {
 			return false
@@ -447,6 +458,24 @@ func DefaultRules() []Rule {
 		{ID: "YS-R-073", Name: "path traversal in argument", Action: core.ActionBlock, Score: 80, ArgContains: "../"},
 		{ID: "YS-R-074", Name: "sql union select in body", Action: core.ActionBlock, Score: 80, BodyContains: "union select"},
 		{ID: "YS-R-075", Name: "script tag in body", Action: core.ActionBlock, Score: 70, BodyContains: "<script"},
+		{ID: "YS-R-106", Name: "null byte in argument", Action: core.ActionBlock, Score: 70, ArgContains: "%00"},
+
+		// --- Structural payload shapes (shapes.go): sensitive
+		// files carried in parameters without traversal
+		// (/apache/logs/access.log, web.config, .bash_history),
+		// SQL tautologies with arbitrary operands, LDAP
+		// filter escapes and shell command shapes. Block only
+		// shapes with no legitimate reading; shapes that occur
+		// in prose, maths searches or C code score 60 (Log):
+		// the pipeline threshold challenges them, but a later
+		// module's Block still wins — a terminal Challenge here
+		// would stop the pipeline before CRS could block. ---
+		{ID: "YS-R-100", Name: "sensitive file in argument", Action: core.ActionBlock, Score: 80, Shape: ShapeSensitiveFileArg},
+		{ID: "YS-R-101", Name: "sql tautology shape", Action: core.ActionBlock, Score: 70, Shape: ShapeSQLTautology},
+		{ID: "YS-R-102", Name: "sql weak tautology shape", Action: core.ActionLog, Score: 60, Shape: ShapeSQLTautologyWeak},
+		{ID: "YS-R-103", Name: "ldap filter escape shape", Action: core.ActionBlock, Score: 70, Shape: ShapeLDAPEscape},
+		{ID: "YS-R-104", Name: "ldap wildcard shape", Action: core.ActionLog, Score: 60, Shape: ShapeLDAPWildcard},
+		{ID: "YS-R-105", Name: "unix command shape", Action: core.ActionLog, Score: 60, Shape: ShapeUnixCommand},
 
 		// --- Known scanner / attack-tool user agents: block. ---
 		{ID: "YS-R-030", Name: "sqlmap user agent", Action: core.ActionBlock, Score: 90, UserAgentContains: "sqlmap"},

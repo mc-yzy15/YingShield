@@ -5,9 +5,15 @@ coreruleset/coreruleset），经 `tools/crs-fetch` 钉版下载并校验 SHA-256
 由 `tools/crs-import` 按 `docs/CRS-STRATEGY.md` 筛选转换。筛选/转换是
 相对上游的修改，已在此标注；内置子集不是完整 CRS。
 
+筛选口径（docs/CRS-STRATEGY.md §2）：PL1 基线 + 逐条实测的质量
+allowlist（PL2 中合法语料零命中且对漏检桶有增益者：942330、
+942340、942370、942520，2026-12-31 实测）− 质量排除（PL1 中
+过不了合法语料门禁者：942190）。这是误报质量筛选，不是产品
+档位边界；PL 分级与商业版对应关系未定。
+
 - 解析的顶层规则：401（chain 子规则 69）
-- 进入社区版默认子集：**124**
-- 排除：277（逐条原因见下）
+- 进入社区版默认子集：**131**
+- 排除：270（逐条原因见下）
 - 解析器不支持构造：1105 处
 
 ## 按文件收录
@@ -19,13 +25,13 @@ coreruleset/coreruleset），经 `tools/crs-fetch` 钉版下载并校验 SHA-256
 | REQUEST-920-PROTOCOL-ENFORCEMENT.conf | 21 | 68 |
 | REQUEST-921-PROTOCOL-ATTACK.conf | 10 | 27 |
 | REQUEST-922-MULTIPART-ATTACK.conf | 0 | 7 |
-| REQUEST-930-APPLICATION-ATTACK-LFI.conf | 2 | 14 |
+| REQUEST-930-APPLICATION-ATTACK-LFI.conf | 5 | 14 |
 | REQUEST-931-APPLICATION-ATTACK-RFI.conf | 3 | 13 |
 | REQUEST-932-APPLICATION-ATTACK-RCE.conf | 19 | 57 |
 | REQUEST-933-APPLICATION-ATTACK-PHP.conf | 12 | 29 |
 | REQUEST-934-APPLICATION-ATTACK-GENERIC.conf | 8 | 22 |
 | REQUEST-941-APPLICATION-ATTACK-XSS.conf | 24 | 42 |
-| REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 18 | 71 |
+| REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 22 | 71 |
 | REQUEST-943-APPLICATION-ATTACK-SESSION-FIXATION.conf | 2 | 11 |
 | REQUEST-944-APPLICATION-ATTACK-JAVA.conf | 4 | 22 |
 
@@ -147,9 +153,6 @@ coreruleset/coreruleset），经 `tools/crs-fetch` 钉版下载并校验 SHA-256
 | REQUEST-922-MULTIPART-ATTACK.conf | 922130 | convert: no supported positive variables |
 | REQUEST-930-APPLICATION-ATTACK-LFI.conf | 930011 | filter: severity  below CE default floor |
 | REQUEST-930-APPLICATION-ATTACK-LFI.conf | 930012 | filter: severity  below CE default floor |
-| REQUEST-930-APPLICATION-ATTACK-LFI.conf | 930120 | convert: transformation t:normalizePathWin not supported by engine |
-| REQUEST-930-APPLICATION-ATTACK-LFI.conf | 930130 | convert: transformation t:normalizePathWin not supported by engine |
-| REQUEST-930-APPLICATION-ATTACK-LFI.conf | 930140 | convert: transformation t:normalizePathWin not supported by engine |
 | REQUEST-930-APPLICATION-ATTACK-LFI.conf | 930013 | filter: severity  below CE default floor |
 | REQUEST-930-APPLICATION-ATTACK-LFI.conf | 930014 | filter: severity  below CE default floor |
 | REQUEST-930-APPLICATION-ATTACK-LFI.conf | 930121 | filter: paranoia-level/2 above CE default baseline |
@@ -257,8 +260,8 @@ coreruleset/coreruleset），经 `tools/crs-fetch` 钉版下载并校验 SHA-256
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942011 | filter: severity  below CE default floor |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942012 | filter: severity  below CE default floor |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942100 | convert: operator @detectSQLi not supported by engine |
-| REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942190 | convert: transformation t:removeCommentsChar not supported by engine |
-| REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942570 | convert: transformation t:removeCommentsChar not supported by engine |
+| REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942190 | filter: fails legit-corpus gate: matches GraphQL user(...) calls (measured 2026-12-31) |
+| REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942570 | convert: chain child: no supported positive variables |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942013 | filter: severity  below CE default floor |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942014 | filter: severity  below CE default floor |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942120 | filter: paranoia-level/2 above CE default baseline |
@@ -273,11 +276,8 @@ coreruleset/coreruleset），经 `tools/crs-fetch` 钉版下载并校验 SHA-256
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942260 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942300 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942310 | filter: paranoia-level/2 above CE default baseline |
-| REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942330 | filter: paranoia-level/2 above CE default baseline |
-| REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942340 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942361 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942362 | filter: paranoia-level/2 above CE default baseline |
-| REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942370 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942380 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942390 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942400 | filter: paranoia-level/2 above CE default baseline |
@@ -288,7 +288,6 @@ coreruleset/coreruleset），经 `tools/crs-fetch` 钉版下载并校验 SHA-256
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942440 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942450 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942510 | filter: paranoia-level/2 above CE default baseline |
-| REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942520 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942521 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942522 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942101 | filter: paranoia-level/2 above CE default baseline |
@@ -334,16 +333,3 @@ coreruleset/coreruleset），经 `tools/crs-fetch` 钉版下载并校验 SHA-256
 | REQUEST-944-APPLICATION-ATTACK-JAVA.conf | 944017 | filter: severity  below CE default floor |
 | REQUEST-944-APPLICATION-ATTACK-JAVA.conf | 944018 | filter: severity  below CE default floor |
 | REQUEST-944-APPLICATION-ATTACK-JAVA.conf | 944152 | filter: paranoia-level/4 above CE default baseline |
-
-## 语料复测（2026-12-30，tests/crs 63 攻击 + 62 合法）
-
-- CRS 子集单独：直接拦截 29/63（46.0%），仅计分 24（多为单条
-  critical=50 分，需叠加行为链或第二信号才处置，符合
-  CRS-STRATEGY §5 映射），完全漏检 10；合法误报 0/62。
-- 原创规则 + CRS 子集（cmd 实际接线）：直接拦截 42/63（66.7%），
-  仅计分 17，完全漏检 4；合法误报 0/62，且合法流量最高分低于
-  medium 挑战阈值 60。
-- 对比基线：仅原创手写规则时检出 38.1%、误报 0%。
-- 已知漏检含 open redirect、rce newline/semicolon、xxe body 等，
-  属 PL1 子集与 @detectSQLi/@detectXSS 未整合的预期缺口，
-  不宣称完整 CRS 覆盖。

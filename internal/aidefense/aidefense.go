@@ -154,10 +154,21 @@ func (m *Module) Registry() *endpoint.Registry { return m.registry }
 func (m *Module) AIStats() aicheck.Stats { return m.ai.Stats() }
 
 func (m *Module) Inspect(ctx context.Context, rc *core.RequestContext) core.Decision {
-	known := func(method, path string) bool {
-		return m.registry.Match(method, path) != nil
-	}
-	res := classify.Classify(rc, known)
+	// Graduated inventory lookup: a listed endpoint is known, a
+	// probation candidate (repeated multi-source demand with
+	// multi-source upstream success) is candidate, everything
+	// else unknown. Candidate is a challenge-downgrade signal
+	// only — it never skips inspection or grants schema trust.
+	res := classify.ClassifyState(rc, func(method, path string) classify.InventoryState {
+		switch m.registry.CandidateTrust(method, path) {
+		case endpoint.TrustKnown:
+			return classify.InventoryKnown
+		case endpoint.TrustWarming:
+			return classify.InventoryCandidate
+		default:
+			return classify.InventoryUnknown
+		}
+	})
 	// Endpoint learning deliberately does not happen here:
 	// Inspect is status-blind, so learning here would count
 	// 404/403 probes as endpoint samples. PostResponse learns
@@ -187,20 +198,42 @@ func (m *Module) Inspect(ctx context.Context, rc *core.RequestContext) core.Deci
 		}
 	}
 	unknown := res.Class == classify.ClassUnknownAPI
+	candidate := res.Class == classify.ClassCandidateAPI
+	// An explicit strict policy outranks probation: under
+	// UnknownAPIBlock a candidate is still unlisted, so it
+	// blocks exactly like an unknown endpoint. Under the
+	// default/score policies a candidate gets neither the +30
+	// unknown bonus nor the forced challenge below; its base
+	// score (30) still routes it to AI inspection.
+	if candidate && m.cfg.UnknownAPIPolicy == config.UnknownAPIBlock {
+		return core.Decision{Action: core.ActionBlock, Score: 90, Module: m.Name(),
+			Reason: "candidate API endpoint not yet listed (policy block)"}
+	}
 	if unknown {
 		switch m.cfg.UnknownAPIPolicy {
 		case config.UnknownAPIBlock:
 			return core.Decision{Action: core.ActionBlock, Score: 90, Module: m.Name(),
 				Reason: "unknown API endpoint (policy block)"}
 		case config.UnknownAPIScore:
-			score += 30
+			// Score-only: classify's base UnknownAPIRisk (30)
+			// is the score. Adding another +30 here stacked to
+			// exactly the medium threshold (60), so the score
+			// policy challenged every unknown API anyway and
+			// endpoint learning only ever saw the WAF's own
+			// challenge page. Now a benign unknown API reaches
+			// the upstream, is learned from its real status,
+			// and only additional signals push it over.
 		default: // challenge
 			score += 30
 		}
 	}
-	// AI inspection for unknown APIs and otherwise unusual shapes.
-	if unknown || score >= 30 {
-		d := m.ai.Inspect(ctx, rc)
+	// AI inspection for unknown APIs, otherwise unusual shapes,
+	// requests earlier modules scored but did not stop, and
+	// score-0 requests whose parameter shape is suspicious
+	// (see trigger.go). The verdict can only add risk; a benign
+	// verdict leaves the score exactly as it was.
+	if signals := triggerSignals(rc, res.Class, score, unknown); signals != nil {
+		d := m.ai.InspectWithSignals(ctx, rc, signals)
 		if d.Action == core.ActionBlock || d.Action == core.ActionChallenge {
 			d.Score += score
 			if d.Score > 100 {

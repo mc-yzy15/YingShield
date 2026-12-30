@@ -518,3 +518,38 @@ func TestConcurrentUse(t *testing.T) {
 		t.Fatalf("counters do not add up: %+v", st)
 	}
 }
+
+// InspectWithSignals: caller-decided trigger (aidefense). Empty
+// signals = not triggered (no provider call, no-judgement
+// Allow); non-empty runs the same verdict machinery and the
+// signals reach the provider and the decision reason.
+func TestInspectWithSignals(t *testing.T) {
+	fp := &fakeProvider{verdict: Verdict{Malicious: false, Confidence: 0.8, Category: "benign"}}
+	m := New(Config{Provider: fp}) // no Trigger: Inspect would never fire
+	rc := &core.RequestContext{Method: "GET", Path: "/search", Query: "q=x"}
+
+	d := m.InspectWithSignals(context.Background(), rc, nil)
+	if d.Action != core.ActionAllow || fp.calls.Load() != 0 {
+		t.Errorf("empty signals: action=%v calls=%d, want allow/0", d.Action, fp.calls.Load())
+	}
+	d = m.InspectWithSignals(context.Background(), rc, []string{"shape:quote_equals"})
+	if fp.calls.Load() != 1 {
+		t.Fatalf("signals: calls=%d, want 1", fp.calls.Load())
+	}
+	// Benign verdict is Log/0, never Allow: AI cannot wave through.
+	if d.Action != core.ActionLog || d.Score != 0 {
+		t.Errorf("benign verdict: action=%v score=%d, want log/0", d.Action, d.Score)
+	}
+	if !strings.Contains(d.Reason, "shape:quote_equals") {
+		t.Errorf("reason should carry signals: %q", d.Reason)
+	}
+	fp.mu.Lock()
+	gotSignals := fp.lastIn.Signals
+	fp.mu.Unlock()
+	if len(gotSignals) != 1 || gotSignals[0] != "shape:quote_equals" {
+		t.Errorf("provider signals=%v, want [shape:quote_equals]", gotSignals)
+	}
+	if d := m.InspectWithSignals(context.Background(), nil, []string{"x"}); d.Action != core.ActionAllow {
+		t.Errorf("nil rc: %v, want allow", d.Action)
+	}
+}

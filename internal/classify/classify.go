@@ -3,7 +3,12 @@
 // inspection, inventory-listed APIs get schema validation, and
 // API-shaped requests that are NOT in the inventory (shadow / unknown
 // APIs, the classic AI-pentest target) are scored up for deeper
-// inspection. Everything else is Other.
+// inspection. Between listed and unknown sits the probation bucket
+// (ClassCandidateAPI, via ClassifyState): an unlisted API shape the
+// inventory has repeatedly seen served successfully to multiple
+// sources — the cold-start window of a fresh site — which keeps the
+// full inspection score but need not be challenged by default.
+// Everything else is Other.
 //
 // The security-critical rule of this package: a static-looking suffix
 // is never trusted on its own. Attackers dress sensitive targets in
@@ -51,15 +56,23 @@ const (
 	ClassKnownAPI
 	// ClassUnknownAPI is API-shaped but not in the inventory.
 	ClassUnknownAPI
+	// ClassCandidateAPI is API-shaped, not in the inventory, but
+	// the inventory reports probation evidence for it (repeated
+	// multi-source demand with multi-source upstream success —
+	// see InventoryCandidate). It is the cold-start tier: score
+	// and inspect it, do not challenge it by default, and never
+	// treat it as known (no schema trust).
+	ClassCandidateAPI
 )
 
 // Short aliases matching the design vocabulary.
 const (
-	Other      = ClassOther
-	Static     = ClassStatic
-	Page       = ClassPage
-	KnownAPI   = ClassKnownAPI
-	UnknownAPI = ClassUnknownAPI
+	Other        = ClassOther
+	Static       = ClassStatic
+	Page         = ClassPage
+	KnownAPI     = ClassKnownAPI
+	UnknownAPI   = ClassUnknownAPI
+	CandidateAPI = ClassCandidateAPI
 )
 
 func (c Class) String() string {
@@ -72,6 +85,8 @@ func (c Class) String() string {
 		return "known_api"
 	case ClassUnknownAPI:
 		return "unknown_api"
+	case ClassCandidateAPI:
+		return "candidate_api"
 	case ClassOther:
 		return "other"
 	default:
@@ -81,8 +96,25 @@ func (c Class) String() string {
 
 // Valid reports whether c is a defined class.
 func (c Class) Valid() bool {
-	return c >= ClassOther && c <= ClassUnknownAPI
+	return c >= ClassOther && c <= ClassCandidateAPI
 }
+
+// InventoryState is what the endpoint inventory vouches for one
+// (method, canonicalPath), as reported to ClassifyState. The
+// zero value is InventoryUnknown, so a lookup that knows nothing
+// fails closed into the unknown-API treatment, never probation.
+type InventoryState int
+
+const (
+	// InventoryUnknown: no inventory evidence for this route.
+	InventoryUnknown InventoryState = iota
+	// InventoryCandidate: not listed, but probation evidence
+	// exists (endpoint.TrustWarming). ClassifyState maps an
+	// API-shaped request to ClassCandidateAPI.
+	InventoryCandidate
+	// InventoryKnown: the route is a listed endpoint.
+	InventoryKnown
+)
 
 // Base risk contributions, on the pipeline's 0..100 scale.
 const (
@@ -92,6 +124,15 @@ const (
 	// signal to inspect deeper, not proof of attack — but it stacks
 	// with enumeration/behaviour scoring.
 	UnknownAPIRisk = 30
+	// CandidateAPIRisk is the base score for a probation
+	// (ClassCandidateAPI) request. It deliberately equals
+	// UnknownAPIRisk: probation removes the forced challenge and
+	// the unknown-API score bonus downstream, not the inspection
+	// signal — a candidate endpoint is still unlisted, so it
+	// keeps the full base score that routes it to deeper (AI)
+	// inspection, and only its demonstrated multi-source success
+	// spares it the challenge.
+	CandidateAPIRisk = 30
 	// OtherRisk is the base score for an unclassifiable request.
 	OtherRisk = 15
 	// SevereFloor is the minimum RiskDelta for a severe finding
@@ -149,6 +190,30 @@ func (f *finding) add(risk int, severe bool, reason string) {
 // A nil known means an empty inventory: every API-shaped request is
 // UnknownAPI. Classify never mutates rc and is safe for concurrent use
 // (known must be too).
+func Classify(rc *core.RequestContext, known func(method, path string) bool) Result {
+	if known == nil {
+		return ClassifyState(rc, nil)
+	}
+	return ClassifyState(rc, func(method, path string) InventoryState {
+		if known(method, path) {
+			return InventoryKnown
+		}
+		return InventoryUnknown
+	})
+}
+
+// ClassifyState is Classify with a graduated inventory lookup:
+// state reports InventoryKnown for a listed endpoint,
+// InventoryCandidate for a probation candidate (endpoint
+// TrustWarming) and InventoryUnknown otherwise. A nil state
+// means an empty inventory. An API-shaped candidate request is
+// ClassCandidateAPI at CandidateAPIRisk instead of
+// ClassUnknownAPI, so downstream can score-and-inspect it
+// rather than challenge it; every other verdict is identical to
+// Classify. In particular probation never rescues a severe
+// path (disguise/traversal demotes to Other first, exactly as
+// for a listed endpoint) and never turns a non-API-shaped
+// request into an API class.
 //
 // Order of evaluation is the security property: severe path anomalies
 // (traversal, disguise, NUL, overlong) are decided first and demote to
@@ -156,7 +221,7 @@ func (f *finding) add(risk int, severe bool, reason string) {
 // happens to land on a listed API is still a traversal. Only then does
 // the inventory win over shape heuristics, so a listed endpoint is
 // KnownAPI even if it looks like a page or a static file.
-func Classify(rc *core.RequestContext, known func(method, path string) bool) Result {
+func ClassifyState(rc *core.RequestContext, state func(method, path string) InventoryState) Result {
 	if rc == nil {
 		return Result{Class: ClassOther, RiskDelta: 80,
 			Reasons: []string{"nil request context"}}
@@ -235,13 +300,22 @@ func Classify(rc *core.RequestContext, known func(method, path string) bool) Res
 		return finish(ClassOther, OtherRisk, &f, canonical)
 	}
 
-	if known != nil && known(method, canonical) {
+	inv := InventoryUnknown
+	if state != nil {
+		inv = state(method, canonical)
+	}
+	if inv == InventoryKnown {
 		f.reasons = append(f.reasons, "endpoint in inventory")
 		return finish(ClassKnownAPI, 0, &f, canonical)
 	}
 
 	apiShape, apiWhy := looksLikeAPI(rc, method, segments, ext)
 	if apiShape {
+		if inv == InventoryCandidate {
+			f.reasons = append(f.reasons, apiWhy,
+				"API-shaped probation candidate (multi-source success, not yet listed)")
+			return finish(ClassCandidateAPI, CandidateAPIRisk, &f, canonical)
+		}
 		f.reasons = append(f.reasons, apiWhy, "API-shaped request not in inventory")
 		return finish(ClassUnknownAPI, UnknownAPIRisk, &f, canonical)
 	}

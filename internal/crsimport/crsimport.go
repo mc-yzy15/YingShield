@@ -73,6 +73,8 @@ var engineTransforms = map[string]bool{
 	"normalizepath": true, "removetag": true, "length": true,
 	"utf8tounicode": true, "replacecomments": true, "removecomments": true,
 	"base64decode": true, "cmdline": true, "sha1": true, "md5": true,
+	"normalizepathwin": true, "normalisepathwin": true,
+	"removecommentschar": true, "escapeseqdecode": true,
 }
 
 // Options controls conversion. DataFiles resolves @pmFromFile names to
@@ -178,14 +180,56 @@ func convertVariables(in []crs.Variable) ([]crsengine.Variable, string) {
 	return out, ""
 }
 
+// qualityAllowlist holds individual rules above the PL1 baseline
+// that measured clean enough for the CE default subset anyway
+// (docs/CRS-STRATEGY.md §2.2: PL is the main reference, not the
+// only standard; inclusion is decided per rule on measured data).
+// Admission bar, evaluated 2026-12-31 against the interception
+// experiment corpus (1676 attack / 522 legit incl. synthetic, plus
+// 27 borderline reported separately): zero hits on the 522 legit
+// samples and a positive incremental catch over the previous
+// subset on the missed buckets. Numbers below are that evaluation;
+// re-measure before extending the list. This is a quality filter,
+// not a product-tier boundary — PL tiering is undecided.
+var qualityAllowlist = map[int]string{
+	// Auth-bypass probing 3/3: 0/522 legit, +4 incremental (sqli).
+	942340: "measured 2026-12-31: 0/522 legit hits, +4 incremental attack catches",
+	// Auth-bypass 4.0/4: 0/522 legit, +69 incremental (sqli/unix/nosql).
+	942520: "measured 2026-12-31: 0/522 legit hits, +69 incremental attack catches",
+	// Classic probing 1/3: 0/522 legit (1/27 borderline tutorial
+	// quoting attack strings), +49 incremental (sqli/unix).
+	942330: "measured 2026-12-31: 0/522 legit hits, +49 incremental attack catches",
+	// Classic probing 2/3: 0/522 legit (2/27 borderline), +19
+	// incremental (sqli/unix).
+	942370: "measured 2026-12-31: 0/522 legit hits, +19 incremental attack catches",
+}
+
 // FilterReason applies the Community Edition default-subset filter
-// (docs/CRS-STRATEGY.md §2): PL1 baseline, critical/warning severity,
-// request phases only. Empty string means the rule is included.
-// This is a false-positive quality filter; how paranoia levels map
-// to product tiers is undecided and not encoded here.
+// (docs/CRS-STRATEGY.md §2): PL1 baseline plus the measured
+// qualityAllowlist, critical/warning severity, request phases
+// only. Empty string means the rule is included. This is a
+// false-positive quality filter; how paranoia levels map to
+// product tiers is undecided and not encoded here.
+// qualityExclusions holds PL1-baseline rules kept out of the CE
+// default subset because they fail the legit-corpus gate
+// (docs/CRS-STRATEGY.md §2.2.6: a rule that fails the benign
+// corpus does not enter, whatever its PL). Same measurement as
+// qualityAllowlist, 2026-12-31.
+var qualityExclusions = map[int]string{
+	// \buser\s*\( matches ordinary GraphQL ("user(id: 42)"); with
+	// the transform-truncation signal the legit corpus case scores
+	// 70, i.e. challenged at medium. Incremental gain was only +8.
+	942190: "fails legit-corpus gate: matches GraphQL user(...) calls (measured 2026-12-31)",
+}
+
 func FilterReason(r *crs.Rule) string {
+	if reason, ok := qualityExclusions[r.ID]; ok {
+		return reason
+	}
 	if pl := ParanoiaLevel(r.Tags); pl > 1 {
-		return fmt.Sprintf("paranoia-level/%d above CE default baseline", pl)
+		if _, ok := qualityAllowlist[r.ID]; !ok {
+			return fmt.Sprintf("paranoia-level/%d above CE default baseline", pl)
+		}
 	}
 	switch strings.ToUpper(r.Severity) {
 	case "CRITICAL", "ERROR", "WARNING":
@@ -215,7 +259,7 @@ func convertChild(child, parent *crs.Rule, opts Options) (crsengine.Rule, string
 }
 
 // MinIncludedRules is the fail-closed floor for an import run: the
-// pinned CRS 4.32.0 tree yields 124 included rules, so a run that
+// pinned CRS 4.32.0 tree yields 131 included rules, so a run that
 // includes dramatically fewer means the source tree is empty, the
 // wrong tree, or the filter/converter collapsed — and writing its
 // output would silently gut (or, for an empty tree, null out) the
@@ -235,7 +279,7 @@ func ValidateIncludedRules(included []crsengine.Rule) error {
 		return fmt.Errorf("import produced no rules: source tree is empty or contains no convertible CRS rules; refusing to overwrite the embedded ruleset")
 	}
 	if len(included) < MinIncludedRules {
-		return fmt.Errorf("import produced only %d rules, below the fail-closed floor of %d (pinned CRS tree yields 124); source tree is likely empty, incomplete, or the wrong tree; refusing to overwrite the embedded ruleset",
+		return fmt.Errorf("import produced only %d rules, below the fail-closed floor of %d (pinned CRS tree yields 131); source tree is likely empty, incomplete, or the wrong tree; refusing to overwrite the embedded ruleset",
 			len(included), MinIncludedRules)
 	}
 	seen := make(map[string]bool, len(included))

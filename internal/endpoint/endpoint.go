@@ -28,6 +28,24 @@
 // shadow-API surface that AI-automated probing hits first, so they
 // can be escalated to deeper inspection.
 //
+// Cold start is the sharp edge of that split: on a fresh site every
+// legitimate API call is "unknown" until traffic learning promotes
+// it, so a challenge-by-default policy challenges real users. The
+// probation tier (Trust, CandidateTrust) softens exactly that
+// window without weakening the promotion bar: a candidate that has
+// been observed repeatedly from at least two distinct sources AND
+// has actually been served successfully (upstream 2xx) to at least
+// two distinct sources is TrustWarming — downstream may score and
+// inspect it instead of challenging it, while it is still not a
+// known endpoint (no schema trust, still AI-inspected). A single
+// source never warms, however often it asks; demand alone never
+// warms either — without multi-source upstream success (the
+// signature of real clients reaching a real endpoint, typically
+// bootstrapped by the first browser users who solve the challenge
+// and retry verified) a candidate stays fully unknown. Pure
+// API-client sites with no browser bootstrap should import OpenAPI
+// or declare endpoints manually instead of relying on warming.
+//
 // Memory is bounded on every axis an attacker controls: the number
 // of endpoints, the number of shadow candidates, the length of a
 // learned path, and the number of parameters recorded per learned
@@ -161,15 +179,60 @@ type Endpoint struct {
 // enough evidence to promote to a learned endpoint. Sources is
 // the number of distinct sources observed (capped, see
 // Observe); a candidate stuck at Sources == 1 is exactly what a
-// single prober looks like.
+// single prober looks like. SuccessCount / SuccessSources count
+// only observations the upstream answered 2xx (see
+// ObserveWithStatus for the status contract): they are the
+// evidence that real clients are being served by a real
+// endpoint, and they drive the probation tier (TrustWarming)
+// and the success-substitutes-for-span promotion path.
 type Candidate struct {
-	Method    string    `json:"method"`
-	Path      string    `json:"path"`
-	Count     int64     `json:"count"`
-	Sources   int       `json:"sources,omitempty"`
-	FirstSeen time.Time `json:"first_seen,omitempty"`
-	LastSeen  time.Time `json:"last_seen,omitempty"`
+	Method         string    `json:"method"`
+	Path           string    `json:"path"`
+	Count          int64     `json:"count"`
+	Sources        int       `json:"sources,omitempty"`
+	SuccessCount   int64     `json:"success_count,omitempty"`
+	SuccessSources int       `json:"success_sources,omitempty"`
+	FirstSeen      time.Time `json:"first_seen,omitempty"`
+	LastSeen       time.Time `json:"last_seen,omitempty"`
 }
+
+// Trust is how much the inventory vouches for one (method, path):
+// the graduated answer between "unknown API, challenge it" and
+// "known endpoint". It exists for cold start: a fresh site's
+// legitimate APIs are all unknown until learning promotes them,
+// and challenging every one of them until then is the false-
+// positive surface operators actually feel.
+type Trust int
+
+const (
+	// TrustNone: no inventory evidence. The zero value fails
+	// closed — an uninitialised answer is "unknown", never
+	// probation.
+	TrustNone Trust = iota
+	// TrustWarming: a shadow candidate with repeated multi-source
+	// demand AND multi-source upstream success (see
+	// CandidateTrust). Downstream may downgrade a challenge to
+	// score-plus-inspection for it; it is NOT a known endpoint —
+	// no schema trust, and rules/CRS/AI inspection still apply.
+	TrustWarming
+	// TrustKnown: the request matches a known endpoint (manual,
+	// OpenAPI or promoted learned), exactly as Match reports.
+	TrustKnown
+)
+
+func (t Trust) String() string {
+	switch t {
+	case TrustWarming:
+		return "warming"
+	case TrustKnown:
+		return "known"
+	default:
+		return "none"
+	}
+}
+
+// Valid reports whether t is a defined trust level.
+func (t Trust) Valid() bool { return t >= TrustNone && t <= TrustKnown }
 
 // Stats is a point-in-time snapshot of registry occupancy.
 type Stats struct {
@@ -280,16 +343,47 @@ const (
 
 // candidate is the internal form of Candidate plus learning state.
 type candidate struct {
-	cand       Candidate
-	sources    map[string]struct{} // distinct sourceKeys, capped
-	paramStats map[string]*paramStat
-	ctypes     map[string]bool
-	lruElem    *list.Element
+	cand    Candidate
+	sources map[string]struct{} // distinct sourceKeys, capped
+	// successSources is the subset of sources the upstream has
+	// answered 2xx at least once, capped the same way. It is the
+	// evidence demand alone cannot fake: minting it requires
+	// reaching a real endpoint and being served, from more than
+	// one source identity.
+	successSources map[string]struct{}
+	// knownStatus counts observations whose upstream status was
+	// reported (status != 0). Once any status is known, promotion
+	// additionally requires multi-source success (see
+	// promotable): a candidate the upstream has only ever refused
+	// (401/422/…) is a target list, not an endpoint population.
+	knownStatus int64
+	paramStats  map[string]*paramStat
+	ctypes      map[string]bool
+	lruElem     *list.Element
 }
 
 // promotable reports whether the candidate's evidence clears the
 // anti-poisoning bar: count at threshold, never a single source,
-// and either enough distinct sources or a long enough span.
+// and either enough distinct sources, a long enough span, or
+// sustained multi-source upstream success. The success path
+// substitutes for the ten-minute span only — never for the
+// source bar: a small site's two real users, both being served
+// 2xx repeatedly, should not wait ten minutes for the endpoint
+// to be recognised.
+//
+// Once any upstream status is known, multi-source success is
+// additionally REQUIRED, whatever the source count or span: a
+// three-source fleet that only ever collects 401/422 from a
+// real-but-refusing endpoint (the classic verified-prober
+// pattern: solve the challenge, enumerate admin routes, harvest
+// refusals) must not mint a known endpoint out of refusals.
+// Status-blind observation (Observe, status 0 throughout) keeps
+// the demand-only bar, since a caller that cannot report status
+// cannot report success either; the data plane always reports
+// status, so production learning always carries the success
+// requirement. An endpoint that legitimately never returns 2xx
+// to anyone is declared manually or imported from OpenAPI, not
+// learned.
 func (c *candidate) promotable(threshold int) bool {
 	if c.cand.Count < int64(threshold) {
 		return false
@@ -298,10 +392,44 @@ func (c *candidate) promotable(threshold int) bool {
 	if n < minPromoteSources {
 		return false // one prober can never mint a known endpoint
 	}
+	if c.knownStatus > 0 && len(c.successSources) < minPromoteSources {
+		return false // refusals alone never mint a known endpoint
+	}
 	if n >= fastPromoteSources {
 		return true
 	}
+	if len(c.successSources) >= minPromoteSources &&
+		c.cand.SuccessCount >= int64(threshold) {
+		return true
+	}
 	return c.cand.LastSeen.Sub(c.cand.FirstSeen) >= minPromoteSpan
+}
+
+// Probation (TrustWarming) bar. Deliberately below promotion —
+// probation only downgrades a challenge to score-plus-inspection,
+// it grants no schema trust — but every element is anti-poisoning
+// load-bearing: repeated demand, at least two distinct sources,
+// and upstream 2xx served to at least two distinct sources. A
+// single source can never warm a candidate, and neither can a
+// multi-source fleet whose requests never succeed.
+const (
+	warmMinObservations   = 3
+	warmMinSources        = 2
+	warmMinSuccessSources = 2
+)
+
+// warming reports whether the candidate clears the probation bar.
+// The observation floor is capped by the configured learn
+// threshold so a low-threshold registry warms no later than it
+// could promote.
+func (c *candidate) warming(threshold int) bool {
+	floor := warmMinObservations
+	if threshold < floor {
+		floor = threshold
+	}
+	return c.cand.Count >= int64(floor) &&
+		len(c.sources) >= warmMinSources &&
+		len(c.successSources) >= warmMinSuccessSources
 }
 
 // Registry is the endpoint inventory for one site. The zero value
@@ -623,13 +751,34 @@ func (r *Registry) Observe(rc *core.RequestContext) (promoted bool) {
 
 // ObserveWithStatus records one request and its upstream response
 // status for traffic learning. Only API-shaped requests
-// (IsAPIShaped) are recorded; anything else is ignored. A 404,
-// 403, 405 or 410 response is never a learning sample — the
-// endpoint does not exist, refused the caller, does not
+// (IsAPIShaped) are recorded; anything else is ignored.
+//
+// Status contract: status MUST be the upstream's response status
+// for a request that actually reached the upstream. A
+// WAF-generated response (challenge page, block, rate-limit)
+// must never be reported here, whatever its status code: the
+// challenge page is served 200, so reporting it would count
+// "was challenged" as "upstream served 2xx" and let a
+// multi-source prober fleet warm — then promote — its own target
+// list without a single request reaching the origin. Callers
+// that cannot tell whether the upstream was reached must not
+// call this at all for that request.
+//
+// A 404, 403, 405 or 410 response is never a learning sample —
+// the endpoint does not exist, refused the caller, does not
 // implement this method, or is gone, so counting it would let a
-// prober teach the registry its own target list — and is ignored
-// entirely (status 0 means unknown and does count; the
-// multi-source bar below still applies). Disguise/sensitive
+// prober teach the registry its own target list. 429 and 5xx are
+// likewise never samples: rate-limiting and upstream failure say
+// nothing about whether the endpoint legitimately exists, and
+// both are statuses a WAF or a dying origin produces under
+// exactly the probing this learning must not reward. All of
+// these are ignored entirely (status 0 means unknown and does
+// count toward demand, but never toward success evidence; the
+// multi-source bar below still applies). A 2xx additionally
+// records success evidence (Candidate.SuccessCount /
+// SuccessSources); other counted statuses (401, 3xx, 422, …)
+// record demand only — the endpoint may exist, but nobody was
+// served. Disguise/sensitive
 // shapes (hasDisguiseShape: /.env.css, /shell.php.png,
 // /credentials.json) and static-extension tails
 // (/api/admin/delete.css) are likewise never learned, however
@@ -649,8 +798,14 @@ func (r *Registry) Observe(rc *core.RequestContext) (promoted bool) {
 //     inside one /64, and empty/unparseable ClientIP values all
 //     collapse to one source) — a single source NEVER promotes,
 //     however often or however long it probes;
-//   - and either three or more distinct sources, or an
-//     observation span (first to last) of at least ten minutes.
+//   - and either three or more distinct sources, an observation
+//     span (first to last) of at least ten minutes, or sustained
+//     multi-source upstream success (2xx served to at least two
+//     distinct sources, at least LearnThreshold successes in
+//     total) substituting for the span;
+//   - and, once any upstream status is known, 2xx served to at
+//     least two distinct sources — refusals (401/422/…) alone
+//     never promote, however many sources collect them.
 //
 // So a lone automated prober repeating POST /api/admin/delete
 // stays a shadow candidate forever, while a real endpoint used by
@@ -661,7 +816,7 @@ func (r *Registry) Observe(rc *core.RequestContext) (promoted bool) {
 // simply stays a candidate and promotion is retried on the next
 // observation. ObserveWithStatus never retains rc.
 func (r *Registry) ObserveWithStatus(rc *core.RequestContext, status int) (promoted bool) {
-	if status == 404 || status == 403 || status == 405 || status == 410 {
+	if !learnableStatus(status) {
 		return false
 	}
 	if rc == nil || rc.Path == "" || len(rc.Path) > maxLearnPathLen {
@@ -737,10 +892,11 @@ func (r *Registry) ObserveWithStatus(rc *core.RequestContext, status int) (promo
 			r.evictCandidateLocked()
 		}
 		c = &candidate{
-			cand:       Candidate{Method: method, Path: template, FirstSeen: now},
-			sources:    make(map[string]struct{}),
-			paramStats: make(map[string]*paramStat),
-			ctypes:     make(map[string]bool),
+			cand:           Candidate{Method: method, Path: template, FirstSeen: now},
+			sources:        make(map[string]struct{}),
+			successSources: make(map[string]struct{}),
+			paramStats:     make(map[string]*paramStat),
+			ctypes:         make(map[string]bool),
 		}
 		c.lruElem = r.candLRU.PushBack(c)
 		r.candidates[key] = c
@@ -752,10 +908,24 @@ func (r *Registry) ObserveWithStatus(rc *core.RequestContext, status int) (promo
 	// Track distinct sources for the promotion bar, keyed by
 	// sourceKey so one host cannot look multi-source through
 	// address aliases or IPv6 rotation.
+	src := sourceKey(rc.ClientIP)
 	if len(c.sources) < maxTrackedSources {
-		c.sources[sourceKey(rc.ClientIP)] = struct{}{}
+		c.sources[src] = struct{}{}
 	}
 	c.cand.Sources = len(c.sources)
+	if status != 0 {
+		c.knownStatus++
+	}
+	// Success evidence: only a real upstream 2xx (see the status
+	// contract on ObserveWithStatus). Status 0 (unknown) and
+	// counted non-2xx statuses record demand above, never success.
+	if status >= 200 && status <= 299 {
+		c.cand.SuccessCount++
+		if len(c.successSources) < maxTrackedSources {
+			c.successSources[src] = struct{}{}
+		}
+		c.cand.SuccessSources = len(c.successSources)
+	}
 	mergeParamStats(c.paramStats, params)
 	if ct := mediaTypeOf(rc); ct != "" && len(c.ctypes) < 4 {
 		c.ctypes[ct] = true
@@ -789,6 +959,73 @@ func (r *Registry) ObserveWithStatus(rc *core.RequestContext, status int) (promo
 	delete(r.candidates, key)
 	r.promoted++
 	return true
+}
+
+// learnableStatus reports whether an upstream response status may
+// count as a traffic-learning sample at all. 0 means the caller
+// does not know the status (Observe): it counts as demand, never
+// as success. Negative values are caller bugs and never count.
+// 404/403/405/410 (does not exist / refused / wrong method /
+// gone), 429 (rate-limited) and 5xx (upstream or WAF failure)
+// never count — see ObserveWithStatus.
+func learnableStatus(status int) bool {
+	switch {
+	case status == 0:
+		return true
+	case status < 0:
+		return false
+	case status == 404 || status == 403 || status == 405 ||
+		status == 410 || status == 429:
+		return false
+	case status >= 500:
+		return false
+	default:
+		return true
+	}
+}
+
+// CandidateTrust reports how much the inventory vouches for
+// (method, path): TrustKnown when Match would hit, TrustWarming
+// when the normalized template is a shadow candidate that has
+// cleared the probation bar (repeated demand from at least two
+// distinct sources, with upstream 2xx served to at least two
+// distinct sources), and TrustNone otherwise.
+//
+// The candidate lookup is by normalized template, exactly as
+// Observe recorded it: /api/users/42 warms /api/users/{id} and
+// therefore /api/users/99, but a non-identifier segment never
+// rides a warmed template (/api/admin does not match a warmed
+// /api/{id}). Disguise/sensitive shapes are never recorded as
+// candidates, so they can never report TrustWarming. An empty
+// method is treated as GET, matching Observe.
+//
+// TrustWarming is a challenge-downgrade signal only. It must
+// never skip rule/CRS/AI inspection or grant schema trust: the
+// endpoint is still unlisted, it has merely demonstrated that
+// real clients from multiple sources are being served by it.
+func (r *Registry) CandidateTrust(method, p string) Trust {
+	if len(p) > maxLearnPathLen {
+		return TrustNone
+	}
+	method = strings.ToUpper(strings.TrimSpace(method))
+	if method == "" {
+		method = "GET"
+	}
+	clean := cleanConcretePath(p)
+	segs := splitPath(clean)
+	if len(segs) > maxLearnSegments {
+		return TrustNone
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.matchLocked(method, segs) != nil {
+		return TrustKnown
+	}
+	c := r.candidates[keyOf(method, NormalizePath(clean))]
+	if c == nil || !c.warming(r.cfg.LearnThreshold) {
+		return TrustNone
+	}
+	return TrustWarming
 }
 
 // sourceKey canonicalises a ClientIP into the identity the
@@ -847,23 +1084,34 @@ func hasControlByte(s string) bool {
 // exact evidence the bar exists to collect — so the scan from
 // the LRU end prefers the first weak candidate (fewer than
 // minPromoteSources sources: one prober's noise) within a
-// bounded window, and only evicts the LRU head when the window
-// holds nothing weak. The window bound keeps a flood from
-// forcing an O(cap) scan per insertion.
+// bounded window, then the first candidate that has not cleared
+// the probation bar (a warming candidate is serving real users;
+// evicting it re-challenges them), and only evicts the LRU head
+// when the window holds nothing weaker. The window bound keeps a
+// flood from forcing an O(cap) scan per insertion.
 func (r *Registry) evictCandidateLocked() {
 	front := r.candLRU.Front()
 	if front == nil {
 		return
 	}
 	target := front
+	var firstCold *list.Element
 	const scanWindow = 64
 	n := 0
 	for e := front; e != nil && n < scanWindow; e = e.Next() {
 		n++
-		if len(e.Value.(*candidate).sources) < minPromoteSources {
+		c := e.Value.(*candidate)
+		if len(c.sources) < minPromoteSources {
 			target = e
+			firstCold = nil
 			break
 		}
+		if firstCold == nil && !c.warming(r.cfg.LearnThreshold) {
+			firstCold = e
+		}
+	}
+	if firstCold != nil {
+		target = firstCold
 	}
 	c := target.Value.(*candidate)
 	r.candLRU.Remove(target)

@@ -209,7 +209,73 @@ func TestRegistryAndChains(t *testing.T) {
 	if _, ok := Lookup("URLDECODE"); !ok {
 		t.Error("Lookup must be case-insensitive")
 	}
-	if len(Names()) != 19 {
-		t.Errorf("Names() = %v, want 19 transformations", Names())
+	if len(Names()) != 23 {
+		t.Errorf("Names() = %v, want 23 transformations", Names())
+	}
+}
+
+func TestNormalizePathWin(t *testing.T) {
+	cases := map[string]string{
+		`..\..\windows\win.ini`:         "../../windows/win.ini",
+		`c:\inetpub\wwwroot\web.config`: "c:/inetpub/wwwroot/web.config",
+		`a/b/../c`:                      "a/c",
+		`//server//share//file.txt`:     "/server/share/file.txt",
+		`web.config::$DATA`:             "web.config",
+		`file.txt:stream`:               "file.txt",
+		`web.config.`:                   "web.config",
+		`dir /file.txt `:                "dir/file.txt",
+		`.access/`:                      ".access/",
+		`../.env`:                       "../.env",
+		`a/./b`:                         "a/b",
+		``:                              "/",
+	}
+	for in, want := range cases {
+		if got := NormalizePathWin(in); got != want {
+			t.Errorf("NormalizePathWin(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestRemoveCommentsChar(t *testing.T) {
+	cases := map[string]string{
+		// Markers go, content stays — the opposite of removeComments.
+		"union/**/select":      "unionselect",
+		"union/*x*/select":     "unionxselect",
+		"' or 1=1-- ":          "' or 1=1 ",
+		"a#b":                  "ab",
+		"<!--x-->y":            "xy",
+		"select /* comment */": "select  comment ",
+		"no markers here":      "no markers here",
+		"a/b":                  "a/b",
+		"--":                   "",
+		"#":                    "",
+	}
+	for in, want := range cases {
+		if got := RemoveCommentsChar(in); got != want {
+			t.Errorf("RemoveCommentsChar(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestEscapeSeqDecode(t *testing.T) {
+	cases := map[string]string{
+		`a\nb`:     "a\nb",
+		`a\tb\rc`:  "a\tb\rc",
+		`\\`:       `\`,
+		`\a\b\f\v`: "\a\b\f\v",
+		`\?\'\"`:   `?'"`,
+		`\x41\x42`: "AB",
+		`\X41`:     "A",
+		`\101\102`: "AB",
+		`\0`:       "\x00",
+		`\8`:       "8",   // unrecognised: backslash drops, byte stays
+		`\xag`:     "xag", // \x needs exactly two hex digits
+		`trail\`:   `trail\`,
+		"plain":    "plain",
+	}
+	for in, want := range cases {
+		if got := EscapeSeqDecode(in); got != want {
+			t.Errorf("EscapeSeqDecode(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

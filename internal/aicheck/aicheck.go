@@ -298,6 +298,27 @@ func (m *Module) Inspect(ctx context.Context, rc *core.RequestContext) core.Deci
 		// and adds no score either way.
 		return core.Decision{Action: core.ActionAllow, Module: m.Name(), Reason: "ai_not_triggered"}
 	}
+	return m.inspectTriggered(ctx, rc, signals)
+}
+
+// InspectWithSignals is Inspect for callers that make the trigger
+// decision themselves (aidefense, which sees classify results and
+// prior pipeline decisions the Trigger func cannot): the caller
+// passes the machine-readable signals that fired, and the verdict
+// machinery — cache, budget, fail mode, add-risk-only mapping —
+// is identical. An empty signals slice means "not triggered" and
+// returns the same no-judgement Allow as an unfired trigger.
+func (m *Module) InspectWithSignals(ctx context.Context, rc *core.RequestContext, signals []string) core.Decision {
+	if rc == nil {
+		return core.Decision{Action: core.ActionAllow, Module: m.Name(), Reason: "ai_not_triggered: nil request context"}
+	}
+	if len(signals) == 0 {
+		return core.Decision{Action: core.ActionAllow, Module: m.Name(), Reason: "ai_not_triggered"}
+	}
+	return m.inspectTriggered(ctx, rc, signals)
+}
+
+func (m *Module) inspectTriggered(ctx context.Context, rc *core.RequestContext, signals []string) core.Decision {
 	m.triggered.Add(1)
 	signals = sanitizeSignals(signals)
 	if ctx == nil {

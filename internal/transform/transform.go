@@ -96,6 +96,10 @@ var registry = map[string]Func{
 	"base64decode":       Base64Decode,
 	"utf8tounicode":      UTF8ToUnicode,
 	"cmdline":            CmdLine,
+	"normalizepathwin":   NormalizePathWin,
+	"normalisepathwin":   NormalizePathWin,
+	"removecommentschar": RemoveCommentsChar,
+	"escapeseqdecode":    EscapeSeqDecode,
 }
 
 // Lookup returns the transformation for a SecLang name, with or
@@ -178,6 +182,10 @@ func Names() []string {
 		}
 	}
 	return names
+}
+
+func isAlpha(c byte) bool {
+	return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z')
 }
 
 func isHex(c byte) bool {
@@ -706,4 +714,147 @@ func CmdLine(s string) string {
 		}
 	}
 	return CompressWhitespace(strings.ToLower(b.String()))
+}
+
+// NormalizePathWin is t:normalizePathWin: backslashes become
+// slashes first, then the path is normalised like t:normalizePath
+// (duplicate slashes and "." segments collapse, "segment/.." pairs
+// resolve), except that leading "../" segments stay visible —
+// resolving them away would hide the traversal from the rule that
+// asked for this transformation. Windows-specific spellings are
+// folded too, following Coraza: an NTFS alternate-data-stream
+// suffix (":$DATA", ":stream") and trailing dots/spaces on a
+// segment (which Win32 strips, so "web.config." opens web.config)
+// are removed. A ".." segment itself is never trimmed away.
+func NormalizePathWin(s string) string {
+	s = strings.ReplaceAll(s, "\\", "/")
+	parts := strings.Split(s, "/")
+	out := parts[:0]
+	for _, p := range parts {
+		if p != ".." {
+			// NTFS stream suffix and Win32 trailing dot/space
+			// stripping apply per segment. A drive-letter colon
+			// ("c:") is not a stream suffix and stays.
+			if i := strings.IndexByte(p, ':'); i > 1 || (i == 1 && !isAlpha(p[0])) {
+				p = p[:i]
+			}
+			p = strings.TrimRight(p, ". ")
+		}
+		switch p {
+		case "", ".":
+			// collapse; leading slash restored below
+		case "..":
+			if len(out) > 0 && out[len(out)-1] != ".." {
+				out = out[:len(out)-1]
+			} else {
+				out = append(out, p)
+			}
+		default:
+			out = append(out, p)
+		}
+	}
+	res := strings.Join(out, "/")
+	if strings.HasPrefix(s, "/") {
+		res = "/" + res
+	}
+	// Keep a trailing slash (Coraza does): phrase lists carry
+	// entries like ".access/" that must still match.
+	if strings.HasSuffix(s, "/") && !strings.HasSuffix(res, "/") {
+		res += "/"
+	}
+	if res == "" {
+		res = "/"
+	}
+	return res
+}
+
+// RemoveCommentsChar is t:removeCommentsChar: it removes only the
+// comment markers — "/*", "*/", "<!--", "-->", "--" and "#" —
+// and keeps the text between them, unlike t:removeComments which
+// drops the commented text. CRS uses it so a payload hidden inside
+// a comment spelling (union/**/select, ' or 1=1-- ) is exposed to
+// matching instead of deleted. Markers are removed in a single
+// left-to-right pass; overlapping spellings are not rescanned.
+func RemoveCommentsChar(s string) string {
+	if !strings.ContainsAny(s, "/*-#<>") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		switch {
+		case strings.HasPrefix(s[i:], "<!--"):
+			i += 4
+		case strings.HasPrefix(s[i:], "-->"):
+			i += 3
+		case strings.HasPrefix(s[i:], "/*"), strings.HasPrefix(s[i:], "*/"),
+			strings.HasPrefix(s[i:], "--"):
+			i += 2
+		case s[i] == '#':
+			i++
+		default:
+			b.WriteByte(s[i])
+			i++
+		}
+	}
+	return b.String()
+}
+
+// EscapeSeqDecode is t:escapeSeqDecode: it decodes ANSI C escape
+// sequences — \a \b \f \n \r \t \v \\ \? \' \", \xHH (exactly two
+// hex digits, \XHH also accepted) and \OOO (one to three octal
+// digits, one byte). A backslash before a byte that starts no
+// recognised sequence is dropped and the byte kept (\8 -> 8,
+// \xag -> xag); only a lone trailing backslash survives. This
+// matches ModSecurity v2/v3 and Coraza.
+func EscapeSeqDecode(s string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+		c := s[i+1]
+		switch {
+		case (c == 'x' || c == 'X') && i+3 < len(s) && isHex(s[i+2]) && isHex(s[i+3]):
+			b.WriteByte(hexVal(s[i+2])<<4 | hexVal(s[i+3]))
+			i += 3
+		case '0' <= c && c <= '7':
+			j := i + 1
+			v := 0
+			for j < len(s) && j < i+4 && '0' <= s[j] && s[j] <= '7' {
+				v = v*8 + int(s[j]-'0')
+				j++
+			}
+			b.WriteByte(byte(v))
+			i = j - 1
+		default:
+			switch c {
+			case 'a':
+				b.WriteByte('\a')
+			case 'b':
+				b.WriteByte('\b')
+			case 'f':
+				b.WriteByte('\f')
+			case 'n':
+				b.WriteByte('\n')
+			case 'r':
+				b.WriteByte('\r')
+			case 't':
+				b.WriteByte('\t')
+			case 'v':
+				b.WriteByte('\v')
+			default:
+				// \\ \? \' \" and every unrecognised escape:
+				// the backslash drops, the byte stays.
+				b.WriteByte(c)
+			}
+			i++
+		}
+	}
+	return b.String()
 }

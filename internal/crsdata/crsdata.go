@@ -17,11 +17,11 @@ import (
 const CRSVersion = "4.32.0"
 
 // MinRules is the fail-closed floor for the embedded subset. The
-// pinned CRS 4.32.0 subset has 124 rules; anything dramatically
+// pinned CRS 4.32.0 subset has 131 rules; anything dramatically
 // below that means the embedded data was truncated, regenerated
 // from an empty/wrong tree, or otherwise corrupted, and loading
 // must fail loudly at startup instead of silently serving with a
-// gutted (or zero-rule) CRS layer. The floor sits below 124 so a
+// gutted (or zero-rule) CRS layer. The floor sits below 131 so a
 // legitimate upstream refresh that drops a few rules still loads,
 // but a collapse does not. crsimport.MinIncludedRules mirrors this
 // value on the import side; a test keeps the two in sync. Lowering
@@ -55,7 +55,7 @@ func decodeRules(data []byte) ([]crsengine.Rule, error) {
 		return nil, fmt.Errorf("embedded CRS subset contains no rules (empty or null rules.json); refusing to run without CRS rules")
 	}
 	if len(rules) < MinRules {
-		return nil, fmt.Errorf("embedded CRS subset has only %d rules, below the fail-closed floor of %d (pinned CRS %s subset has 124); data is likely truncated or regenerated from a wrong tree",
+		return nil, fmt.Errorf("embedded CRS subset has only %d rules, below the fail-closed floor of %d (pinned CRS %s subset has 131); data is likely truncated or regenerated from a wrong tree",
 			len(rules), MinRules, CRSVersion)
 	}
 	// Structural sanity: a rule with no ID or no score, or a

@@ -116,6 +116,35 @@ func TestFilterReasonParanoiaLevel(t *testing.T) {
 	}
 }
 
+// TestFilterReasonQualityAllowlist: individually measured PL2
+// rules on the quality allowlist are included; other PL2 rules
+// stay filtered. The allowlist is a quality filter, not a tier
+// boundary (docs/CRS-STRATEGY.md §2.2).
+func TestFilterReasonQualityAllowlist(t *testing.T) {
+	for _, id := range []int{942330, 942340, 942370, 942520} {
+		r := baseRule()
+		r.ID = id
+		r.Tags = []string{"paranoia-level/2"}
+		if got := FilterReason(r); got != "" {
+			t.Errorf("allowlisted %d filtered: %q", id, got)
+		}
+	}
+	// 942190 is PL1 but on the quality exclusion list.
+	r := baseRule()
+	r.ID = 942190
+	if got := FilterReason(r); got == "" {
+		t.Error("quality-excluded 942190 included, want filtered")
+	}
+	for _, id := range []int{942120, 942180, 930121} {
+		r := baseRule()
+		r.ID = id
+		r.Tags = []string{"paranoia-level/2"}
+		if got := FilterReason(r); got == "" {
+			t.Errorf("non-allowlisted PL2 %d included, want filtered", id)
+		}
+	}
+}
+
 // TestFilterReasonSeverityFloor: CRITICAL/ERROR/WARNING pass the CE
 // default floor; NOTICE and anything weaker/unknown do not.
 func TestFilterReasonSeverityFloor(t *testing.T) {
@@ -418,7 +447,7 @@ func TestConvertMacroExpansionRejected(t *testing.T) {
 // engine does not implement rejects the whole rule, naming it as
 // written in the source.
 func TestConvertUnsupportedTransformationRejected(t *testing.T) {
-	for _, tr := range []string{"normalizePathWin", "hexEncode", "sqlHexDecode", "parityEven7bit"} {
+	for _, tr := range []string{"hexEncode", "sqlHexDecode", "parityEven7bit"} {
 		r := baseRule()
 		r.Transformations = []string{"none", tr, "lowercase"}
 		_, reason := Convert(r, Options{})
@@ -467,7 +496,7 @@ func TestValidateIncludedRulesFailClosed(t *testing.T) {
 		{"one rule", syntheticIncluded(1), "below the fail-closed floor"},
 		{"just below floor", syntheticIncluded(MinIncludedRules - 1), "below the fail-closed floor"},
 		{"at floor", syntheticIncluded(MinIncludedRules), ""},
-		{"pinned subset size", syntheticIncluded(124), ""},
+		{"pinned subset size", syntheticIncluded(131), ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
