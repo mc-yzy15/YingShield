@@ -12,8 +12,8 @@ allowlist（PL2 中合法语料零命中且对漏检桶有增益者：942330、
 档位边界；PL 分级与商业版对应关系未定。
 
 - 解析的顶层规则：401（chain 子规则 69）
-- 进入社区版默认子集：**131**
-- 排除：270（逐条原因见下）
+- 进入社区版默认子集：**149**
+- 排除：252（逐条原因见下）
 - 解析器不支持构造：1105 处
 
 ## 按文件收录
@@ -22,16 +22,16 @@ allowlist（PL2 中合法语料零命中且对漏检桶有增益者：942330、
 |---|---:|---:|
 | REQUEST-911-METHOD-ENFORCEMENT.conf | 0 | 9 |
 | REQUEST-913-SCANNER-DETECTION.conf | 1 | 9 |
-| REQUEST-920-PROTOCOL-ENFORCEMENT.conf | 21 | 68 |
-| REQUEST-921-PROTOCOL-ATTACK.conf | 10 | 27 |
+| REQUEST-920-PROTOCOL-ENFORCEMENT.conf | 23 | 68 |
+| REQUEST-921-PROTOCOL-ATTACK.conf | 11 | 27 |
 | REQUEST-922-MULTIPART-ATTACK.conf | 0 | 7 |
 | REQUEST-930-APPLICATION-ATTACK-LFI.conf | 5 | 14 |
 | REQUEST-931-APPLICATION-ATTACK-RFI.conf | 3 | 13 |
-| REQUEST-932-APPLICATION-ATTACK-RCE.conf | 19 | 57 |
-| REQUEST-933-APPLICATION-ATTACK-PHP.conf | 12 | 29 |
+| REQUEST-932-APPLICATION-ATTACK-RCE.conf | 21 | 57 |
+| REQUEST-933-APPLICATION-ATTACK-PHP.conf | 13 | 29 |
 | REQUEST-934-APPLICATION-ATTACK-GENERIC.conf | 8 | 22 |
-| REQUEST-941-APPLICATION-ATTACK-XSS.conf | 24 | 42 |
-| REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 22 | 71 |
+| REQUEST-941-APPLICATION-ATTACK-XSS.conf | 26 | 42 |
+| REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 32 | 71 |
 | REQUEST-943-APPLICATION-ATTACK-SESSION-FIXATION.conf | 2 | 11 |
 | REQUEST-944-APPLICATION-ATTACK-JAVA.conf | 4 | 22 |
 
@@ -106,7 +106,6 @@ allowlist（PL2 中合法语料零命中且对漏检桶有增益者：942330、
 | REQUEST-920-PROTOCOL-ENFORCEMENT.conf | 920014 | filter: severity  below CE default floor |
 | REQUEST-920-PROTOCOL-ENFORCEMENT.conf | 920200 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-920-PROTOCOL-ENFORCEMENT.conf | 920201 | filter: paranoia-level/2 above CE default baseline |
-| REQUEST-920-PROTOCOL-ENFORCEMENT.conf | 920230 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-920-PROTOCOL-ENFORCEMENT.conf | 920271 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-920-PROTOCOL-ENFORCEMENT.conf | 920320 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-920-PROTOCOL-ENFORCEMENT.conf | 920121 | filter: paranoia-level/2 above CE default baseline |
@@ -126,14 +125,12 @@ allowlist（PL2 中合法语料零命中且对漏检桶有增益者：942330、
 | REQUEST-920-PROTOCOL-ENFORCEMENT.conf | 920273 | filter: paranoia-level/4 above CE default baseline |
 | REQUEST-920-PROTOCOL-ENFORCEMENT.conf | 920274 | filter: paranoia-level/4 above CE default baseline |
 | REQUEST-920-PROTOCOL-ENFORCEMENT.conf | 920275 | filter: paranoia-level/4 above CE default baseline |
-| REQUEST-920-PROTOCOL-ENFORCEMENT.conf | 920460 | filter: paranoia-level/4 above CE default baseline |
 | REQUEST-921-PROTOCOL-ATTACK.conf | 921011 | filter: severity  below CE default floor |
 | REQUEST-921-PROTOCOL-ATTACK.conf | 921012 | filter: severity  below CE default floor |
 | REQUEST-921-PROTOCOL-ATTACK.conf | 921290 | convert: transformation t:hexEncode not supported by engine |
 | REQUEST-921-PROTOCOL-ATTACK.conf | 921250 | convert: no supported positive variables |
 | REQUEST-921-PROTOCOL-ATTACK.conf | 921013 | filter: severity  below CE default floor |
 | REQUEST-921-PROTOCOL-ATTACK.conf | 921014 | filter: severity  below CE default floor |
-| REQUEST-921-PROTOCOL-ATTACK.conf | 921151 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-921-PROTOCOL-ATTACK.conf | 921422 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-921-PROTOCOL-ATTACK.conf | 921015 | filter: severity  below CE default floor |
 | REQUEST-921-PROTOCOL-ATTACK.conf | 921016 | filter: severity  below CE default floor |
@@ -175,7 +172,6 @@ allowlist（PL2 中合法语料零命中且对漏检桶有增益者：942330、
 | REQUEST-932-APPLICATION-ATTACK-RCE.conf | 932013 | filter: severity  below CE default floor |
 | REQUEST-932-APPLICATION-ATTACK-RCE.conf | 932014 | filter: severity  below CE default floor |
 | REQUEST-932-APPLICATION-ATTACK-RCE.conf | 932371 | filter: paranoia-level/2 above CE default baseline |
-| REQUEST-932-APPLICATION-ATTACK-RCE.conf | 932231 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-932-APPLICATION-ATTACK-RCE.conf | 932131 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-932-APPLICATION-ATTACK-RCE.conf | 932200 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-932-APPLICATION-ATTACK-RCE.conf | 932205 | filter: paranoia-level/2 above CE default baseline |
@@ -199,7 +195,6 @@ allowlist（PL2 中合法语料零命中且对漏检桶有增益者：942330、
 | REQUEST-932-APPLICATION-ATTACK-RCE.conf | 932238 | filter: paranoia-level/3 above CE default baseline |
 | REQUEST-932-APPLICATION-ATTACK-RCE.conf | 932400 | filter: paranoia-level/3 above CE default baseline |
 | REQUEST-932-APPLICATION-ATTACK-RCE.conf | 932290 | filter: paranoia-level/3 above CE default baseline |
-| REQUEST-932-APPLICATION-ATTACK-RCE.conf | 932190 | filter: paranoia-level/3 above CE default baseline |
 | REQUEST-932-APPLICATION-ATTACK-RCE.conf | 932350 | filter: paranoia-level/3 above CE default baseline |
 | REQUEST-932-APPLICATION-ATTACK-RCE.conf | 932301 | filter: paranoia-level/3 above CE default baseline |
 | REQUEST-932-APPLICATION-ATTACK-RCE.conf | 932311 | filter: paranoia-level/3 above CE default baseline |
@@ -222,7 +217,6 @@ allowlist（PL2 中合法语料零命中且对漏检桶有增益者：942330、
 | REQUEST-933-APPLICATION-ATTACK-PHP.conf | 933161 | filter: paranoia-level/3 above CE default baseline |
 | REQUEST-933-APPLICATION-ATTACK-PHP.conf | 933111 | filter: paranoia-level/3 above CE default baseline |
 | REQUEST-933-APPLICATION-ATTACK-PHP.conf | 933190 | filter: paranoia-level/3 above CE default baseline |
-| REQUEST-933-APPLICATION-ATTACK-PHP.conf | 933211 | filter: paranoia-level/3 above CE default baseline |
 | REQUEST-933-APPLICATION-ATTACK-PHP.conf | 933017 | filter: severity  below CE default floor |
 | REQUEST-933-APPLICATION-ATTACK-PHP.conf | 933018 | filter: severity  below CE default floor |
 | REQUEST-934-APPLICATION-ATTACK-GENERIC.conf | 934011 | filter: severity  below CE default floor |
@@ -247,9 +241,7 @@ allowlist（PL2 中合法语料零命中且对漏检桶有增益者：942330、
 | REQUEST-941-APPLICATION-ATTACK-XSS.conf | 941013 | filter: severity  below CE default floor |
 | REQUEST-941-APPLICATION-ATTACK-XSS.conf | 941014 | filter: severity  below CE default floor |
 | REQUEST-941-APPLICATION-ATTACK-XSS.conf | 941101 | filter: paranoia-level/2 above CE default baseline |
-| REQUEST-941-APPLICATION-ATTACK-XSS.conf | 941150 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-941-APPLICATION-ATTACK-XSS.conf | 941181 | filter: paranoia-level/2 above CE default baseline |
-| REQUEST-941-APPLICATION-ATTACK-XSS.conf | 941320 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-941-APPLICATION-ATTACK-XSS.conf | 941330 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-941-APPLICATION-ATTACK-XSS.conf | 941340 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-941-APPLICATION-ATTACK-XSS.conf | 941380 | filter: paranoia-level/2 above CE default baseline |
@@ -272,21 +264,13 @@ allowlist（PL2 中合法语料零命中且对漏检桶有增益者：942330、
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942150 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942180 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942200 | filter: paranoia-level/2 above CE default baseline |
-| REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942210 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942260 | filter: paranoia-level/2 above CE default baseline |
-| REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942300 | filter: paranoia-level/2 above CE default baseline |
-| REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942310 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942361 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942362 | filter: paranoia-level/2 above CE default baseline |
-| REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942380 | filter: paranoia-level/2 above CE default baseline |
-| REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942390 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942400 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942410 | filter: paranoia-level/2 above CE default baseline |
-| REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942470 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942480 | filter: paranoia-level/2 above CE default baseline |
-| REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942430 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942440 | filter: paranoia-level/2 above CE default baseline |
-| REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942450 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942510 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942521 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942522 | filter: paranoia-level/2 above CE default baseline |
@@ -295,12 +279,10 @@ allowlist（PL2 中合法语料零命中且对漏检桶有增益者：942330、
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942321 | filter: paranoia-level/2 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942015 | filter: severity  below CE default floor |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942016 | filter: severity  below CE default floor |
-| REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942251 | filter: paranoia-level/3 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942490 | filter: paranoia-level/3 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942420 | filter: paranoia-level/3 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942431 | filter: paranoia-level/3 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942460 | filter: paranoia-level/3 above CE default baseline |
-| REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942511 | filter: paranoia-level/3 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942530 | filter: paranoia-level/3 above CE default baseline |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942017 | filter: severity  below CE default floor |
 | REQUEST-942-APPLICATION-ATTACK-SQLI.conf | 942018 | filter: severity  below CE default floor |

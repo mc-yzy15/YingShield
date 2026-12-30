@@ -218,3 +218,60 @@ func TestShapeUnknownKindNeverMatches(t *testing.T) {
 		t.Errorf("unknown shape: %v, want allow", d.Action)
 	}
 }
+
+// Second reinforcement round (2026-12-31): encoded traversal,
+// format strings, SQL execution shapes, header injection and
+// tautology extensions, measured against the experiment's
+// remaining miss buckets. Legitimate look-alikes must pass.
+func TestShapeSecondRound(t *testing.T) {
+	eng := Default()
+	block := []string{
+		"q=L2V0Yy9wYXNzd2Q=",                   // base64 /etc/passwd
+		"q=Li4vLi4vZXRjL3Bhc3N3ZA==",           // base64 ../../etc/passwd
+		"q=..2f..2fetc2fpasswd",                // slash-stripped traversal
+		"q=0x730065006c0065006300740020002a00", // UTF-16LE hex "select *"
+		"q=exec+xp_cmdshell",                   // SQL exec
+		"q=1;+EXEC+xp_cmdshell('whoami')",      // repo corpus shape
+		"q=pg_sleep(5)--",                      // delay function
+		"q=uni/**/on+sel/**/ect",               // comment-joined keywords
+		"q=or+exists(select+1)",                // EXISTS tautology
+		"q=or+2+between+1+and+3",               // BETWEEN tautology
+		"q=group+by+userid+having+1=1--",       // HAVING tautology
+		"q=||+1==1",                            // NoSQL operator tautology
+		"q=database.php",                       // sensitive file additions
+		"q=.passwd",
+	}
+	for _, q := range block {
+		if d := eng.Inspect(context.Background(), shapeRC(q)); d.Action != core.ActionBlock {
+			t.Errorf("block %q: got %v rule %s", q, d.Action, d.RuleID)
+		}
+	}
+	challenge := []string{
+		"q=%s%s%s%s%s",    // format-string run
+		"q=%99999999999s", // absurd width
+		"q=a;id;",         // semicolon command (whole-value arg)
+		"q=javascript:alert(1)",
+		"q=test%0d%0aBcc:+victim@example.com", // header injection
+	}
+	for _, q := range challenge {
+		if d := eng.Inspect(context.Background(), shapeRC(q)); d.Action == core.ActionAllow {
+			t.Errorf("challenge %q: got allow", q)
+		}
+	}
+	allow := []string{
+		"q=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", // JWT header segment
+		"q=d41d8cd98f00b204e9800998ecf8427e",     // md5 hex
+		"q=password",                             // single-case word
+		"q=100%25+off+sale",                      // percent in prose
+		"q=printf+format+%25s+example",           // one conversion
+		"q=sleep+well+tonight",                   // sleep prose
+		"q=exec+summary+2026",                    // exec prose
+		"q=javascript+tutorial",                  // no colon shape
+		"q=color=red;size=L",                     // semicolon list value
+	}
+	for _, q := range allow {
+		if d := eng.Inspect(context.Background(), shapeRC(q)); d.Action == core.ActionBlock {
+			t.Errorf("allow %q: blocked by %s", q, d.RuleID)
+		}
+	}
+}

@@ -202,18 +202,19 @@ func (e *Engine) Inspect(_ context.Context, rc *core.RequestContext) core.Decisi
 	ua := normalizeText(rc.UserAgent)
 	method := strings.ToUpper(rc.Method)
 	var body string
-	var args []string
+	var args, rawArgs []string
 	if e.needBody && len(rc.Body) > 0 {
 		body = normalizeBody(rc.Body)
 	}
 	if e.needArgs {
 		args = requestArgs(rc)
+		rawArgs = requestArgsRaw(rc)
 	}
 
 	var best *Rule
 	for i := range e.rules {
 		r := &e.rules[i]
-		if !r.matches(path, query, ua, method, body, args, rc) {
+		if !r.matches(path, query, ua, method, body, args, rawArgs, rc) {
 			continue
 		}
 		if best == nil ||
@@ -338,7 +339,7 @@ func hasOpaqueContentEncoding(rc *core.RequestContext) bool {
 
 // matches reports whether every non-empty condition on r holds.
 // path, query and ua must already be lower-cased, method upper-cased.
-func (r *Rule) matches(path, query, ua, method, body string, args []string, rc *core.RequestContext) bool {
+func (r *Rule) matches(path, query, ua, method, body string, args, rawArgs []string, rc *core.RequestContext) bool {
 	if r.PathContains != "" && !strings.Contains(path, r.PathContains) {
 		return false
 	}
@@ -372,7 +373,21 @@ func (r *Rule) matches(path, query, ua, method, body string, args []string, rc *
 			return false
 		}
 	}
-	if r.Shape != "" && !matchShape(r.Shape, args, body) {
+	if r.Shape == ShapeEncodedTraversal || r.Shape == ShapeFormatString || r.Shape == ShapeUnixCommand {
+		shapeArgs := rawArgs
+		if r.Shape == ShapeFormatString {
+			// Percent-unescaping destroys shapes that live in
+			// the encoding itself (%99999999999s unescapes to
+			// a 0x99 byte plus digits), so the format check
+			// also reads the raw query text. Only this check:
+			// the whole query would invent separators for the
+			// unix-command scan ("&cat=books").
+			shapeArgs = append(append([]string{}, rawArgs...), rc.Query)
+		}
+		if !matchShape(r.Shape, shapeArgs, body) {
+			return false
+		}
+	} else if r.Shape != "" && !matchShape(r.Shape, args, body) {
 		return false
 	}
 	if r.HeaderContains != "" {
@@ -476,6 +491,11 @@ func DefaultRules() []Rule {
 		{ID: "YS-R-103", Name: "ldap filter escape shape", Action: core.ActionBlock, Score: 70, Shape: ShapeLDAPEscape},
 		{ID: "YS-R-104", Name: "ldap wildcard shape", Action: core.ActionLog, Score: 60, Shape: ShapeLDAPWildcard},
 		{ID: "YS-R-105", Name: "unix command shape", Action: core.ActionLog, Score: 60, Shape: ShapeUnixCommand},
+		{ID: "YS-R-107", Name: "encoded traversal shape", Action: core.ActionBlock, Score: 80, Shape: ShapeEncodedTraversal},
+		{ID: "YS-R-108", Name: "format string shape", Action: core.ActionLog, Score: 60, Shape: ShapeFormatString},
+		{ID: "YS-R-109", Name: "sql execution shape", Action: core.ActionBlock, Score: 80, Shape: ShapeSQLExec},
+		{ID: "YS-R-110", Name: "header injection shape", Action: core.ActionLog, Score: 60, Shape: ShapeHeaderInjection},
+		{ID: "YS-R-111", Name: "javascript uri in argument", Action: core.ActionLog, Score: 60, ArgContains: "javascript:"},
 
 		// --- Known scanner / attack-tool user agents: block. ---
 		{ID: "YS-R-030", Name: "sqlmap user agent", Action: core.ActionBlock, Score: 90, UserAgentContains: "sqlmap"},

@@ -926,6 +926,91 @@
   ]
  },
  {
+  "ID": "920230",
+  "Phase": 2,
+  "Variables": [
+   {
+    "Name": "ARGS",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   }
+  ],
+  "Operator": {
+   "Type": "rx",
+   "Argument": "%[0-9a-fA-F]{2}",
+   "Negated": false
+  },
+  "Transformations": [
+   "none"
+  ],
+  "Score": 3,
+  "Severity": "warning",
+  "Message": "Multiple URL Encoding Detected",
+  "Tags": [
+   "application-multi",
+   "language-multi",
+   "platform-multi",
+   "attack-protocol",
+   "paranoia-level/2",
+   "OWASP_CRS",
+   "OWASP_CRS/PROTOCOL-ENFORCEMENT",
+   "capec/1000/255/153/267/120"
+  ]
+ },
+ {
+  "ID": "920460",
+  "Phase": 2,
+  "Variables": [
+   {
+    "Name": "REQUEST_URI",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "REQUEST_HEADERS",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   }
+  ],
+  "Operator": {
+   "Type": "rx",
+   "Argument": "(?i)(?:^|[^\\x5c])\\x5c[cdeghijklmpqwxyz123456789]",
+   "Negated": false
+  },
+  "Transformations": [
+   "none",
+   "htmlentitydecode"
+  ],
+  "Score": 5,
+  "Severity": "critical",
+  "Message": "Abnormal character escapes in request",
+  "Tags": [
+   "application-multi",
+   "language-multi",
+   "platform-multi",
+   "attack-protocol",
+   "paranoia-level/4",
+   "OWASP_CRS",
+   "OWASP_CRS/PROTOCOL-ENFORCEMENT",
+   "capec/1000/153/267"
+  ]
+ },
+ {
   "ID": "921110",
   "Phase": 2,
   "Variables": [
@@ -1333,6 +1418,39 @@
    "platform-apache",
    "attack-protocol",
    "paranoia-level/1",
+   "OWASP_CRS",
+   "OWASP_CRS/PROTOCOL-ATTACK",
+   "capec/1000/210/272/220/33"
+  ]
+ },
+ {
+  "ID": "921151",
+  "Phase": 1,
+  "Variables": [
+   {
+    "Name": "ARGS_GET",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   }
+  ],
+  "Operator": {
+   "Type": "rx",
+   "Argument": "[\\n\\r]",
+   "Negated": false
+  },
+  "Transformations": [
+   "none"
+  ],
+  "Score": 5,
+  "Severity": "critical",
+  "Message": "HTTP Header Injection Attack via payload (CR/LF detected)",
+  "Tags": [
+   "application-multi",
+   "language-multi",
+   "platform-multi",
+   "attack-protocol",
+   "paranoia-level/2",
    "OWASP_CRS",
    "OWASP_CRS/PROTOCOL-ATTACK",
    "capec/1000/210/272/220/33"
@@ -2709,6 +2827,98 @@
   ]
  },
  {
+  "ID": "932231",
+  "Phase": 2,
+  "Variables": [
+   {
+    "Name": "REQUEST_FILENAME",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "REQUEST_COOKIES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "REQUEST_COOKIES_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   }
+  ],
+  "Operator": {
+   "Type": "rx",
+   "Argument": "(?:(?:c[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?o[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?m[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?m[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?a[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?n[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?d|e[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?(?:n[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?v|v[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?a[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?l)|t[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?i[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?m[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?e|w[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?a[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?t[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?c[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?h)[\"']?(?:[\\s\\x0b]+-[^\\s\\x0b]+(?:[\\s\\x0b]+[^\\s\\x0b\\-][^\\s\\x0b]*)?)*[\\s\\x0b\\$\u0026,\u003c\u003e\\|]|(?:b[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?u[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?s[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?y[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?b[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?o[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?x|[ls][\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?t[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?r[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?a[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?c[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?e|n[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?o[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?h[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?u[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?p|t[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?i[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?m[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?e[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?o[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?u[\"'\\)\\[\\x5c]*(?:(?:(?:\\|\\||\u0026\u0026)[\\s\\x0b]*)?\\$[!#\\(\\*\\-0-9\\?@_a-\\{]*)?\\x5c?t)[\"']?[\\s\\x0b\\$\u0026\u003c\u003e\\|]|[\\n\\r;=`\\{]|(?:\\|\\|?|\u003e\\()/?|\u0026\u0026?|^\\x5c|\\$(?:\\((?:[\\(/]|[\\s\\x0b]*\\))?|[\\[\\{])|\u003c(?:\\(/?|\u003c\u003c)|\\([\\s\\x0b]*\\)[\\s\\x0b\\{])(?:[\\t !]*\\(+/)?[\\t !\\(]*(?:\\$[0-9A-Z_a-z]+[\\s\\x0b][\\t !\\(]*)*(?:[0-9A-Z_a-z]+=(?:[^\\s\\x0b=]*=){0,16}[^\\s\\x0b=]*[\\s\\x0b][\\t !\\(]*(?:\\$[0-9A-Z_a-z]+[\\s\\x0b][\\t !\\(]*)*)*(?:[\\$\\{][\\t !\\(]*(?:(?:[0-9A-Z_a-z]+=(?:[^\\s\\x0b=]*=){0,16}[^\\s\\x0b=]*|\\$[0-9A-Z_a-z]+)[\\s\\x0b][\\t !\\(]*)*){0,8}(?:[\"'\\)-\\+\\--9\\?A-\\]_a-z][\"'-\\+\\--9\\?A-\\]_a-z]*/)?[\"'\\x5c]*\\.[\\s\\x0b].*\\b",
+   "Negated": false
+  },
+  "Transformations": [
+   "none"
+  ],
+  "Score": 5,
+  "Severity": "critical",
+  "Message": "Remote Command Execution: Unix Command Injection",
+  "Tags": [
+   "application-multi",
+   "language-shell",
+   "platform-unix",
+   "attack-rce",
+   "paranoia-level/2",
+   "OWASP_CRS",
+   "OWASP_CRS/ATTACK-RCE",
+   "capec/1000/152/248/88"
+  ]
+ },
+ {
+  "ID": "932190",
+  "Phase": 2,
+  "Variables": [
+   {
+    "Name": "ARGS",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   }
+  ],
+  "Operator": {
+   "Type": "rx",
+   "Argument": "(?i)/(?:[\\*\\?]+[/-9A-Z_a-z]|[/-9A-Z_a-z]+[\\*\\?])",
+   "Negated": false
+  },
+  "Transformations": [
+   "none",
+   "normalizepath",
+   "cmdline"
+  ],
+  "Score": 5,
+  "Severity": "critical",
+  "Message": "Remote Command Execution: Wildcard bypass technique attempt",
+  "Tags": [
+   "application-multi",
+   "language-shell",
+   "platform-unix",
+   "attack-rce",
+   "paranoia-level/3",
+   "OWASP_CRS",
+   "OWASP_CRS/ATTACK-RCE",
+   "capec/1000/152/248/88"
+  ]
+ },
+ {
   "ID": "933100",
   "Phase": 2,
   "Variables": [
@@ -3364,6 +3574,66 @@
    "platform-multi",
    "attack-injection-php",
    "paranoia-level/1",
+   "OWASP_CRS",
+   "OWASP_CRS/ATTACK-PHP",
+   "capec/1000/152/242"
+  ]
+ },
+ {
+  "ID": "933211",
+  "Phase": 2,
+  "Variables": [
+   {
+    "Name": "REQUEST_COOKIES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "REQUEST_COOKIES_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "REQUEST_FILENAME",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   }
+  ],
+  "Operator": {
+   "Type": "rx",
+   "Argument": "(?:\\((?:.+\\)(?:[\"'][\\-0-9A-Z_a-z]+[\"'])?\\(.+|[^\\)]*string[^\\)]*\\)[\\s\\x0b\"'\\-\\.0-9A-\\[\\]_a-\\{\\}]+\\([^\\)]*)|(?:\\[[0-9]+\\]|\\{[0-9]+\\}|\\$[^\\(\\),\\./;\\x5c]+|[\"'][\\-0-9A-Z\\x5c_a-z]+[\"'])\\(.+)\\)(?:;|$)?",
+   "Negated": false
+  },
+  "Transformations": [
+   "none",
+   "urldecodeuni",
+   "replacecomments",
+   "removewhitespace"
+  ],
+  "Score": 5,
+  "Severity": "critical",
+  "Message": "PHP Injection Attack: Variable Function Call Found",
+  "Tags": [
+   "application-multi",
+   "language-php",
+   "platform-multi",
+   "attack-injection-php",
+   "paranoia-level/3",
    "OWASP_CRS",
    "OWASP_CRS/ATTACK-PHP",
    "capec/1000/152/242"
@@ -5395,6 +5665,135 @@
   ]
  },
  {
+  "ID": "941150",
+  "Phase": 2,
+  "Variables": [
+   {
+    "Name": "REQUEST_COOKIES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "REQUEST_COOKIES_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "REQUEST_HEADERS",
+    "Key": "User-Agent",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "REQUEST_FILENAME",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   }
+  ],
+  "Operator": {
+   "Type": "rx",
+   "Argument": "(?i)\\b(?:s(?:tyle|rc)|href)\\b[\\s\\S]*?=",
+   "Negated": false
+  },
+  "Transformations": [
+   "none",
+   "utf8tounicode",
+   "urldecodeuni",
+   "htmlentitydecode",
+   "jsdecode",
+   "cssdecode",
+   "removenulls"
+  ],
+  "Score": 5,
+  "Severity": "critical",
+  "Message": "XSS Filter - Category 5: Disallowed HTML Attributes",
+  "Tags": [
+   "application-multi",
+   "language-multi",
+   "platform-multi",
+   "attack-xss",
+   "xss-perf-disable",
+   "paranoia-level/2",
+   "OWASP_CRS",
+   "OWASP_CRS/ATTACK-XSS",
+   "capec/1000/152/242"
+  ]
+ },
+ {
+  "ID": "941320",
+  "Phase": 2,
+  "Variables": [
+   {
+    "Name": "REQUEST_COOKIES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "REQUEST_COOKIES_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "REQUEST_FILENAME",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   }
+  ],
+  "Operator": {
+   "Type": "rx",
+   "Argument": "(?i)\u003c(?:a(?:bbr|cronym|ddress|pplet|rea|udioscope)?|b(?:ase(?:front)?|do|gsound|ig|l(?:(?:ackfac|ockquot)e|ink)|ody|[qr]|utton)?|c(?:aption|enter|ite|o(?:de|l(?:group)?|mment))|d(?:[dt]|e?l|fn|i[rv])|em(?:bed)?|f(?:ieldset|n|o(?:nt|rm)|rame(?:set)?)|h(?:[1r]|ead|tml)|i(?:frame|layer|mg|n(?:put|s)|sindex)?|k(?:db|eygen)|l(?:a(?:bel|yer)|egend|i(?:mittext|nk|sting)?)|m(?:a(?:p|rquee)|e(?:nu|ta)|ulticol)|no(?:br|embed|frames|s(?:cript|martquotes))|o(?:bject|l|pt(?:group|ion))|p(?:aram|laintext|re)?|q|r(?:t|uby)|s(?:amp|cript|e(?:lect|rver)|hadow|idebar|mall|pa(?:cer|n)|t(?:r(?:ike|ong)|yle)|u[bp])?|t(?:(?:ab|it)le|body|[dr]|extarea|(?:foo)?t|h(?:ead)?)|ul?|(?:va|wb)r|xm[lp])[^0-9A-Z_a-z]",
+   "Negated": false
+  },
+  "Transformations": [
+   "none",
+   "jsdecode"
+  ],
+  "Score": 5,
+  "Severity": "critical",
+  "Message": "Possible XSS Attack Detected - HTML Tag Handler",
+  "Tags": [
+   "application-multi",
+   "language-multi",
+   "platform-multi",
+   "attack-xss",
+   "xss-perf-disable",
+   "paranoia-level/2",
+   "OWASP_CRS",
+   "OWASP_CRS/ATTACK-XSS",
+   "capec/1000/152/242/63"
+  ]
+ },
+ {
   "ID": "942140",
   "Phase": 2,
   "Variables": [
@@ -6360,6 +6759,162 @@
   ]
  },
  {
+  "ID": "942210",
+  "Phase": 2,
+  "Variables": [
+   {
+    "Name": "REQUEST_COOKIES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "REQUEST_COOKIES_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   }
+  ],
+  "Operator": {
+   "Type": "rx",
+   "Argument": "(?i)(?:\u0026\u0026|\\|\\||and|between|div|like|n(?:and|ot)|(?:xx?)?or)[\\s\\x0b\\(]+[0-9A-Z_a-z]+[\\s\\x0b\\)]*?[!\\+=]+[\\s\\x0b0-9]*?[\"'-\\)=`]|[0-9](?:[\\s\\x0b]*?(?:and|between|div|like|x?or)[\\s\\x0b]*?[0-9]+[\\s\\x0b]*?[\\+\\-]|[\\s\\x0b]+group[\\s\\x0b]+by.+\\()|/[0-9A-Z_a-z]+;?[\\s\\x0b]+(?:and|between|div|having|like|x?or|select)[^0-9A-Z_a-z]|(?:[#;]|--)[\\s\\x0b]*?(?:alter|drop|(?:insert|update)[\\s\\x0b]*?[0-9A-Z_a-z]{2,})|@.+=[\\s\\x0b]*?\\([\\s\\x0b]*?select|[^0-9A-Z_a-z]SET[\\s\\x0b]*?@[0-9A-Z_a-z]+",
+   "Negated": false
+  },
+  "Transformations": [
+   "none",
+   "urldecodeuni"
+  ],
+  "Score": 5,
+  "Severity": "critical",
+  "Message": "Detects chained SQL injection attempts 1/2",
+  "Tags": [
+   "application-multi",
+   "language-multi",
+   "platform-multi",
+   "attack-sqli",
+   "paranoia-level/2",
+   "OWASP_CRS",
+   "OWASP_CRS/ATTACK-SQLI",
+   "capec/1000/152/248/66"
+  ]
+ },
+ {
+  "ID": "942300",
+  "Phase": 2,
+  "Variables": [
+   {
+    "Name": "REQUEST_COOKIES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "REQUEST_COOKIES_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   }
+  ],
+  "Operator": {
+   "Type": "rx",
+   "Argument": "(?i)\\)[\\s\\x0b]*?when[\\s\\x0b]*?[0-9]+[\\s\\x0b]*?then|[\"'`][\\s\\x0b]*?(?:[#\\{]|--)|/\\*![\\s\\x0b]?[0-9]+|\\b(?:(?:binary|cha?r)[\\s\\x0b]*?\\([\\s\\x0b]*?[0-9]|(?:and|n(?:and|ot)|(?:xx?)?or|div|like|between|r(?:egexp|like))[\\s\\x0b]+[0-9A-Z_a-z]+\\()|(?:\\|\\||\u0026\u0026)[\\s\\x0b]*?[0-9A-Z_a-z]+\\(",
+   "Negated": false
+  },
+  "Transformations": [
+   "none",
+   "urldecodeuni"
+  ],
+  "Score": 5,
+  "Severity": "critical",
+  "Message": "Detects MySQL comments, conditions and ch(a)r injections",
+  "Tags": [
+   "application-multi",
+   "language-multi",
+   "platform-multi",
+   "attack-sqli",
+   "paranoia-level/2",
+   "OWASP_CRS",
+   "OWASP_CRS/ATTACK-SQLI",
+   "capec/1000/152/248/66"
+  ]
+ },
+ {
+  "ID": "942310",
+  "Phase": 2,
+  "Variables": [
+   {
+    "Name": "REQUEST_COOKIES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "REQUEST_COOKIES_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   }
+  ],
+  "Operator": {
+   "Type": "rx",
+   "Argument": "(?i)(?:\\([\\s\\x0b]*?select[\\s\\x0b]*?[0-9A-Z_a-z]+|coalesce|order[\\s\\x0b]+by[\\s\\x0b]+if[0-9A-Z_a-z]*?)[\\s\\x0b]*?\\(|\\*/from|\\+[\\s\\x0b]*?[0-9]+[\\s\\x0b]*?\\+[\\s\\x0b]*?@|[0-9A-Z_a-z][\"'`][\\s\\x0b]*?(?:(?:[\\+\\-=@\\|]+[\\s\\x0b]+?)+|[\\+\\-=@\\|]+)[\\(0-9]|@@[0-9A-Z_a-z]+[\\s\\x0b]*?[^\\s\\x0b0-9A-Z_a-z]|[^0-9A-Z_a-z]!+[\"'`][0-9A-Z_a-z]|[\"'`](?:;[\\s\\x0b]*?(?:if|while|begin)|[\\s\\x0b0-9]+=[\\s\\x0b]*?[0-9])|[\\s\\x0b\\(]+case[0-9]*?[^0-9A-Z_a-z].+[tw]hen[\\s\\x0b\\(]",
+   "Negated": false
+  },
+  "Transformations": [
+   "none",
+   "urldecodeuni"
+  ],
+  "Score": 5,
+  "Severity": "critical",
+  "Message": "Detects chained SQL injection attempts 2/2",
+  "Tags": [
+   "application-multi",
+   "language-multi",
+   "platform-multi",
+   "attack-sqli",
+   "paranoia-level/2",
+   "OWASP_CRS",
+   "OWASP_CRS/ATTACK-SQLI",
+   "capec/1000/152/248/66"
+  ]
+ },
+ {
   "ID": "942330",
   "Phase": 2,
   "Variables": [
@@ -6528,6 +7083,254 @@
   ]
  },
  {
+  "ID": "942380",
+  "Phase": 2,
+  "Variables": [
+   {
+    "Name": "REQUEST_COOKIES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "REQUEST_COOKIES_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   }
+  ],
+  "Operator": {
+   "Type": "rx",
+   "Argument": "(?i)\\b(?:having\\b(?:[\\s\\x0b]+(?:[0-9]{1,10}|'[^=]{1,10}')[\\s\\x0b]*?[\u003c-\u003e]| ?(?:[0-9]{1,10} ?[\u003c-\u003e]+|[\"'][^=]{1,10}[ \"'\u003c-\\?\\[]+))|ex(?:ecute(?:\\(|[\\s\\x0b]{1,5}[\\$\\.0-9A-Z_a-z]{1,5}[\\s\\x0b]{0,3})|ists[\\s\\x0b]*?\\([\\s\\x0b]*?select\\b)|(?:create[\\s\\x0b]+?table.{0,20}?|like[^0-9A-Z_a-z]*?char[^0-9A-Z_a-z]*?)\\()|select.*?case|from.*?limit|order[\\s\\x0b]by|exists[\\s\\x0b](?:[\\s\\x0b]select|s(?:elect[^\\s\\x0b](?:if(?:null)?[\\s\\x0b]\\(|top|concat)|ystem[\\s\\x0b]\\()|\\bhaving\\b[\\s\\x0b]+[0-9]{1,10}|'[^=]{1,10}')",
+   "Negated": false
+  },
+  "Transformations": [
+   "none",
+   "urldecodeuni"
+  ],
+  "Score": 5,
+  "Severity": "critical",
+  "Message": "SQL Injection Attack",
+  "Tags": [
+   "application-multi",
+   "language-multi",
+   "platform-multi",
+   "attack-sqli",
+   "paranoia-level/2",
+   "OWASP_CRS",
+   "OWASP_CRS/ATTACK-SQLI",
+   "capec/1000/152/248/66"
+  ]
+ },
+ {
+  "ID": "942390",
+  "Phase": 2,
+  "Variables": [
+   {
+    "Name": "REQUEST_COOKIES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "REQUEST_COOKIES_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   }
+  ],
+  "Operator": {
+   "Type": "rx",
+   "Argument": "(?i)\\bx?or\\b(?:[\\s\\x0b]+[0-9]{1,10}(?:[\\s\\x0b]*[\u003c-\u003e])?|[\\s\\x0b]*[\"'][^=]+[\"'])|[\"'][\\s\\x0b]+\\bx?or\\b[\\s\\x0b]+[^!\\+\\-\u003c-\u003e]+[!\\+\\-\u003c-\u003e]",
+   "Negated": false
+  },
+  "Transformations": [
+   "none",
+   "urldecodeuni"
+  ],
+  "Score": 5,
+  "Severity": "critical",
+  "Message": "SQL Injection Attack using (X)OR",
+  "Tags": [
+   "application-multi",
+   "language-multi",
+   "platform-multi",
+   "attack-sqli",
+   "paranoia-level/2",
+   "OWASP_CRS",
+   "OWASP_CRS/ATTACK-SQLI",
+   "capec/1000/152/248/66"
+  ]
+ },
+ {
+  "ID": "942470",
+  "Phase": 2,
+  "Variables": [
+   {
+    "Name": "REQUEST_COOKIES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "REQUEST_COOKIES_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   }
+  ],
+  "Operator": {
+   "Type": "rx",
+   "Argument": "(?i)autonomous_transaction|(?:current_use|n?varcha|tbcreato)r|db(?:a_users|ms_java)|open(?:owa_util|query|rowset)|s(?:p_(?:(?:addextendedpro|sqlexe)c|execute(?:sql)?|help|is_srvrolemember|makewebtask|oacreate|p(?:assword|repare)|replwritetovarbin)|ql_(?:longvarchar|variant))|utl_(?:file|http)|xp_(?:availablemedia|(?:cmdshel|servicecontro)l|dirtree|e(?:numdsn|xecresultset)|filelist|loginconfig|makecab|ntsec(?:_enumdomains)?|reg(?:addmultistring|delete(?:key|value)|enum(?:key|value)s|re(?:ad|movemultistring)|write)|terminate(?:_process)?)",
+   "Negated": false
+  },
+  "Transformations": [
+   "none",
+   "urldecodeuni"
+  ],
+  "Score": 5,
+  "Severity": "critical",
+  "Message": "SQL Injection Attack",
+  "Tags": [
+   "application-multi",
+   "language-multi",
+   "platform-multi",
+   "attack-sqli",
+   "paranoia-level/2",
+   "OWASP_CRS",
+   "OWASP_CRS/ATTACK-SQLI",
+   "capec/1000/152/248/66"
+  ]
+ },
+ {
+  "ID": "942430",
+  "Phase": 2,
+  "Variables": [
+   {
+    "Name": "ARGS_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   }
+  ],
+  "Operator": {
+   "Type": "rx",
+   "Argument": "((?:(?:[!-\\+\\-:-\u003e@\\[\\]\\^`\\{-~]|\\x{c2}\\x{b4}|\\x{e2}\\x80[\\x98\\x99])[^!-\\+\\-:-\u003e@\\[\\]\\^`\\{-~]*?){12})",
+   "Negated": false
+  },
+  "Transformations": [
+   "none",
+   "urldecodeuni"
+  ],
+  "Score": 3,
+  "Severity": "warning",
+  "Message": "Restricted SQL Character Anomaly Detection (args): # of special characters exceeded (12)",
+  "Tags": [
+   "application-multi",
+   "language-multi",
+   "platform-multi",
+   "attack-sqli",
+   "paranoia-level/2",
+   "OWASP_CRS",
+   "OWASP_CRS/ATTACK-SQLI",
+   "capec/1000/152/248/66"
+  ]
+ },
+ {
+  "ID": "942450",
+  "Phase": 2,
+  "Variables": [
+   {
+    "Name": "REQUEST_COOKIES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "REQUEST_COOKIES_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   }
+  ],
+  "Operator": {
+   "Type": "rx",
+   "Argument": "(?i)\\b0x[0-9a-f]{3,}|(?:x'[0-9a-f]{3,}|b'[01]{10,})'",
+   "Negated": false
+  },
+  "Transformations": [
+   "none",
+   "urldecodeuni"
+  ],
+  "Score": 5,
+  "Severity": "critical",
+  "Message": "SQL Bin or Hex Encoding Identified",
+  "Tags": [
+   "application-multi",
+   "language-multi",
+   "platform-multi",
+   "attack-sqli",
+   "paranoia-level/2",
+   "OWASP_CRS",
+   "OWASP_CRS/ATTACK-SQLI",
+   "capec/1000/152/248/66"
+  ]
+ },
+ {
   "ID": "942520",
   "Phase": 2,
   "Variables": [
@@ -6574,6 +7377,110 @@
    "platform-multi",
    "attack-sqli",
    "paranoia-level/2",
+   "OWASP_CRS",
+   "OWASP_CRS/ATTACK-SQLI",
+   "capec/1000/152/248/66"
+  ]
+ },
+ {
+  "ID": "942251",
+  "Phase": 2,
+  "Variables": [
+   {
+    "Name": "REQUEST_COOKIES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "REQUEST_COOKIES_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   }
+  ],
+  "Operator": {
+   "Type": "rx",
+   "Argument": "(?i)\\W+\\d*?\\s*?\\bhaving\\b\\s*?[^\\s\\-]",
+   "Negated": false
+  },
+  "Transformations": [
+   "none",
+   "urldecodeuni"
+  ],
+  "Score": 5,
+  "Severity": "critical",
+  "Message": "Detects HAVING injections",
+  "Tags": [
+   "application-multi",
+   "language-multi",
+   "platform-multi",
+   "attack-sqli",
+   "paranoia-level/3",
+   "OWASP_CRS",
+   "OWASP_CRS/ATTACK-SQLI",
+   "capec/1000/152/248/66"
+  ]
+ },
+ {
+  "ID": "942511",
+  "Phase": 2,
+  "Variables": [
+   {
+    "Name": "REQUEST_COOKIES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "REQUEST_COOKIES_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS_NAMES",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   },
+   {
+    "Name": "ARGS",
+    "Key": "",
+    "Exclude": null,
+    "Count": false
+   }
+  ],
+  "Operator": {
+   "Type": "rx",
+   "Argument": "'(?:[\\s\\x0b\\(\\)\\+\\-0-9\u003c=@-Z_a-\\{\\}]{2,29}|(?:[\\+/-9A-Za-z]{4})+(?:(?:[\\+/-9A-Za-z]{2}=|[\\+/-9A-Za-z]{3})=)?)'",
+   "Negated": false
+  },
+  "Transformations": [
+   "none",
+   "urldecodeuni"
+  ],
+  "Score": 5,
+  "Severity": "critical",
+  "Message": "SQLi bypass attempt by ticks detected",
+  "Tags": [
+   "application-multi",
+   "language-multi",
+   "platform-multi",
+   "attack-sqli",
+   "paranoia-level/3",
    "OWASP_CRS",
    "OWASP_CRS/ATTACK-SQLI",
    "capec/1000/152/248/66"

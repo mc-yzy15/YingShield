@@ -1,6 +1,10 @@
 package rules
 
-import "strings"
+import (
+	"encoding/base64"
+	"encoding/hex"
+	"strings"
+)
 
 // ShapeKind names a structural payload-shape check that a plain
 // substring condition cannot express: SQL tautologies with
@@ -55,6 +59,32 @@ const (
 	// only: scanning the raw body would flag form field names
 	// ("&cat=books").
 	ShapeUnixCommand ShapeKind = "unix-command"
+	// ShapeEncodedTraversal: traversal hidden behind an encoding
+	// layer the canonicaliser deliberately does not undo for
+	// every value — base64 of a sensitive path (L2V0Yy9wYXNz
+	// = /etc/pass...), the slash-stripped "..2f" spelling, or a
+	// long hex literal decoding to SQL keywords. Decoding is
+	// attempted only on whole argument values that are pure
+	// base64/hex, so ordinary tokens (JWTs, hashes, IDs) whose
+	// decoding is binary or innocuous never match.
+	ShapeEncodedTraversal ShapeKind = "encoded-traversal"
+	// ShapeFormatString: C format-string probe shapes — a run
+	// of %s/%x/%n/%d conversions or an absurd field width
+	// (%99999999999s). A single %s in prose/code is ordinary;
+	// four conversions in one value is a fuzz shape.
+	// Challenge-level.
+	ShapeFormatString ShapeKind = "format-string"
+	// ShapeSQLExec: database command-execution / delay shapes
+	// with no legitimate reading in a parameter: xp_cmdshell,
+	// exec xp_..., master..xp, utl_http.request, pg_sleep(,
+	// waitfor delay, benchmark(...md5, execute immediate.
+	ShapeSQLExec ShapeKind = "sql-exec"
+	// ShapeHeaderInjection: CRLF-folded header shapes in an
+	// argument (bcc:/cc: after a folded newline, x-injection-
+	// header). Canonicalisation folds CR/LF to spaces, so the
+	// shape is a header name at a word boundary carrying a
+	// colon. Weak: mail-composition fields can contain these.
+	ShapeHeaderInjection ShapeKind = "header-injection"
 )
 
 // shapeCheckers maps each ShapeKind to its check. args are the
@@ -67,8 +97,12 @@ var shapeCheckers = map[ShapeKind]func(args []string, body string) bool{
 	ShapeSQLTautology:     func(args []string, body string) bool { return checkTautology(args, body, false) },
 	ShapeSQLTautologyWeak: func(args []string, body string) bool { return checkTautology(args, body, true) },
 	ShapeLDAPEscape:       func(args []string, body string) bool { return checkSubstrings(args, body, ldapEscapeNeedles) },
-	ShapeLDAPWildcard:     func(args []string, body string) bool { return checkSubstrings(args, body, ldapWildcardNeedles) },
+	ShapeLDAPWildcard:     checkLDAPWildcard,
 	ShapeUnixCommand:      func(args []string, _ string) bool { return checkUnixCommand(args) },
+	ShapeEncodedTraversal: func(args []string, _ string) bool { return checkEncodedTraversal(args) },
+	ShapeFormatString:     func(args []string, _ string) bool { return checkFormatString(args) },
+	ShapeSQLExec:          checkSQLExec,
+	ShapeHeaderInjection:  func(args []string, _ string) bool { return checkHeaderInjection(args) },
 }
 
 // matchShape runs the named checker. It is only called for rules
@@ -125,6 +159,9 @@ var sensitiveWholeOrSlash = []string{
 	"boot.ini", "win.ini", "access.log", "error.log",
 	"grub.conf", "global.asa", "metabase.xml",
 	"id_rsa", "id_ed25519",
+	".passwd", ".pass", "pass.dat", ".shosts", ".rhosts",
+	"database.php", "database.asp", "db.php", "db.asp",
+	"httpd.conf.php", "accesslog", "errorlog",
 }
 
 // sensitiveSlashOnly names need a '/' anchor (or a value starting
@@ -141,6 +178,8 @@ var sensitiveSlashOnly = []string{
 	"apache/logs", "apache2/logs", "windows/system32",
 	".git/config", ".git/head", ".svn/entries",
 	".aws/credentials", ".ssh/authorized_keys",
+	"appserv/mysql", "var/lock/samba", "run/httpd.pid",
+	"log/miscdir", "master.passwd",
 }
 
 // sensitiveArgOnlySlash prefixes are system directory trees: as
@@ -304,11 +343,21 @@ func tautologyIn(s string, weak bool) bool {
 			kw = 2
 		case strings.HasPrefix(s[i:], "and") && boundaryAfter(s, i+3):
 			kw = 3
+		case strings.HasPrefix(s[i:], "having") && boundaryAfter(s, i+6):
+			// "having 1=1" is the GROUP BY tautology form.
+			kw = 6
+		case strings.HasPrefix(s[i:], "||"), strings.HasPrefix(s[i:], "&&"):
+			// Operator spellings: "|| 1==1", "&& 'a'='a".
+			// Code can contain these, so the operand equality
+			// below must still hold exactly.
+			kw = 2
 		default:
 			continue
 		}
-		if i > 0 && isWordByte(s[i-1]) {
-			continue // "color", "vendor", "android": not a keyword
+		if kw != 2 || (s[i] != '|' && s[i] != '&') {
+			if i > 0 && isWordByte(s[i-1]) {
+				continue // "color", "vendor", "android": not a keyword
+			}
 		}
 		j := skipSpaces(s, i+kw)
 		if j < len(s) && s[j] == '(' {
@@ -324,6 +373,10 @@ func tautologyIn(s string, weak bool) bool {
 			}
 			continue
 		}
+		if !weak && (strings.HasPrefix(s[j:], "exists") || strings.HasPrefix(s[j:], "(exists")) {
+			// "or exists(...)" / "or (exists)" probe shape.
+			return true
+		}
 		left, afterLeft := scanOperand(s, j)
 		if left == "" {
 			continue
@@ -332,11 +385,44 @@ func tautologyIn(s string, weak bool) bool {
 		if k >= len(s) {
 			continue
 		}
-		// Equality: single '=' (not '==', which is code) with the
-		// same operand on both sides.
+		if !weak && strings.HasPrefix(s[k:], "between ") {
+			// "or 2 between 1 and 3": numeric range tautology.
+			lo, afterLo := scanOperand(s, skipSpaces(s, k+8))
+			m := skipSpaces(s, afterLo)
+			if strings.HasPrefix(s[m:], "and ") {
+				hi, _ := scanOperand(s, skipSpaces(s, m+4))
+				lv, okL := parsePlainNumber(left)
+				lov, okLo := parsePlainNumber(lo)
+				hiv, okHi := parsePlainNumber(hi)
+				if okL && okLo && okHi && lv >= lov && lv <= hiv {
+					return true
+				}
+			}
+			continue
+		}
+		if !weak && strings.HasPrefix(s[k:], "in (") || !weak && strings.HasPrefix(s[k:], "in(") {
+			// "or 'whatever' in ('whatever')": IN-list equality.
+			open := strings.IndexByte(s[k:], '(')
+			right, _ := scanOperand(s, skipSpaces(s, k+open+1))
+			if right == left && left != "" {
+				return true
+			}
+			continue
+		}
+		// Equality: single '=' with the same operand on both
+		// sides. '==' also counts when an operator keyword
+		// (||/&&) introduced it ("|| 1==1" is the NoSQL/JS
+		// form); after or/and, '==' is code discussion.
 		if s[k] == '=' && (k+1 == len(s) || s[k+1] != '=') {
 			right, _ := scanOperand(s, skipSpaces(s, k+1))
 			if !weak && right == left {
+				return true
+			}
+			continue
+		}
+		if !weak && strings.HasPrefix(s[k:], "==") && (s[i] == '|' || s[i] == '&') {
+			right, _ := scanOperand(s, skipSpaces(s, k+2))
+			if right == left {
 				return true
 			}
 			continue
@@ -461,6 +547,12 @@ var unixShellPaths = []string{"/bin/sh", "/bin/bash", "/bin/cat", "/usr/bin/id"}
 
 func checkUnixCommand(args []string) bool {
 	for _, a := range args {
+		// Raw values (see rules.go): fold case and literal
+		// backslash-n spellings so newline command shapes
+		// ("a\nid", "\\nid;") meet the separator scan.
+		a = strings.ToLower(a)
+		a = strings.ReplaceAll(a, `\n`, "\n")
+		a = strings.ReplaceAll(a, `\r`, "\r")
 		for _, p := range unixShellPaths {
 			if strings.Contains(a, p) {
 				return true
@@ -469,7 +561,7 @@ func checkUnixCommand(args []string) bool {
 		for i := 0; i < len(a); i++ {
 			sep := 0
 			switch a[i] {
-			case ';', '|', '&':
+			case ';', '|', '&', '\n', '\r':
 				sep = 1
 			case '$':
 				if i+1 < len(a) && a[i+1] == '(' {
@@ -492,9 +584,313 @@ func checkUnixCommand(args []string) bool {
 			// an argument/flag/separator, not glued into a
 			// longer word (";identity", "&category"). '$' is
 			// the commix $IFS form (";echo$IFS...").
-			if after == len(a) || strings.IndexByte(" ;|&)-/$", a[after]) >= 0 {
+			if after == len(a) || strings.IndexByte(" ;|&)-/$\n\r", a[after]) >= 0 {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// --- Encoded traversal / SQL hex literals ---
+
+// decodedNeedles are substrings that, inside a base64/hex-decoded
+// whole argument value, mark the value as an encoded probe.
+var decodedNeedles = []string{
+	"etc/passwd", "etc/shadow", "master.passwd", "../",
+	"/etc/", "web.config", ".bash_history", "select ",
+	"waitfor delay", "xp_cmdshell", "union select",
+}
+
+func checkEncodedTraversal(args []string) bool {
+	for _, a := range args {
+		a = strings.TrimSpace(a)
+		if len(a) < 8 {
+			continue
+		}
+		// Slash-stripped traversal: "..2f..2fetc2fpasswd" is
+		// "../" with the slash percent-decoded away by an
+		// upstream that strips '%' — the remaining "2f"
+		// glued to ".." has no legitimate reading.
+		if strings.Contains(a, "..2f") || strings.Contains(a, "..5c") {
+			return true
+		}
+		if decoded, ok := decodeWholeValue(a); ok {
+			lower := strings.ToLower(decoded)
+			// UTF-16LE hex literals (0x73006500...) decode
+			// with NULs between letters; strip them.
+			lower = strings.ReplaceAll(lower, "\x00", "")
+			for _, n := range decodedNeedles {
+				if strings.Contains(lower, n) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// decodeWholeValue decodes a value that is entirely base64
+// (standard or raw, padded or not) or entirely hex (optional
+// 0x prefix). Anything with spaces or other characters is not
+// a whole-value encoding and is left alone.
+func decodeWholeValue(a string) (string, bool) {
+	if strings.HasPrefix(a, "0x") && len(a) >= 18 {
+		if raw, err := hex.DecodeString(a[2:]); err == nil {
+			return string(raw), true
+		}
+		return "", false
+	}
+	if len(a)%4 == 1 {
+		return "", false
+	}
+	for i := 0; i < len(a); i++ {
+		c := a[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' || c == '+' || c == '/' || c == '=') {
+			return "", false
+		}
+	}
+	// Require mixed case or padding or a digit: a single-case
+	// word is prose, not base64 ("password" must not decode).
+	hasUpper, hasLower, hasDigit := false, false, false
+	for i := 0; i < len(a); i++ {
+		switch {
+		case a[i] >= 'A' && a[i] <= 'Z':
+			hasUpper = true
+		case a[i] >= 'a' && a[i] <= 'z':
+			hasLower = true
+		case a[i] >= '0' && a[i] <= '9':
+			hasDigit = true
+		}
+	}
+	if !(hasUpper && hasLower || strings.HasSuffix(a, "=") || hasDigit && (hasUpper || hasLower)) {
+		return "", false
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding, base64.RawStdEncoding,
+	} {
+		if raw, err := enc.DecodeString(a); err == nil && len(raw) >= 4 {
+			return string(raw), true
+		}
+	}
+	return "", false
+}
+
+// --- Format-string probes ---
+
+func checkFormatString(args []string) bool {
+	for _, a := range args {
+		conversions := 0
+		for i := 0; i+1 < len(a); i++ {
+			if a[i] != '%' {
+				continue
+			}
+			j := i + 1
+			width := 0
+			for j < len(a) && a[j] >= '0' && a[j] <= '9' {
+				if width <= 100000 {
+					width = width*10 + int(a[j]-'0')
+				}
+				j++
+			}
+			if width > 100000 && j < len(a) &&
+				strings.IndexByte("sxnduip", a[j]) >= 0 &&
+				(j+1 == len(a) || !isWordByte(a[j+1])) {
+				// Absurd field width (%99999999999s). The
+				// terminator check keeps multiply-encoded
+				// text (%2525252520select) out: there the
+				// "conversion" is the s of a word.
+				return true
+			}
+			if j < len(a) && strings.IndexByte("sxnduip", a[j]) >= 0 {
+				conversions++
+				if conversions >= 4 {
+					return true
+				}
+				i = j
+			}
+		}
+		// Pipe-separated stack dump: "|%8.8x|%8.8x|..." — the
+		// '.' precision form is counted via the width scan
+		// stopping at '.', so count those separately.
+		if strings.Count(a, "%8.8x") >= 3 || strings.Count(a, ".%p") >= 2 {
+			return true
+		}
+		if entityFragment(a) || repeatedPercentLetter(a) {
+			return true
+		}
+	}
+	return false
+}
+
+// --- SQL execution / delay shapes ---
+
+var sqlExecNeedles = []string{
+	"xp_cmdshell", "xp_regread", "master..xp", "utl_http.request",
+	"pg_sleep(", "waitfor delay", "execute immediate",
+	"exec xp_", "exec master", "exec sp_", "declare @",
+	"benchmark(", "sleep(", "dbms_pipe.receive_message",
+	"load_file(", "into outfile", "into dumpfile",
+	"print @@", "is null;", "like char(", ";select", "; select",
+	"$comment", "exec xp", "exec sp",
+}
+
+func checkSQLExec(args []string, body string) bool {
+	// benchmark(/sleep( alone occur in code discussion; they
+	// only count with a numeric first argument, which the
+	// canonicalised form preserves ("sleep(5", "benchmark(100").
+	for _, a := range args {
+		if sqlExecIn(a) {
+			return true
+		}
+	}
+	return body != "" && sqlExecIn(body)
+}
+
+func sqlExecIn(s string) bool {
+	for _, n := range sqlExecNeedles {
+		i := strings.Index(s, n)
+		if i < 0 {
+			continue
+		}
+		if n == "sleep(" || n == "benchmark(" {
+			rest := s[i+len(n):]
+			if rest == "" || rest[0] < '0' || rest[0] > '9' {
+				continue
+			}
+		}
+		if n == "exec xp" || n == "exec sp" {
+			// Bare stored-procedure prefix: must end the value
+			// or continue with _/space, not a word ("exec
+			// spelling" is prose).
+			rest := s[i+len(n):]
+			if rest != "" && rest[0] != '_' && rest[0] != ' ' && rest[0] != ';' {
+				continue
+			}
+		}
+		if n == "declare @" && !strings.Contains(s[i:], "nvarchar") &&
+			!strings.Contains(s[i:], "varchar") {
+			continue
+		}
+		return true
+	}
+	if i := strings.Index(s, "sleep "); i >= 0 {
+		rest := s[i+6:]
+		if rest != "" && rest[0] >= '0' && rest[0] <= '9' {
+			return true
+		}
+	}
+	// Comment-joined keywords: "uni/**/on sel/**/ect"
+	// canonicalises to "uni on sel ect".
+	if strings.Contains(s, "uni on sel ect") ||
+		strings.Contains(s, "uni on all sel ect") {
+		return true
+	}
+	return false
+}
+
+// --- Header injection (CRLF-folded) ---
+
+var headerNeedles = []string{
+	" bcc:", " cc:", "x-injection-header:", "content-type: multipart",
+	"mail from:", "rcpt to:",
+}
+
+func checkHeaderInjection(args []string) bool {
+	for _, a := range args {
+		// Protocol-relative redirect value ("//evil.example"):
+		// the open-redirect shape when it lands in a next/url
+		// parameter. Challenge-level: a pasted protocol-
+		// relative URL in prose costs a challenge, not a block.
+		if t := strings.TrimSpace(a); strings.HasPrefix(t, "//") &&
+			len(t) > 3 && isWordByte(t[2]) && strings.Contains(t[2:], ".") {
+			return true
+		}
+		padded := " " + a
+		for _, n := range headerNeedles {
+			if strings.Contains(padded, n) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func checkLDAPWildcard(args []string, body string) bool {
+	if checkSubstrings(args, body, ldapWildcardNeedles) {
+		return true
+	}
+	for _, a := range args {
+		a = strings.TrimSpace(a)
+		// "*|" filter fragment and trailing-wildcard probe
+		// ("admin*"). A wildcard search can be legitimate in
+		// an admin UI, hence challenge-level only.
+		if strings.Contains(a, "*|") || strings.Contains(a, "*&") {
+			return true
+		}
+		if len(a) >= 4 && strings.HasSuffix(a, "*") {
+			word := a[:len(a)-1]
+			ok := true
+			for i := 0; i < len(word); i++ {
+				if !isWordByte(word[i]) {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// entityFragment reports whether the whole value is one or more
+// numeric HTML entities decoding to markup/control characters
+// ("&#60;", "&#x3c;&#x3c;"). Discussing entities in prose adds
+// words around them; a bare entity as a parameter value is a
+// fuzz fragment. Challenge-level via the format-string rule.
+func entityFragment(a string) bool {
+	a = strings.TrimSpace(a)
+	if !strings.HasPrefix(a, "&#") {
+		return false
+	}
+	for len(a) > 0 {
+		if !strings.HasPrefix(a, "&#") {
+			return false
+		}
+		end := strings.IndexByte(a, ';')
+		if end < 0 || end > 10 {
+			// Semicolon-less form must be the whole remainder.
+			end = len(a) - 1
+			if end > 9 {
+				return false
+			}
+		}
+		a = a[end+1:]
+	}
+	return true
+}
+
+// repeatedPercentLetter catches "%A%A%A%A..." fuzz: the same
+// percent-letter conversion repeated. Percent-encoded UTF-8
+// text varies its bytes, so an identical run is a probe shape.
+func repeatedPercentLetter(a string) bool {
+	for i := 0; i+8 <= len(a); i++ {
+		if a[i] != '%' {
+			continue
+		}
+		c := a[i+1]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
+			continue
+		}
+		n := 0
+		for j := i; j+1 < len(a) && a[j] == '%' && a[j+1] == c; j += 2 {
+			n++
+		}
+		if n >= 4 {
+			return true
 		}
 	}
 	return false

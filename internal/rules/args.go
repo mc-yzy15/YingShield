@@ -36,6 +36,18 @@ const (
 // returned canonicalised with normalizeQuery so encoded injection
 // shapes meet the same patterns as query rules.
 func requestArgs(rc *core.RequestContext) []string {
+	return requestArgsMode(rc, false)
+}
+
+// requestArgsRaw extracts the same values without canonicalisation
+// (percent-unescaping only). Case-sensitive encodings — base64
+// above all — are destroyed by lower-casing, so the encoded-
+// traversal shape reads raw values.
+func requestArgsRaw(rc *core.RequestContext) []string {
+	return requestArgsMode(rc, true)
+}
+
+func requestArgsMode(rc *core.RequestContext, raw bool) []string {
 	var out []string
 	add := func(v string) {
 		if len(out) >= maxArgs || v == "" {
@@ -44,7 +56,11 @@ func requestArgs(rc *core.RequestContext) []string {
 		if len(v) > maxArgValueLen {
 			v = v[:maxArgValueLen]
 		}
-		out = append(out, normalizeQuery(v))
+		if raw {
+			out = append(out, v)
+		} else {
+			out = append(out, normalizeQuery(v))
+		}
 	}
 
 	if rc.Query != "" {
@@ -86,6 +102,31 @@ func requestArgs(rc *core.RequestContext) []string {
 // it as a flag name, others as a bare value, and either way its
 // text reaching a backend is what ARGS exists to inspect.
 func addPairs(raw string, add func(string)) {
+	// First pass on '&' only: the whole value, semicolons intact.
+	// Splitting on ';' alone (below) loses the separator that
+	// command/SQL shapes key on — q=a;id arrives as values "a"
+	// and "id" and no shape sees ";id". Backends that do not
+	// treat ';' as a separator receive the whole value, so
+	// ARGS must contain it too.
+	for rest := raw; rest != ""; {
+		pair := rest
+		if i := strings.IndexByte(rest, '&'); i >= 0 {
+			pair, rest = rest[:i], rest[i+1:]
+		} else {
+			rest = ""
+		}
+		if !strings.Contains(pair, ";") {
+			continue // second pass adds it
+		}
+		if i := strings.IndexByte(pair, '='); i >= 0 {
+			pair = pair[i+1:]
+		}
+		if v, err := url.QueryUnescape(pair); err == nil {
+			add(v)
+		} else {
+			add(pair)
+		}
+	}
 	for raw != "" {
 		pair := raw
 		if i := strings.IndexAny(raw, "&;"); i >= 0 {

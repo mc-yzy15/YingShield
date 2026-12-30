@@ -202,6 +202,30 @@ var qualityAllowlist = map[int]string{
 	// Classic probing 2/3: 0/522 legit (2/27 borderline), +19
 	// incremental (sqli/unix).
 	942370: "measured 2026-12-31: 0/522 legit hits, +19 incremental attack catches",
+	// Second reinforcement round (2026-12-31, same corpus, HEAD
+	// baseline missed 233): 18 further rules measured 0/522 legit
+	// hits with positive missed-bucket hits; as a set they cut
+	// misses 233->181 before own-shape additions. 942120 and
+	// 932350 were measured with 1 legit hit each and stay out:
+	// the admission bar is zero legit hits.
+	942430: "measured 2026-12-31 round2: 0/522 legit, missed-bucket hits 16",
+	921151: "measured 2026-12-31 round2: 0/522 legit, missed-bucket hits 9",
+	942470: "measured 2026-12-31 round2: 0/522 legit, missed-bucket hits 7",
+	942511: "measured 2026-12-31 round2: 0/522 legit, missed-bucket hits 6",
+	942390: "measured 2026-12-31 round2: 0/522 legit, missed-bucket hits 5",
+	942380: "measured 2026-12-31 round2: 0/522 legit, missed-bucket hits 4",
+	942450: "measured 2026-12-31 round2: 0/522 legit, missed-bucket hits 4",
+	920230: "measured 2026-12-31 round2: 0/522 legit, missed-bucket hits 3",
+	942251: "measured 2026-12-31 round2: 0/522 legit, missed-bucket hits 2",
+	933211: "measured 2026-12-31 round2: 0/522 legit, missed-bucket hits 1",
+	920460: "measured 2026-12-31 round2: 0/522 legit, missed-bucket hits 1",
+	932190: "measured 2026-12-31 round2: 0/522 legit, missed-bucket hits 1",
+	932231: "measured 2026-12-31 round2: 0/522 legit, missed-bucket hits 1",
+	941150: "measured 2026-12-31 round2: 0/522 legit, missed-bucket hits 1",
+	941320: "measured 2026-12-31 round2: 0/522 legit, missed-bucket hits 1",
+	942210: "measured 2026-12-31 round2: 0/522 legit, missed-bucket hits 1",
+	942300: "measured 2026-12-31 round2: 0/522 legit, missed-bucket hits 1",
+	942310: "measured 2026-12-31 round2: 0/522 legit, missed-bucket hits 1",
 }
 
 // FilterReason applies the Community Edition default-subset filter
@@ -259,7 +283,7 @@ func convertChild(child, parent *crs.Rule, opts Options) (crsengine.Rule, string
 }
 
 // MinIncludedRules is the fail-closed floor for an import run: the
-// pinned CRS 4.32.0 tree yields 131 included rules, so a run that
+// pinned CRS 4.32.0 tree yields 149 included rules, so a run that
 // includes dramatically fewer means the source tree is empty, the
 // wrong tree, or the filter/converter collapsed — and writing its
 // output would silently gut (or, for an empty tree, null out) the
@@ -279,7 +303,7 @@ func ValidateIncludedRules(included []crsengine.Rule) error {
 		return fmt.Errorf("import produced no rules: source tree is empty or contains no convertible CRS rules; refusing to overwrite the embedded ruleset")
 	}
 	if len(included) < MinIncludedRules {
-		return fmt.Errorf("import produced only %d rules, below the fail-closed floor of %d (pinned CRS tree yields 131); source tree is likely empty, incomplete, or the wrong tree; refusing to overwrite the embedded ruleset",
+		return fmt.Errorf("import produced only %d rules, below the fail-closed floor of %d (pinned CRS tree yields 149); source tree is likely empty, incomplete, or the wrong tree; refusing to overwrite the embedded ruleset",
 			len(included), MinIncludedRules)
 	}
 	seen := make(map[string]bool, len(included))

@@ -51,6 +51,20 @@ func decodeOnce(s string) string {
 			}
 			b.WriteByte(c)
 			i++
+		case c == '&' && i+2 < len(s) && s[i+1] != '#':
+			// Named HTML entities that payloads use to hide
+			// quotes/brackets (&apos; OR, javascript&colon;,
+			// alert&lpar;...&rpar;). Only the small set with
+			// injection meaning is decoded; &amp; decodes last
+			// in effect because decodeLayers repeats, so
+			// &amp;apos; still reaches ' in a later round.
+			if r, n, ok := namedEntity(s[i:]); ok {
+				writeDecoded(&b, r)
+				i += n
+				continue
+			}
+			b.WriteByte(c)
+			i++
 		case c == '&' && i+2 < len(s) && s[i+1] == '#':
 			// Numeric HTML entity: &#46; or &#x2e; (semicolon optional
 			// in the wild, so accept both).
@@ -82,6 +96,33 @@ func decodeOnce(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// namedEntities maps the HTML named entities with injection
+// meaning to their rune. Semicolon is required: without it
+// "&apos" in prose ("AT&T apos...") would fold, and payload
+// spellings in the wild carry the semicolon.
+// &lt;/&gt; are deliberately absent: escaped markup in a body
+// (&lt;script&gt; in a tutorial) is discussion, not a payload,
+// and decoding it would block exactly the escaped form.
+var namedEntities = map[string]rune{
+	"&apos;": '\'', "&quot;": '"',
+	"&amp;": '&', "&colon;": ':', "&lpar;": '(', "&rpar;": ')',
+	"&sol;": '/', "&bsol;": '\\', "&equals;": '=', "&semi;": ';',
+	"&comma;": ',', "&period;": '.', "&quest;": '?', "&num;": '#',
+	"&percnt;": '%', "&plus;": '+', "&ast;": '*', "&vert;": '|',
+	"&grave;": '`', "&hat;": '^', "&tilde;": '~', "&dollar;": '$',
+	"&commat;": '@', "&excl;": '!', "&lsqb;": '[', "&rsqb;": ']',
+	"&lcub;": '{', "&rcub;": '}', "&Tab;": '\t', "&NewLine;": '\n',
+}
+
+func namedEntity(s string) (rune, int, bool) {
+	end := strings.IndexByte(s, ';')
+	if end < 0 || end > 10 {
+		return 0, 0, false
+	}
+	r, ok := namedEntities[s[:end+1]]
+	return r, end + 1, ok
 }
 
 func isDigitForBase(c byte, base int) bool {
