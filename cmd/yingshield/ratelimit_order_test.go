@@ -154,14 +154,14 @@ func TestVerifiedRateLimitedSkipsCRS(t *testing.T) {
 	limiter := ratelimit.New(1, time.Minute)
 
 	// First verified request pays a token, reaches CRS, is blocked.
-	got := inspectVerified(context.Background(), testRC("203.0.113.7", "/"), own, limiter, crs)
+	got := inspectVerified(context.Background(), testRC("203.0.113.7", "/"), own, limiter, crs, nil)
 	if got.Action != core.ActionBlock || crs.ran != 1 {
 		t.Fatalf("first verified = %+v crs.ran=%d, want CRS block after 1 run", got, crs.ran)
 	}
 	// Second is over limit: 429-equivalent, CRS not executed again.
 	// (CRS-blocked requests counting against quota is what bounds
 	// CRS CPU per source; previously they were free.)
-	got = inspectVerified(context.Background(), testRC("203.0.113.7", "/"), own, limiter, crs)
+	got = inspectVerified(context.Background(), testRC("203.0.113.7", "/"), own, limiter, crs, nil)
 	if got.Action != core.ActionRateLimit {
 		t.Fatalf("second verified = %+v, want rate limit", got)
 	}

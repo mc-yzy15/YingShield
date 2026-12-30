@@ -131,6 +131,22 @@ type Config struct {
 	// optional online channel requiring the operator's own key.
 	// See GeoConfig.
 	Geo GeoConfig `json:"geo"`
+	// TLS is the site TLS policy: TLS 1.3 + post-quantum hybrid
+	// key exchange and HSTS by default, self-signed certificates
+	// refused. See TLSConfig.
+	TLS TLSConfig `json:"tls,omitempty"`
+	// TrustedProxyCIDRs, when set with trust_proxy, restricts
+	// which direct peers may assert X-Forwarded-For: a peer
+	// outside these CIDRs cannot forge client identity even if it
+	// can reach the listen port directly.
+	TrustedProxyCIDRs []string `json:"trusted_proxy_cidrs,omitempty"`
+	// StrictBodyInspection rejects (413/415) request bodies the
+	// WAF cannot fully inspect (over the inspection limit or an
+	// undecodable content-encoding) instead of scoring and
+	// forwarding them. Default off so large legitimate uploads
+	// keep working; opaque bodies still score enough to trigger
+	// a human challenge.
+	StrictBodyInspection bool `json:"strict_body_inspection,omitempty"`
 	// Warnings lists Community-limit rejections applied by Load:
 	// over-limit creations are rejected individually, existing
 	// entries keep working.
@@ -366,6 +382,15 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if err := c.Geo.Validate(); err != nil {
+		return err
+	}
+	if err := c.TLS.Validate(); err != nil {
+		return err
+	}
+	if len(c.TrustedProxyCIDRs) > 0 && !c.TrustProxy {
+		return fmt.Errorf("config: trusted_proxy_cidrs is set but trust_proxy is false, so it would be silently ignored (set trust_proxy to true, or remove trusted_proxy_cidrs)")
+	}
+	if _, err := c.TrustedProxyPrefixes(); err != nil {
 		return err
 	}
 	c.TLSListen = strings.TrimSpace(c.TLSListen)

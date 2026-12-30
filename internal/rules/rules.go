@@ -81,11 +81,12 @@ type Rule struct {
 //   - A fully decompressed gzip body is marked
 //     X-YingShield-Body-Inspected: rc.Body is complete plaintext,
 //     so the Content-Encoding header alone must not score.
-//   - Plain truncation past the inspection prefix is owned here
-//     (ScoreBodyTruncated); args report the reason but score 0
-//     for it, and cap their remaining extraction-damage score so
-//     the pipeline total for a benign >64 KiB body stays <= 20,
-//     far below the standard challenge threshold of 60.
+//   - Plain truncation past the inspection prefix is scored by
+//     the proxy (opaque-body score at the challenge threshold:
+//     what the WAF cannot see must at least pass a human
+//     challenge, or be rejected outright under
+//     strict_body_inspection); args report the reason but score
+//     0 for it so the same blindness is never counted twice.
 //
 // ScoreOpaqueBodyEncoding therefore only fires when no proxy
 // handled the body (standalone engine, body inspection disabled):
@@ -95,10 +96,9 @@ type Rule struct {
 // legitimate uses, and the score feeds behaviour-chain
 // accumulation, not punishment.
 const (
-	// ScoreBodyTruncated is added when the inspected body is a
-	// truncated prefix of what the backend will receive. With
-	// the args cap for truncated bodies (1 CRS point = 10
-	// pipeline points) the total stays <= 20.
+	// ScoreBodyTruncated is the standalone-engine score for a
+	// truncated body prefix; behind the proxy the proxy's
+	// opaque-body score (challenge threshold) applies instead.
 	ScoreBodyTruncated = 10
 	// ScoreOpaqueBodyEncoding is added when a non-identity
 	// Content-Encoding (gzip, br, zstd, ...) makes the body

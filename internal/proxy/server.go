@@ -83,6 +83,15 @@ func TLSConfigForZones(zones []core.ZoneConfig, base *tls.Config) *tls.Config {
 			}
 			cfg := base.Clone()
 			applySSLProtocols(cfg, o.SSLProtocols)
+			// YingShield floor: a migrated ssl_protocols line can
+			// never lower a site below the base policy (TLS 1.3 +
+			// PQ hybrid by default).
+			if cfg.MinVersion < base.MinVersion {
+				cfg.MinVersion = base.MinVersion
+			}
+			if len(cfg.CurvePreferences) == 0 {
+				cfg.CurvePreferences = base.CurvePreferences
+			}
 			if len(o.SSLCiphers) > 0 {
 				if ids, ok := cipherSuiteIDs(o.SSLCiphers); ok {
 					cfg.CipherSuites = ids

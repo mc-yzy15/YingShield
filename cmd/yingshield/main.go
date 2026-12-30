@@ -34,6 +34,7 @@ import (
 	"github.com/mc-yzy15/YingShield/internal/crsdata"
 	"github.com/mc-yzy15/YingShield/internal/detect"
 	"github.com/mc-yzy15/YingShield/internal/events"
+	"github.com/mc-yzy15/YingShield/internal/nginxmig"
 	"github.com/mc-yzy15/YingShield/internal/panel"
 	"github.com/mc-yzy15/YingShield/internal/pipeline"
 	"github.com/mc-yzy15/YingShield/internal/proxy"
@@ -275,7 +276,7 @@ func buildHandlers(cfg *config.Config, secret []byte, configPath string) (proxyH
 		if cookie := cookieFromHeaders(rc.Headers); cookie != nil &&
 			challenge.CheckCookie(secret, rc.Host, cookie) {
 			rc.Verified = true
-			decision := inspectVerified(ctx, rc, ownRules, limiter, crsModule)
+			decision := inspectVerified(ctx, rc, ownRules, limiter, crsModule, aiModule)
 			store.Record(rc, decision)
 			return decision
 		}
@@ -302,8 +303,22 @@ func buildHandlers(cfg *config.Config, secret []byte, configPath string) (proxyH
 			hops = 1
 		}
 		proxyOpts = append(proxyOpts, proxy.WithTrustedProxyHops(hops))
+		if prefixes, err := cfg.TrustedProxyPrefixes(); err == nil && len(prefixes) > 0 {
+			proxyOpts = append(proxyOpts, proxy.WithTrustedProxyCIDRs(prefixes))
+		} else if err != nil {
+			return nil, nil, nil, err
+		} else {
+			slog.Warn("trust_proxy is on without trusted_proxy_cidrs: any peer that can reach the listen port can assert X-Forwarded-For; set trusted_proxy_cidrs to your proxy/CDN ranges")
+		}
 	}
-	proxyHandler = proxy.New(cfg.Zones, inspect, proxyOpts...)
+	if cfg.StrictBodyInspection {
+		proxyOpts = append(proxyOpts, proxy.WithStrictBodyInspection(true))
+	}
+	proxyOpts = append(proxyOpts, proxy.WithUpstreamDialGuard(ownListenerDialGuard(cfg)))
+	proxyHandler = cfg.TLS.Policy().Middleware(proxy.New(cfg.Zones, inspect, proxyOpts...))
+	for _, warning := range cfg.TLS.Warnings() {
+		slog.Warn("tls policy weakened by configuration", "detail", warning)
+	}
 
 	// ACME certificate automation, when enabled: the manager's
 	// HTTP-01 handler sits in front of the proxy pipeline (only a
@@ -380,7 +395,10 @@ func buildHandlers(cfg *config.Config, secret []byte, configPath string) (proxyH
 			crsVersion:  crsVersion,
 			store:       store,
 		},
-		Config:       configDeps,
+		Config: configDeps,
+		MigrationPreview: func(path string) (any, error) {
+			return nginxmig.ParseFileWithOptions(path, nginxmig.ParseOptions{ConfineToRoot: true, AllowSelfSigned: cfg.TLS.AllowSelfSigned})
+		},
 		Certificates: certificates,
 		// Geo is offline by default (operator-supplied DB-IP
 		// Lite CSV); nil when off or no database is configured,
@@ -411,7 +429,7 @@ func buildHandlers(cfg *config.Config, secret []byte, configPath string) (proxyH
 // its limit is rejected before CRS spends CPU on it, exactly like
 // an unverified one. Any of ownRules/crsModule may be nil
 // (ruleset:"off").
-func inspectVerified(ctx context.Context, rc *core.RequestContext, ownRules, limiter, crsModule core.Module) core.Decision {
+func inspectVerified(ctx context.Context, rc *core.RequestContext, ownRules, limiter, crsModule, aiModule core.Module) core.Decision {
 	if ownRules != nil {
 		ruleDecision := ownRules.Inspect(ctx, rc)
 		rc.Decisions = append(rc.Decisions, ruleDecision)
@@ -429,6 +447,18 @@ func inspectVerified(ctx context.Context, rc *core.RequestContext, ownRules, lim
 		rc.Decisions = append(rc.Decisions, crsDecision)
 		if crsDecision.Action == core.ActionBlock {
 			return crsDecision
+		}
+	}
+	// AI defense block verdicts also survive verification: a PoW
+	// cookie satisfies the human challenge, it does not disable
+	// unknown-API blocking or high-confidence AI blocks. Challenge
+	// verdicts from AI are treated as satisfied (no re-challenge
+	// loop), exactly like rule-level challenges.
+	if aiModule != nil {
+		aiDecision := aiModule.Inspect(ctx, rc)
+		rc.Decisions = append(rc.Decisions, aiDecision)
+		if aiDecision.Action == core.ActionBlock {
+			return aiDecision
 		}
 	}
 	return core.Decision{Action: core.ActionAllow, Module: "challenge", Reason: "verified cookie (rules and rate limit still applied)"}
@@ -454,12 +484,22 @@ func cookieFromHeaders(h http.Header) *http.Cookie {
 // panel_listen); it must never fall through to http.Server's
 // default ":http" on all interfaces.
 func newServers(cfg *config.Config, proxyHandler, panelHandler http.Handler, certs *certmgr.Manager) (proxySrv, tlsSrv, panelSrv *http.Server) {
+	settings := proxy.HTTPServerSettings(cfg.Zones)
 	proxySrv = &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           proxyHandler,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    256 << 10,
+	}
+	if settings.ReadHeaderTimeout > 0 {
+		proxySrv.ReadHeaderTimeout = settings.ReadHeaderTimeout
+	}
+	if settings.MaxHeaderBytes > 0 {
+		proxySrv.MaxHeaderBytes = settings.MaxHeaderBytes
+	}
+	if settings.IdleTimeout > 0 {
+		proxySrv.IdleTimeout = settings.IdleTimeout
 	}
 	// The HTTPS listener serves the same proxy handler with
 	// ACME-managed, SNI-selected certificates. Config validation
@@ -469,7 +509,7 @@ func newServers(cfg *config.Config, proxyHandler, panelHandler http.Handler, cer
 		tlsSrv = &http.Server{
 			Addr:              cfg.TLSListen,
 			Handler:           proxyHandler,
-			TLSConfig:         certs.TLSConfig(),
+			TLSConfig:         proxy.TLSConfigForZones(cfg.Zones, cfg.TLS.Policy().ServerTLSConfig(certs.TLSConfig())),
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       60 * time.Second,
 			MaxHeaderBytes:    256 << 10,
@@ -578,6 +618,9 @@ func loadConfig(path string, explicit bool) (*config.Config, error) {
 }
 
 func run(args []string, stdout io.Writer) error {
+	if len(args) > 0 && args[0] == "migrate" {
+		return runMigrate(args[1:], stdout)
+	}
 	fs := flag.NewFlagSet("yingshield", flag.ContinueOnError)
 	fs.SetOutput(stdout)
 	configPath := fs.String("config", defaultConfigPath, "path to JSON config file")
@@ -619,7 +662,7 @@ func run(args []string, stdout io.Writer) error {
 		// config.Validate has already refused a non-loopback panel
 		// without a panel_token, so token auth is the gate here;
 		// still call the exposure out.
-		slog.Warn("panel is bound beyond loopback; panel_token authentication is required for every request", "addr", cfg.PanelListen)
+		slog.Warn("panel is bound beyond loopback over plain HTTP: the panel_token will travel unencrypted; put the panel behind TLS or an SSH tunnel, or bind it to loopback", "addr", cfg.PanelListen)
 	}
 
 	secret := []byte(cfg.ChallengeSecret)

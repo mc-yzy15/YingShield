@@ -189,6 +189,9 @@ Early development (v0.1 skeleton), not production-ready yet.
 | Zone subdomain auto-protection | 📋 | Hostnames must currently be listed individually in `sites`; unlisted hosts get 404 |
 | Coarse switches | 🚧 | Protection-level presets and the `ruleset` switch implemented; per-item switches to come |
 | TLS / ACME | ✅ | ACME issuance/renewal via Let's Encrypt or ZeroSSL (HTTP-01, explicit terms acceptance, allowlisted hostnames); HTTPS on `tls_listen`. DNS-01 reserved, not wired yet |
+| TLS policy | ✅ | Every HTTPS site: **TLS 1.3 + X25519MLKEM768 post-quantum hybrid** key exchange and **HSTS** by default; self-signed/expired/hostname-mismatched certificates refused (explicit acknowledgement required to allow self-signed) |
+| nginx migration | ✅ | `yingshield migrate nginx -from /etc/nginx/nginx.conf` previews then writes a YingShield config (panel preview endpoint too); 990-directive support matrix, unsupported directives reported with reasons, original config untouched. See [docs/NGINX-MIGRATION.md](docs/NGINX-MIGRATION.md) |
+| nginx semantics | ✅ | Upstream LB (weighted/least_conn/ip_hash/random/hash, backup), locations, `proxy_*` family, gzip, cache, `auth_basic`, allow/deny, `limit_req`/`limit_conn`, static `root`/`try_files`, `return`/`rewrite`, `error_page` |
 | Persistence (events/config) | 📋 | Events in an in-memory ring buffer, cleared on restart; config changes need a file edit + restart |
 | Rule update channel | 📋 | Rules are embedded in the source; no signed update channel yet |
 

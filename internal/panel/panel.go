@@ -165,6 +165,11 @@ type Deps struct {
 	// Certificates supplies the TLS certificate inventory; nil is
 	// shown as not wired (no invented certificate rows).
 	Certificates CertificateProvider
+	// MigrationPreview parses an nginx configuration tree on the
+	// host and returns the migration preview report (read-only;
+	// includes confined to the import root). Nil disables the
+	// migration endpoint honestly instead of pretending.
+	MigrationPreview func(path string) (any, error)
 	// Config is the coarse-configuration store. Nil makes the
 	// panel read-only: configuration forms are disabled and
 	// POST /api/config refuses, rather than pretending a change
@@ -228,6 +233,7 @@ func New(deps Deps) http.Handler {
 	mux.HandleFunc("GET /api/endpoints", h.apiEndpoints)
 	mux.HandleFunc("GET /api/certificates", h.apiCertificates)
 	mux.HandleFunc("POST /api/certificates/obtain", h.apiCertificateObtain)
+	mux.HandleFunc("POST /api/migrate/nginx/preview", h.apiMigrateNginxPreview)
 	mux.HandleFunc("GET /credits", h.credits)
 	mux.HandleFunc("GET /static/panel.css", staticAsset("text/css; charset=utf-8", panelCSS))
 	mux.HandleFunc("GET /static/panel.js", staticAsset("text/javascript; charset=utf-8", panelJS))

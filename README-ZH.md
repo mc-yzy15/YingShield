@@ -159,6 +159,9 @@ docker build -t yingshield:local .
 | zone 子域自动保护 | 📋 | 当前须在 `sites` 逐个列出主机名，未列出返回 404 |
 | 粗粒度开关 | 🚧 | 保护等级预设与 `ruleset` 开关已实现，逐项开关待补 |
 | TLS / ACME | ✅ | ACME 自动申请/续期（Let's Encrypt / ZeroSSL，HTTP-01、显式同意条款、仅已配置主机名）；`tls_listen` 提供 HTTPS。DNS-01 已预留接口、尚未接线 |
+| TLS 策略 | ✅ | 所有 HTTPS 站点默认 **TLS 1.3 + X25519MLKEM768 后量子混合**密钥交换与 **HSTS**；自签名/过期/域名不匹配证书默认拒绝（放行自签名需显式确认文案） |
+| nginx 一键迁移 | ✅ | `yingshield migrate nginx -from /etc/nginx/nginx.conf` 先预览后写 YingShield 配置（面板也有预览接口）；990 条指令支持矩阵，不支持指令逐条报告理由，原配置不动。见 [docs/NGINX-MIGRATION.md](docs/NGINX-MIGRATION.md) |
+| nginx 语义 | ✅ | upstream 负载均衡（加权/least_conn/ip_hash/random/hash、backup）、location、`proxy_*` 全家、gzip、缓存、`auth_basic`、allow/deny、`limit_req`/`limit_conn`、静态 `root`/`try_files`、`return`/`rewrite`、`error_page` |
 | 持久化（事件/配置） | 📋 | 事件在内存环形缓冲，重启清空；配置改文件后重启 |
 | 规则更新通道 | 📋 | 规则内嵌在源码中；签名更新通道尚未实现 |
 

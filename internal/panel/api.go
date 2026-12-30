@@ -306,3 +306,44 @@ func parseLimit(w http.ResponseWriter, r *http.Request) (int, bool) {
 	}
 	return limit, true
 }
+
+// apiMigrateNginxPreview parses an existing nginx configuration on
+// the host and returns the one-click migration preview: accepted
+// and rejected sites, supported/unsupported directives with
+// reasons, certificate checks and quota rejections. It is
+// read-only (nothing is written or applied) but still sits behind
+// CSRF + origin checks because it reads host filesystem paths the
+// operator names; include reads are confined to the import root by
+// the migration parser.
+func (h *handler) apiMigrateNginxPreview(w http.ResponseWriter, r *http.Request) {
+	if h.deps.MigrationPreview == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "nginx migration preview is not wired"})
+		return
+	}
+	if h.csrfToken == "" || !h.csrfOK(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "missing or invalid CSRF token"})
+		return
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !strings.EqualFold(u.Host, r.Host) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "origin not allowed"})
+			return
+		}
+	}
+	var req struct {
+		Path string `json:"path"`
+	}
+	dec := json.NewDecoder(io.LimitReader(r.Body, 4096))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil || strings.TrimSpace(req.Path) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "path to nginx.conf is required"})
+		return
+	}
+	report, err := h.deps.MigrationPreview(strings.TrimSpace(req.Path))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": cleanRedacted(err.Error(), 512)})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"report": report})
+}
