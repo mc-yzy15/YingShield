@@ -172,6 +172,34 @@ type CertificateSnapshot struct {
 	// When false the panel says so instead of inventing rows.
 	Configured   bool              `json:"configured"`
 	Certificates []CertificateView `json:"certificates"`
+	// ACME describes the automatic-issuance wiring when the
+	// provider is the ACME manager; nil for a plain inventory.
+	ACME *ACMEStatus `json:"acme,omitempty"`
+}
+
+// ACMEStatus is the automatic-issuance status: which CA, which
+// challenge, and each hostname's issuance state machine position.
+// It carries no secrets (no EAB key, no account key, no private
+// keys) — only operator-facing state and error wording.
+type ACMEStatus struct {
+	Enabled   bool   `json:"enabled"`
+	CA        string `json:"ca"`
+	Challenge string `json:"challenge"`
+	// CanObtain reports whether the panel may trigger issuance
+	// (manager wired). The obtain endpoint additionally requires
+	// the hostname to be a configured protected site.
+	CanObtain bool             `json:"can_obtain"`
+	Hosts     []ACMEHostStatus `json:"hosts"`
+}
+
+// ACMEHostStatus is one hostname's issuance state:
+// idle / obtaining / valid / error (retrying after backoff).
+type ACMEHostStatus struct {
+	Host        string    `json:"host"`
+	State       string    `json:"state"`
+	LastAttempt time.Time `json:"last_attempt,omitempty"`
+	LastError   string    `json:"last_error,omitempty"`
+	NextRetry   time.Time `json:"next_retry,omitempty"`
 }
 
 // CertificateProvider supplies the certificate inventory. Nil until
@@ -180,6 +208,15 @@ type CertificateSnapshot struct {
 // with an explicit not-wired note.
 type CertificateProvider interface {
 	CertificateSnapshot() CertificateSnapshot
+}
+
+// CertificateManager additionally triggers issuance for one
+// hostname (asynchronously; progress shows in the snapshot). The
+// panel only calls it for configured protected hostnames, behind
+// CSRF + origin checks, and the manager re-checks its allowlist.
+type CertificateManager interface {
+	CertificateProvider
+	ObtainCertificate(host string) error
 }
 
 // certCoverageRow maps one protected hostname to the certificate
@@ -465,6 +502,26 @@ func (h *handler) certificateSnapshot() CertificateSnapshot {
 		return certs[i].NotAfter.Before(certs[j].NotAfter)
 	})
 	s.Certificates = certs
+	if s.ACME != nil {
+		acme := *s.ACME
+		acme.CA = cleanField(acme.CA, 32)
+		acme.Challenge = cleanField(acme.Challenge, 32)
+		// CanObtain is derived from the wiring, not trusted from
+		// the provider snapshot.
+		_, acme.CanObtain = h.deps.Certificates.(CertificateManager)
+		hosts := make([]ACMEHostStatus, 0, min(len(acme.Hosts), 64))
+		for _, hs := range acme.Hosts {
+			if len(hosts) >= 64 {
+				break
+			}
+			hs.Host = cleanField(strings.ToLower(hs.Host), 255)
+			hs.State = cleanField(hs.State, 32)
+			hs.LastError = cleanRedacted(hs.LastError, 512)
+			hosts = append(hosts, hs)
+		}
+		acme.Hosts = hosts
+		s.ACME = &acme
+	}
 	return s
 }
 

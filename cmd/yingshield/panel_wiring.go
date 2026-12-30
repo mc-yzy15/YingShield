@@ -38,6 +38,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mc-yzy15/YingShield/internal/certmgr"
 	"github.com/mc-yzy15/YingShield/internal/config"
 	"github.com/mc-yzy15/YingShield/internal/core"
 	"github.com/mc-yzy15/YingShield/internal/crsdata"
@@ -146,6 +147,52 @@ func (a endpointAdapter) EndpointSnapshot() panel.EndpointSnapshot {
 		})
 	}
 	return snap
+}
+
+// ---- Certificate inventory / issuance ----
+
+// certAdapter bridges certmgr.Manager to panel.CertificateManager:
+// the stored-certificate inventory (public metadata only — private
+// keys never leave the cache directory) plus per-host issuance
+// state, and the panel's obtain trigger.
+type certAdapter struct{ manager *certmgr.Manager }
+
+func (a certAdapter) CertificateSnapshot() panel.CertificateSnapshot {
+	snap := panel.CertificateSnapshot{
+		Configured:   true,
+		Certificates: []panel.CertificateView{},
+	}
+	for _, c := range a.manager.Inventory() {
+		snap.Certificates = append(snap.Certificates, panel.CertificateView{
+			Domains:   c.Domains,
+			Issuer:    c.Issuer,
+			NotBefore: c.NotBefore,
+			NotAfter:  c.NotAfter,
+			Source:    c.Source,
+		})
+	}
+	status := a.manager.Status()
+	acme := &panel.ACMEStatus{
+		Enabled:   status.Enabled,
+		CA:        status.CA,
+		Challenge: status.Challenge,
+		Hosts:     []panel.ACMEHostStatus{},
+	}
+	for _, h := range status.Hosts {
+		acme.Hosts = append(acme.Hosts, panel.ACMEHostStatus{
+			Host:        h.Host,
+			State:       string(h.State),
+			LastAttempt: h.LastAttempt,
+			LastError:   h.LastError,
+			NextRetry:   h.NextRetry,
+		})
+	}
+	snap.ACME = acme
+	return snap
+}
+
+func (a certAdapter) ObtainCertificate(host string) error {
+	return a.manager.ObtainAsync(host)
 }
 
 // ---- Coarse configuration store ----

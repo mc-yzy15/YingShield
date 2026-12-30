@@ -1,7 +1,7 @@
 # YingShield 部署指南
 
 本文只描述当前代码（v0.1 骨架）已经实现的行为。尚未实现的能力
-（TLS/ACME、事件持久化、配置热加载、指标导出等）
+（事件持久化、配置热加载、指标导出等）
 会明确标注为「未实现」，不要按本文之外的假设部署。
 
 > 状态提醒：项目仍处于早期开发阶段，尚不适合直接承载生产流量。
@@ -71,6 +71,15 @@ docker build -t yingshield:local .
 | `level` | string | `medium` | 保护等级预设：`low` / `medium` / `high` / `under_attack` |
 | `zones` | array | 无 | 最多 1 个 zone，见下 |
 | `challenge_secret` | string | 空 | 人机验证 cookie 的签名密钥；设置时至少 16 个字符 |
+| `tls_listen` | string | 空 | HTTPS 监听地址，证书由 ACME 管理；设置时必须同时启用 `acme` |
+| `acme.enabled` | bool | `false` | 启用 ACME 自动申请/续期证书 |
+| `acme.ca` | string | `letsencrypt` | `letsencrypt` / `letsencrypt-staging`（测试）/ `zerossl` |
+| `acme.email` | string | 空 | ACME 账户邮箱（CA 到期通知）；启用时必填 |
+| `acme.accept_terms` | bool | `false` | 你本人同意所选 CA 服务条款的显式记录；启用时必须为 `true`，程序不会替你同意 |
+| `acme.cache_dir` | string | `yingshield-certs` | 证书/私钥/账户密钥存储目录（0700，文件 0600） |
+| `acme.challenge` | string | `http-01` | 域名验证方式；`dns-01` 已预留接口、尚未接线，配置会被拒绝 |
+| `acme.eab_key_id` / `acme.eab_hmac_key` | string | 空 | ZeroSSL 必填的 External Account Binding 凭据（HMAC 密钥为机密，只存配置文件） |
+| `acme.renew_before_days` | int | `30` | 到期前多少天开始续期（1–60） |
 
 `zones[]` 每项：
 
@@ -123,8 +132,17 @@ cookie 在重启后全部失效，用户会被重新挑战。
 
 ### 3.1 直接暴露（仅适合测试）
 
-YingShield 当前**只提供 HTTP，不终止 TLS**（无证书配置、无 ACME）。
-把 `listen` 直接暴露到公网意味着明文传输，不要这样承载真实业务。
+未启用 ACME 时 YingShield 只提供 HTTP。把 `listen` 直接暴露到
+公网意味着明文传输，不要这样承载真实业务。
+
+启用 ACME（见 `examples/acme-https.json`）后，YingShield 可自行
+终止 TLS：`listen` 绑 `:80` 回答 HTTP-01 验证（CA 必须能从公网
+访问该端口的 `/.well-known/acme-challenge/`），`tls_listen` 绑
+`:443` 按 SNI 提供已配置主机名的证书。证书只为已配置的
+`sites[].host` 签发；启动时即申请、到期前自动续期，失败按退避
+重试并在面板证书管理页如实显示状态。先用
+`acme.ca: "letsencrypt-staging"` 验证链路再切生产 CA，避免触发
+生产速率限制。
 
 ### 3.2 前置 nginx / CDN 终止 TLS（推荐形态）
 

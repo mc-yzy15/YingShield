@@ -216,7 +216,7 @@ func TestLoadRuleModulesFailClosed(t *testing.T) {
 func TestBuildHandlersRulesetOffStarts(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Ruleset = config.RulesetOff
-	proxyHandler, panelHandler, err := buildHandlers(cfg, []byte("test-secret-at-least-16-chars"), "")
+	proxyHandler, panelHandler, _, err := buildHandlers(cfg, []byte("test-secret-at-least-16-chars"), "")
 	if err != nil || proxyHandler == nil || panelHandler == nil {
 		t.Fatalf("ruleset off build = (%v, %v, %v), want handlers and no error", proxyHandler, panelHandler, err)
 	}

@@ -47,6 +47,17 @@ page.
   （2026-12-30 核查），当前无上游 NOTICE 内容可复现；每次
   升级 CRS 时须重新核查，若出现 NOTICE 须在此与镜像中复现。
 
+## 使用的库 / Libraries used
+
+### golang.org/x/crypto（acme/autocert）、x/net、x/text
+
+- 作者 / 组织：The Go Authors / Go 项目
+- 仓库：https://github.com/golang/crypto
+- 版本：x/crypto v0.62.0（x/net v0.65.0、x/text v0.45.0 为传递依赖，go.mod 钉版）
+- 许可证：BSD-3-Clause
+- 使用方式：ACME 协议客户端，负责向 Let's Encrypt / ZeroSSL
+  申请与续期证书（`internal/certmgr`）。
+
 ## 设计参照 / Design reference
 
 ### ALTCHA

@@ -328,7 +328,7 @@ func TestPanelProvidersWiredEndToEnd(t *testing.T) {
 	path := filepath.Join(dir, "yingshield.json")
 	cfg := testStoreConfig()
 	cfg.PanelToken = "" // loopback panel in this test
-	_, panelHandler, err := buildHandlers(cfg, []byte("test-secret-at-least-16-chars"), path)
+	_, panelHandler, _, err := buildHandlers(cfg, []byte("test-secret-at-least-16-chars"), path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -432,7 +432,7 @@ func TestPanelProvidersHonestWhenOff(t *testing.T) {
 		Zone:  "example.com",
 		Sites: []core.Site{{Host: "example.com", Upstream: "http://127.0.0.1:1"}},
 	}}
-	_, panelHandler, err := buildHandlers(cfg, []byte("test-secret-at-least-16-chars"), "")
+	_, panelHandler, _, err := buildHandlers(cfg, []byte("test-secret-at-least-16-chars"), "")
 	if err != nil {
 		t.Fatal(err)
 	}

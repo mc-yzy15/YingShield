@@ -1,0 +1,30 @@
+{
+    "acme": {
+        "accept_terms": true,
+        "ca": "letsencrypt",
+        "cache_dir": "yingshield-certs",
+        "challenge": "http-01",
+        "email": "ops@example.com",
+        "enabled": true,
+        "renew_before_days": 30
+    },
+    "level": "medium",
+    "listen": ":80",
+    "panel_listen": "127.0.0.1:8081",
+    "tls_listen": ":443",
+    "zones": [
+        {
+            "sites": [
+                {
+                    "host": "example.com",
+                    "upstream": "http://127.0.0.1:3000"
+                },
+                {
+                    "host": "www.example.com",
+                    "upstream": "http://127.0.0.1:3000"
+                }
+            ],
+            "zone": "example.com"
+        }
+    ]
+}

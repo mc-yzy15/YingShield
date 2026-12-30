@@ -156,7 +156,7 @@ func TestPanelAIStatusWired(t *testing.T) {
 		Zone:  "example.com",
 		Sites: []core.Site{{Host: "example.com", Upstream: "http://127.0.0.1:1"}},
 	}}
-	_, panelHandler, err := buildHandlers(cfg, []byte("test-secret-at-least-16-chars"), "")
+	_, panelHandler, _, err := buildHandlers(cfg, []byte("test-secret-at-least-16-chars"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +197,7 @@ func TestPostResponseWiredEndToEnd(t *testing.T) {
 	// Score-only unknown-API policy lets the request reach the
 	// upstream so the learned sample carries a real 200.
 	cfg.AIDefense.UnknownAPIPolicy = config.UnknownAPIScore
-	proxyHandler, panelHandler, err := buildHandlers(cfg, []byte("test-secret-at-least-16-chars"), "")
+	proxyHandler, panelHandler, _, err := buildHandlers(cfg, []byte("test-secret-at-least-16-chars"), "")
 	if err != nil {
 		t.Fatal(err)
 	}

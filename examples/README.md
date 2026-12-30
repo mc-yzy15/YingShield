@@ -20,6 +20,7 @@ server.
 | --- | --- |
 | `minimal.json` | First run. YingShield listens on `:8080`, panel on loopback, `medium` protection, one zone with the apex and `www` hostnames. |
 | `behind-nginx.json` | nginx (or another reverse proxy) terminates TLS in front of YingShield. YingShield binds loopback only, so it cannot be reached directly, bypassing nginx. |
+| `acme-https.json` | YingShield terminates TLS itself: ACME (Let's Encrypt) issues/renews certificates for the configured hostnames via HTTP-01 on `:80`, HTTPS is served on `tls_listen` `:443`. Set your real email; `accept_terms: true` is your agreement to the CA's terms. For ZeroSSL set `"ca": "zerossl"` plus `eab_key_id`/`eab_hmac_key` from your ZeroSSL account. |
 | `under-attack.json` | The site is actively being probed or flooded. Same shape as `minimal.json` but `level` is `under_attack`: stricter scoring, tighter rate limits, harder human-verification challenges. Expect more false positives; drop back to `high` or `medium` when the attack passes. |
 
 ## Fields
@@ -30,6 +31,8 @@ server.
 | `panel_listen` | Management panel address. Keep it on `127.0.0.1` unless you deliberately expose it; it must differ from `listen`. |
 | `level` | Coarse protection preset: `low`, `medium`, `high` or `under_attack`. Fine-grained tuning is a commercial-edition feature. |
 | `challenge_secret` | Signs human-verification cookies; at least 16 characters. Optional: when omitted, an ephemeral secret is generated and verified cookies reset on restart. The shipped examples deliberately omit it — any value printed in documentation would be public, and known placeholder values (e.g. `replace-with-a-long-random-secret`) are rejected at load time so they cannot be shipped by accident. Set your own in production so restarts do not re-challenge every visitor, e.g. generate one with `openssl rand -hex 32` and add `"challenge_secret": "<that value>"`. Never copy a secret value from an example or document. |
+| `tls_listen` | Optional HTTPS listen address, served with ACME-managed certificates. Requires `acme.enabled`. |
+| `acme` | Certificate automation: `enabled`, `ca` (`letsencrypt` / `letsencrypt-staging` / `zerossl`), `email`, `accept_terms` (must be `true` — your agreement to the CA's terms), `cache_dir` (0700, holds private keys), `challenge` (`http-01`; `dns-01` reserved, not wired yet), `renew_before_days`. ZeroSSL additionally requires `eab_key_id` + `eab_hmac_key`. |
 | `zones[].zone` | The registrable domain being protected, e.g. `example.com` or `example.com.cn`. A bare IP also works and occupies the zone slot. |
 | `zones[].sites[].host` | One protected hostname inside the zone (the apex or a subdomain). Bare hostname only: no scheme, port or path. |
 | `zones[].sites[].upstream` | Where clean traffic is proxied: an `http://` or `https://` URL with a host, no credentials, query or fragment. |

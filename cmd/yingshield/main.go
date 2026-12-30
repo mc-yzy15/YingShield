@@ -11,6 +11,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	"github.com/mc-yzy15/YingShield/internal/aidefense"
+	"github.com/mc-yzy15/YingShield/internal/certmgr"
 	"github.com/mc-yzy15/YingShield/internal/challenge"
 	"github.com/mc-yzy15/YingShield/internal/config"
 	"github.com/mc-yzy15/YingShield/internal/core"
@@ -240,7 +242,7 @@ func assembleModules(ownRules, detector, limiter, crs, ai core.Module) []core.Mo
 // when a configured protection layer cannot be built (currently:
 // the embedded CRS subset fails to load), so startup fails closed
 // instead of serving degraded.
-func buildHandlers(cfg *config.Config, secret []byte, configPath string) (proxyHandler, panelHandler http.Handler, err error) {
+func buildHandlers(cfg *config.Config, secret []byte, configPath string) (proxyHandler, panelHandler http.Handler, certs *certmgr.Manager, err error) {
 	preset := presetFor(cfg.Level)
 	store := events.NewMemoryStore(0)
 	challenger := challenge.New(secret, preset.difficulty)
@@ -256,7 +258,7 @@ func buildHandlers(cfg *config.Config, secret []byte, configPath string) (proxyH
 		return engine, engine.Rules(), nil
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	limiter := ratelimit.New(preset.rateLimit, preset.rateWindow)
 	ai := aidefense.New(cfg.AIDefense)
@@ -303,6 +305,34 @@ func buildHandlers(cfg *config.Config, secret []byte, configPath string) (proxyH
 	}
 	proxyHandler = proxy.New(cfg.Zones, inspect, proxyOpts...)
 
+	// ACME certificate automation, when enabled: the manager's
+	// HTTP-01 handler sits in front of the proxy pipeline (only a
+	// live challenge token path is intercepted), its inventory
+	// feeds the panel certificate module, and run() drives its
+	// renewal loop. A construction failure (cache dir, EAB key)
+	// fails startup closed rather than silently serving without
+	// the certificates the operator configured.
+	var certificates panel.CertificateProvider
+	if cfg.ACME.Enabled {
+		var hosts []string
+		for _, z := range cfg.Zones {
+			for _, site := range z.Sites {
+				hosts = append(hosts, site.Host)
+			}
+		}
+		certs, err = certmgr.New(cfg.ACME, hosts)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		proxyHandler = certs.HTTPHandler(proxyHandler)
+		certificates = certAdapter{manager: certs}
+		slog.Info("ACME enabled", "ca", cfg.ACME.CA, "challenge", cfg.ACME.Challenge,
+			"hosts", certs.Hosts(), "cache_dir", cfg.ACME.CacheDir)
+		if cfg.TLSListen == "" {
+			slog.Warn("acme enabled but tls_listen is empty: certificates will be issued and shown in the panel, but YingShield is not serving HTTPS itself")
+		}
+	}
+
 	zone := ""
 	if len(cfg.Zones) > 0 {
 		zone = cfg.Zones[0].Zone
@@ -345,7 +375,8 @@ func buildHandlers(cfg *config.Config, secret []byte, configPath string) (proxyH
 			crsVersion:  crsVersion,
 			store:       store,
 		},
-		Config: configDeps,
+		Config:       configDeps,
+		Certificates: certificates,
 		// Series and Geo stay nil on purpose: no persistent
 		// time-series store and no offline GeoIP database are
 		// wired, so the panel derives labelled hourly buckets
@@ -355,7 +386,7 @@ func buildHandlers(cfg *config.Config, secret []byte, configPath string) (proxyH
 		Zone:  zone,
 		Level: cfg.Level, Version: version, AuthToken: cfg.PanelToken,
 	})
-	return proxyHandler, panelHandler, nil
+	return proxyHandler, panelHandler, certs, nil
 }
 
 // inspectVerified is the narrowed bypass for clients holding a valid
@@ -415,7 +446,7 @@ func cookieFromHeaders(h http.Header) *http.Cookie {
 // A nil panel server means the panel is disabled (empty
 // panel_listen); it must never fall through to http.Server's
 // default ":http" on all interfaces.
-func newServers(cfg *config.Config, proxyHandler, panelHandler http.Handler) (proxySrv, panelSrv *http.Server) {
+func newServers(cfg *config.Config, proxyHandler, panelHandler http.Handler, certs *certmgr.Manager) (proxySrv, tlsSrv, panelSrv *http.Server) {
 	proxySrv = &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           proxyHandler,
@@ -423,8 +454,22 @@ func newServers(cfg *config.Config, proxyHandler, panelHandler http.Handler) (pr
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    256 << 10,
 	}
+	// The HTTPS listener serves the same proxy handler with
+	// ACME-managed, SNI-selected certificates. Config validation
+	// already required acme.enabled for tls_listen; certs is nil
+	// only in tests that do not exercise TLS.
+	if cfg.TLSListen != "" && certs != nil {
+		tlsSrv = &http.Server{
+			Addr:              cfg.TLSListen,
+			Handler:           proxyHandler,
+			TLSConfig:         certs.TLSConfig(),
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			MaxHeaderBytes:    256 << 10,
+		}
+	}
 	if cfg.PanelListen == "" {
-		return proxySrv, nil
+		return proxySrv, tlsSrv, nil
 	}
 	panelSrv = &http.Server{
 		Addr:              cfg.PanelListen,
@@ -435,7 +480,7 @@ func newServers(cfg *config.Config, proxyHandler, panelHandler http.Handler) (pr
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    64 << 10,
 	}
-	return proxySrv, panelSrv
+	return proxySrv, tlsSrv, panelSrv
 }
 
 // isLoopbackListen reports whether addr binds only loopback. Empty
@@ -481,7 +526,13 @@ func serveServers(ctx context.Context, stop context.CancelFunc, servers ...*http
 
 	errCh := make(chan error, len(boundServers))
 	for _, b := range boundServers {
-		go func(b bound) { errCh <- b.srv.Serve(b.ln) }(b)
+		go func(b bound) {
+			ln := b.ln
+			if b.srv.TLSConfig != nil {
+				ln = tls.NewListener(ln, b.srv.TLSConfig)
+			}
+			errCh <- b.srv.Serve(ln)
+		}(b)
 	}
 
 	var serveErr error
@@ -577,17 +628,24 @@ func run(args []string, stdout io.Writer) error {
 		slog.Warn("challenge_secret not set; generated ephemeral secret, verified cookies reset on restart")
 	}
 
-	proxyHandler, panelHandler, err := buildHandlers(cfg, secret, *configPath)
+	proxyHandler, panelHandler, certs, err := buildHandlers(cfg, secret, *configPath)
 	if err != nil {
 		return err
 	}
-	proxySrv, panelSrv := newServers(cfg, proxyHandler, panelHandler)
+	proxySrv, tlsSrv, panelSrv := newServers(cfg, proxyHandler, panelHandler, certs)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	slog.Info("yingshield starting", "proxy_addr", cfg.Listen, "panel_addr", cfg.PanelListen, "level", cfg.Level, "zones", len(cfg.Zones), "version", version)
-	return serveServers(ctx, stop, proxySrv, panelSrv)
+	if certs != nil {
+		// Issuance/renewal loop: immediate pass, then hourly;
+		// per-host backoff inside the manager keeps failures from
+		// hammering the CA.
+		go certs.Run(ctx)
+	}
+
+	slog.Info("yingshield starting", "proxy_addr", cfg.Listen, "tls_addr", cfg.TLSListen, "panel_addr", cfg.PanelListen, "level", cfg.Level, "zones", len(cfg.Zones), "version", version)
+	return serveServers(ctx, stop, proxySrv, tlsSrv, panelSrv)
 }
 
 // warnConfigPermissions flags a group/world-readable config file: it

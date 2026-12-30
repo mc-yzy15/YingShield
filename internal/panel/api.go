@@ -46,6 +46,74 @@ func (h *handler) apiCertificates(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, h.certificateSnapshot())
 }
 
+// apiCertificateObtain triggers ACME issuance/renewal for one
+// configured protected hostname. It is state-changing, so it sits
+// behind the same CSRF + origin checks as POST /api/config, and
+// the hostname must be a configured site — the panel cannot be
+// used to ask a CA for certificates for arbitrary domains (the
+// manager's allowlist re-checks this independently). Issuance runs
+// asynchronously; progress and failures show in the snapshot.
+func (h *handler) apiCertificateObtain(w http.ResponseWriter, r *http.Request) {
+	manager, ok := h.deps.Certificates.(CertificateManager)
+	if !ok || manager == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error": "certificate issuance is not wired (enable acme in the config file)",
+		})
+		return
+	}
+	if h.csrfToken == "" || !h.csrfOK(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "missing or invalid CSRF token"})
+		return
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !strings.EqualFold(u.Host, r.Host) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "origin not allowed"})
+			return
+		}
+	}
+	if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "content type must be application/json"})
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "request body unreadable"})
+		return
+	}
+	var req struct {
+		Host string `json:"host"`
+	}
+	dec := json.NewDecoder(strings.NewReader(string(body)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request: " + err.Error()})
+		return
+	}
+	host := strings.ToLower(strings.TrimSpace(req.Host))
+	configured := false
+	for _, site := range h.configSnapshot().Sites {
+		if strings.EqualFold(site.Host, host) {
+			configured = true
+			break
+		}
+	}
+	if !configured {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "host is not a configured protected site; certificates are only issued for configured hostnames",
+		})
+		return
+	}
+	if err := manager.ObtainCertificate(host); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": cleanRedacted(err.Error(), 512)})
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"host":    host,
+		"message": "issuance started; watch the certificate list for the result",
+	})
+}
+
 const maxConfigPatchBytes = 64 << 10
 
 func (h *handler) apiConfigApply(w http.ResponseWriter, r *http.Request) {

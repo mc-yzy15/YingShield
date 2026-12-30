@@ -45,7 +45,7 @@ func TestBuildHandlersEndToEnd(t *testing.T) {
 		Zone:  "example.com",
 		Sites: []core.Site{{Host: "example.com", Upstream: upstream.URL}},
 	}}
-	proxyHandler, panelHandler, err := buildHandlers(cfg, []byte("test-secret-at-least-16-chars"), "")
+	proxyHandler, panelHandler, _, err := buildHandlers(cfg, []byte("test-secret-at-least-16-chars"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func TestVerifiedCookieStillSubjectToRulesAndRateLimit(t *testing.T) {
 		Zone:  "example.com",
 		Sites: []core.Site{{Host: "example.com", Upstream: upstream.URL}},
 	}}
-	proxyHandler, _, err := buildHandlers(cfg, secret, "")
+	proxyHandler, _, _, err := buildHandlers(cfg, secret, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +154,7 @@ func TestVerifiedCookieStillSubjectToRulesAndRateLimit(t *testing.T) {
 
 func TestNewServersTimeoutsAndPanelDisable(t *testing.T) {
 	cfg := config.Defaults()
-	proxySrv, panelSrv := newServers(cfg, http.NotFoundHandler(), http.NotFoundHandler())
+	proxySrv, _, panelSrv := newServers(cfg, http.NotFoundHandler(), http.NotFoundHandler(), nil)
 	if proxySrv.ReadHeaderTimeout == 0 || proxySrv.IdleTimeout == 0 || proxySrv.MaxHeaderBytes == 0 {
 		t.Fatalf("proxy slowloris defences missing: %+v", proxySrv)
 	}
@@ -162,7 +162,7 @@ func TestNewServersTimeoutsAndPanelDisable(t *testing.T) {
 		t.Fatalf("panel timeouts missing: %+v", panelSrv)
 	}
 	cfg.PanelListen = ""
-	if _, panelSrv := newServers(cfg, http.NotFoundHandler(), http.NotFoundHandler()); panelSrv != nil {
+	if _, _, panelSrv := newServers(cfg, http.NotFoundHandler(), http.NotFoundHandler(), nil); panelSrv != nil {
 		t.Fatal("empty panel_listen must disable the panel, not bind :http")
 	}
 }

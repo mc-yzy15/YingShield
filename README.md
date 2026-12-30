@@ -188,7 +188,7 @@ Early development (v0.1 skeleton), not production-ready yet.
 | Scope limits (1 zone / 10 hostnames) | ✅ | Over-limit creations rejected individually with a warning; existing protection unaffected |
 | Zone subdomain auto-protection | 📋 | Hostnames must currently be listed individually in `sites`; unlisted hosts get 404 |
 | Coarse switches | 🚧 | Protection-level presets and the `ruleset` switch implemented; per-item switches to come |
-| TLS / ACME | 📋 | Plain HTTP only for now; terminate TLS in a front proxy |
+| TLS / ACME | ✅ | ACME issuance/renewal via Let's Encrypt or ZeroSSL (HTTP-01, explicit terms acceptance, allowlisted hostnames); HTTPS on `tls_listen`. DNS-01 reserved, not wired yet |
 | Persistence (events/config) | 📋 | Events in an in-memory ring buffer, cleared on restart; config changes need a file edit + restart |
 | Rule update channel | 📋 | Rules are embedded in the source; no signed update channel yet |
 

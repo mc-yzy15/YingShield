@@ -115,6 +115,17 @@ type Config struct {
 	// core cap, tens of ms per triggered request (estimates, not
 	// measurements). See AIDefenseConfig.ResourceSummary.
 	AIDefense AIDefenseConfig `json:"ai_defense"`
+	// TLSListen, when set, serves the proxy over HTTPS on this
+	// address using ACME-managed certificates (SNI-selected per
+	// protected hostname). It requires acme.enabled; without ACME
+	// there is no certificate source and Validate refuses it
+	// rather than serving a self-signed surprise. The plain-HTTP
+	// Listen address keeps serving (and answers HTTP-01
+	// challenges).
+	TLSListen string `json:"tls_listen"`
+	// ACME is the certificate-automation preset (Let's Encrypt /
+	// ZeroSSL). Off by default; see ACMEConfig.
+	ACME ACMEConfig `json:"acme"`
 	// Warnings lists Community-limit rejections applied by Load:
 	// over-limit creations are rejected individually, existing
 	// entries keep working.
@@ -345,6 +356,13 @@ func (c *Config) Validate() error {
 	if err := c.AIDefense.Validate(); err != nil {
 		return err
 	}
+	if err := c.ACME.Validate(); err != nil {
+		return err
+	}
+	c.TLSListen = strings.TrimSpace(c.TLSListen)
+	if c.TLSListen != "" && !c.ACME.Enabled {
+		return fmt.Errorf("config: tls_listen %q requires acme.enabled (ACME is the certificate source; without it YingShield has no certificate to serve)", c.TLSListen)
+	}
 	listenHost, listenPort, err := parseListen("listen", c.Listen)
 	if err != nil {
 		return err
@@ -357,6 +375,18 @@ func (c *Config) Validate() error {
 	}
 	if listenPort == panelPort && listenHostsOverlap(listenHost, panelHost) {
 		return fmt.Errorf("config: panel_listen %q overlaps listen %q", c.PanelListen, c.Listen)
+	}
+	if c.TLSListen != "" {
+		tlsHost, tlsPort, err := parseListen("tls_listen", c.TLSListen)
+		if err != nil {
+			return err
+		}
+		if tlsPort == listenPort && listenHostsOverlap(tlsHost, listenHost) {
+			return fmt.Errorf("config: tls_listen %q overlaps listen %q", c.TLSListen, c.Listen)
+		}
+		if tlsPort == panelPort && listenHostsOverlap(tlsHost, panelHost) {
+			return fmt.Errorf("config: tls_listen %q overlaps panel_listen %q", c.TLSListen, c.PanelListen)
+		}
 	}
 	// The panel discloses operational data, so exposing it beyond
 	// loopback without a token is refused outright instead of warned

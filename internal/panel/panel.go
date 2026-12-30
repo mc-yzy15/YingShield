@@ -227,6 +227,7 @@ func New(deps Deps) http.Handler {
 	mux.HandleFunc("POST /api/config", h.apiConfigApply)
 	mux.HandleFunc("GET /api/endpoints", h.apiEndpoints)
 	mux.HandleFunc("GET /api/certificates", h.apiCertificates)
+	mux.HandleFunc("POST /api/certificates/obtain", h.apiCertificateObtain)
 	mux.HandleFunc("GET /credits", h.credits)
 	mux.HandleFunc("GET /static/panel.css", staticAsset("text/css; charset=utf-8", panelCSS))
 	mux.HandleFunc("GET /static/panel.js", staticAsset("text/javascript; charset=utf-8", panelJS))
@@ -643,6 +644,14 @@ var credits = []credit{
 		License: "Apache-2.0",
 		Kind:    "规则底座",
 		Note:    "检测规则集底座：基于 OWASP CRS " + crsVersion + "（2026-12-22 发布）筛选转换的高置信子集，筛选/转换已标注修改；不是完整的 CRS。Apache-2.0 归属义务见随附 THIRD_PARTY_NOTICES.md 与 docs/CREDITS.md。",
+	},
+	{
+		Name:    "golang.org/x/crypto (acme/autocert)",
+		Author:  "The Go Authors / Go project",
+		Repo:    "https://github.com/golang/crypto",
+		License: "BSD-3-Clause",
+		Kind:    "整合库",
+		Note:    "ACME 协议客户端：向 Let's Encrypt / ZeroSSL 申请与续期证书（x/net、x/text 为传递依赖，同为 BSD-3-Clause，go.mod 钉版）。",
 	},
 	{
 		Name:    "ALTCHA",

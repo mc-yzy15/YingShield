@@ -217,6 +217,45 @@ function initPanel() {
     }
   }
 
+  // Certificate issuance: POST one configured hostname; the server
+  // re-checks the allowlist. Issuance is async — reload to watch
+  // the state machine move.
+  const certObtainBtn = document.getElementById("cert-obtain-btn");
+  if (certObtainBtn) {
+    certObtainBtn.addEventListener("click", async () => {
+      const hostEl = document.getElementById("cert-obtain-host");
+      const msgEl = document.getElementById("cert-obtain-msg");
+      const show = (text, isError) => {
+        if (!msgEl) return;
+        msgEl.textContent = text;
+        msgEl.classList.toggle("error", Boolean(isError));
+      };
+      certObtainBtn.disabled = true;
+      show("申请中…");
+      try {
+        const resp = await fetch("/api/certificates/obtain", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-YingShield-CSRF": csrfToken,
+          },
+          body: JSON.stringify({ host: hostEl ? hostEl.value : "" }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          show(data.error || ("申请失败（HTTP " + resp.status + "）"), true);
+          certObtainBtn.disabled = false;
+          return;
+        }
+        show("已开始签发，稍后刷新查看结果。");
+        window.setTimeout(() => window.location.reload(), 3000);
+      } catch (err) {
+        show("申请失败：" + err.message, true);
+        certObtainBtn.disabled = false;
+      }
+    });
+  }
+
   for (const form of document.querySelectorAll("[data-config-form]")) {
     form.addEventListener("submit", (ev) => {
       ev.preventDefault();

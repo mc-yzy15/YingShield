@@ -50,6 +50,25 @@ vendored.
   file on every CRS upgrade; if one appears, reproduce its
   contents here and in the image.
 
+## Used (libraries)
+
+### golang.org/x/crypto (acme/autocert), x/net, x/text
+
+- Author / organization: The Go Authors / Go project
+  (Copyright 2009 The Go Authors)
+- Repositories: https://github.com/golang/crypto,
+  https://github.com/golang/net, https://github.com/golang/text
+- Versions: x/crypto v0.62.0, x/net v0.65.0 and x/text v0.45.0
+  (pinned in go.mod; x/net and x/text are transitive dependencies
+  of x/crypto/acme)
+- License: BSD-3-Clause (each module)
+- Used as: `golang.org/x/crypto/acme` + `acme/autocert` implement
+  the ACME protocol client for certificate issuance/renewal from
+  Let's Encrypt / ZeroSSL (`internal/certmgr`). BSD-3-Clause
+  attribution: retain the copyright notice, license conditions
+  and disclaimer in redistributions; do not use the Go project's
+  name to endorse YingShield.
+
 ## Referenced (ideas studied, implemented independently)
 
 ### ALTCHA

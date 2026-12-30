@@ -434,11 +434,25 @@
 <div class="page-head"><h1>证书管理</h1>
 <p class="page-desc">{{if $zone}}{{$zone}} 及其子域名对应的 TLS 证书：每张证书覆盖哪些域名、何时到期、状态如何。{{end}}证书私钥永不进入面板。</p></div>
 {{if not .Certificates.Configured}}
-<p class="warn-note">证书数据源未接线：面板目前读不到本机证书，下表为空不代表没有证书。证书来源（ACME 自动申请、手动上传或上游终止）接线后，这里会按域名列出证书与到期状态；申请与续期功能尚未提供。</p>
+<p class="warn-note">证书数据源未接线：面板目前读不到本机证书，下表为空不代表没有证书。在配置文件中启用 ACME（acme.enabled，CA 可选 Let's Encrypt / ZeroSSL）后，这里会按域名列出证书与到期状态，并可在此申请与自动续期。</p>
+{{else if .Certificates.ACME}}
+<p class="note">ACME 自动申请已启用：CA {{.Certificates.ACME.CA}}，{{.Certificates.ACME.Challenge}} 验证；到期前自动续期，失败按退避重试。证书只为已配置的子域名签发。</p>
 {{end}}
 <div class="card">
   <div class="card-head"><h2>证书列表</h2><span class="card-note">{{len .Certificates.Certificates}} 张</span>
-  <span class="card-actions"><button type="button" class="btn-quiet" disabled title="证书申请尚未提供">申请证书</button></span></div>
+  <span class="card-actions">{{if and .Certificates.ACME .Certificates.ACME.CanObtain}}<label class="inline-label">子域名 <select id="cert-obtain-host">{{range .Certificates.ACME.Hosts}}<option value="{{.Host}}">{{.Host}}</option>{{end}}</select></label><button type="button" class="btn-quiet" id="cert-obtain-btn">申请 / 续期证书</button><span class="form-msg" id="cert-obtain-msg" role="status"></span>{{else}}<button type="button" class="btn-quiet" disabled title="启用 ACME 后可在此申请">申请证书</button>{{end}}</span></div>
+{{if and .Certificates.ACME .Certificates.ACME.Hosts}}
+<div class="table-wrap"><table>
+<thead><tr><th>子域名</th><th>签发状态</th><th>上次尝试 (UTC)</th><th>下次重试 (UTC)</th><th>最近错误</th></tr></thead>
+<tbody>{{range .Certificates.ACME.Hosts}}<tr>
+  <td class="mono">{{.Host}}</td>
+  <td>{{.State}}</td>
+  <td class="time">{{if not .LastAttempt.IsZero}}{{.LastAttempt.Format "2006-01-02 15:04"}}{{else}}—{{end}}</td>
+  <td class="time">{{if not .NextRetry.IsZero}}{{.NextRetry.Format "2006-01-02 15:04"}}{{else}}—{{end}}</td>
+  <td>{{if .LastError}}{{.LastError}}{{else}}—{{end}}</td>
+</tr>{{end}}</tbody>
+</table></div>
+{{end}}
 {{if .Certificates.Certificates}}
 <div class="table-wrap"><table>
 <thead><tr><th>覆盖域名</th><th>颁发者</th><th>来源</th><th>生效 (UTC)</th><th>到期 (UTC)</th><th>状态</th></tr></thead>
