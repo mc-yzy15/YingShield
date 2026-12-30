@@ -327,6 +327,7 @@ func (c *Config) normalize() {
 		for j := range c.Zones[i].Sites {
 			c.Zones[i].Sites[j].Host = canonicalName(c.Zones[i].Sites[j].Host)
 			c.Zones[i].Sites[j].Upstream = strings.TrimSpace(c.Zones[i].Sites[j].Upstream)
+			normalizeSite(&c.Zones[i].Sites[j])
 		}
 	}
 }
@@ -625,7 +626,7 @@ func validateSite(zone string, s core.Site, listenHost string, listenPort int, p
 	if err := validateSiteHost(zone, s.Host); err != nil {
 		return err
 	}
-	return validateUpstream(s, listenHost, listenPort, panelHost, panelPort)
+	return validateSiteNginx(s, listenHost, listenPort, panelHost, panelPort)
 }
 
 // validateSiteHost checks only the site hostname (presence, wildcard,
@@ -659,7 +660,8 @@ func validateSiteHost(zone, host string) error {
 	return nil
 }
 
-// validateUpstream checks the origin URL. Private and loopback
+// validateUpstreamURL checks one origin URL (site upstream, an
+// upstreams[] entry, or a location's). Private and loopback
 // upstreams are deliberately allowed: the operator configures the
 // origin and it commonly sits on the same host or LAN, so blocking
 // private addresses would break the product. What is rejected is
@@ -667,29 +669,28 @@ func validateSiteHost(zone, host string) error {
 // port, credentials, query/fragment) and self-reference: an
 // upstream pointing at YingShield's own proxy port loops forever,
 // and one pointing at the panel port would publish the panel.
-func validateUpstream(s core.Site, listenHost string, listenPort int, panelHost string, panelPort int) error {
-	if s.Upstream == "" {
-		return fmt.Errorf("config: site %q upstream is required", s.Host)
+// field names the config field for error messages ("upstream",
+// "upstreams[1].url", "locations[0].upstream", ...).
+func validateUpstreamURL(siteHost, field, raw string, listenHost string, listenPort int, panelHost string, panelPort int) error {
+	if strings.ContainsAny(raw, " \t\r\n\\?#") {
+		return fmt.Errorf("config: site %q %s %q must not contain whitespace, backslashes, a query or a fragment", siteHost, field, raw)
 	}
-	if strings.ContainsAny(s.Upstream, " \t\r\n\\?#") {
-		return fmt.Errorf("config: site %q upstream %q must not contain whitespace, backslashes, a query or a fragment", s.Host, s.Upstream)
-	}
-	u, err := url.Parse(s.Upstream)
+	u, err := url.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("config: site %q upstream %q is not a valid URL: %w", s.Host, s.Upstream, err)
+		return fmt.Errorf("config: site %q %s %q is not a valid URL: %w", siteHost, field, raw, err)
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return fmt.Errorf("config: site %q upstream %q must use http or https", s.Host, s.Upstream)
+		return fmt.Errorf("config: site %q %s %q must use http or https", siteHost, field, raw)
 	}
 	if u.User != nil {
-		return fmt.Errorf("config: site %q upstream %q must not contain credentials", s.Host, s.Upstream)
+		return fmt.Errorf("config: site %q %s %q must not contain credentials", siteHost, field, raw)
 	}
 	host := canonicalName(u.Hostname())
 	if host == "" {
-		return fmt.Errorf("config: site %q upstream %q must include a host", s.Host, s.Upstream)
+		return fmt.Errorf("config: site %q %s %q must include a host", siteHost, field, raw)
 	}
 	if net.ParseIP(host) == nil && zonepkg.NormalizeHost(host) != host {
-		return fmt.Errorf("config: site %q upstream host %q is not a canonical hostname or IP (use punycode for IDN, dotted-quad for IPv4)", s.Host, u.Hostname())
+		return fmt.Errorf("config: site %q %s host %q is not a canonical hostname or IP (use punycode for IDN, dotted-quad for IPv4)", siteHost, field, u.Hostname())
 	}
 	port := 80
 	if u.Scheme == "https" {
@@ -698,7 +699,7 @@ func validateUpstream(s core.Site, listenHost string, listenPort int, panelHost 
 	if u.Port() != "" {
 		n, err := strconv.Atoi(u.Port())
 		if err != nil || n < 1 || n > 65535 {
-			return fmt.Errorf("config: site %q upstream %q has invalid port %q", s.Host, s.Upstream, u.Port())
+			return fmt.Errorf("config: site %q %s %q has invalid port %q", siteHost, field, raw, u.Port())
 		}
 		port = n
 	}
@@ -713,10 +714,10 @@ func validateUpstream(s core.Site, listenHost string, listenPort int, panelHost 
 		return ip != nil && (ip.IsLoopback() || ip.IsUnspecified())
 	}
 	if self(listenHost, listenPort) {
-		return fmt.Errorf("config: site %q upstream %q points at YingShield's own listen port (proxy loop)", s.Host, s.Upstream)
+		return fmt.Errorf("config: site %q %s %q points at YingShield's own listen port (proxy loop)", siteHost, field, raw)
 	}
 	if self(panelHost, panelPort) {
-		return fmt.Errorf("config: site %q upstream %q points at the panel port (would publish the panel)", s.Host, s.Upstream)
+		return fmt.Errorf("config: site %q %s %q points at the panel port (would publish the panel)", siteHost, field, raw)
 	}
 	return nil
 }

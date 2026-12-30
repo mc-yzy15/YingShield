@@ -22,8 +22,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/http/httputil"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -168,8 +166,8 @@ func WithMaxConcurrentBodyReads(n int) Option {
 }
 
 type route struct {
-	zone  string
-	proxy *httputil.ReverseProxy // nil when the upstream URL is invalid
+	zone string
+	site *siteHandler
 }
 
 // Handler routes by Host to per-site reverse proxies. It is safe for
@@ -250,7 +248,7 @@ func New(zones []core.ZoneConfig, inspect InspectFunc, opts ...Option) http.Hand
 			if zone == "" {
 				zone = zoneFallback(host)
 			}
-			h.routes[host] = &route{zone: zone, proxy: newReverseProxy(site.Upstream)}
+			h.routes[host] = &route{zone: zone, site: compileSite(site)}
 		}
 	}
 	return h
@@ -282,7 +280,24 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rc := h.requestContext(r, host, rt.zone)
+	// underscores_in_headers off (explicit): drop headers whose
+	// names contain underscores before inspection, like nginx.
+	// Unset keeps YingShield's historical pass-through.
+	if rt.site.eff.opts.UnderscoresInHeaders != nil &&
+		!*rt.site.eff.opts.UnderscoresInHeaders {
+		for name := range r.Header {
+			if strings.Contains(name, "_") {
+				r.Header.Del(name)
+			}
+		}
+	}
+	// real_ip_header: when the peer is a trusted proxy, the
+	// client IP comes from the configured header.
+	realClientIP := ""
+	if rt.site.eff.realIP != nil {
+		realClientIP = rt.site.eff.realIP.clientIP(r)
+	}
+	rc := h.requestContext(r, host, rt.zone, realClientIP)
 	if h.postResponse != nil {
 		// Wrap and defer immediately: every exit path below —
 		// proxied, blocked, challenged, rate-limited, body-read
@@ -315,13 +330,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// then pins the connection and goroutines indefinitely and
 	// never receives its 408.
 	controller := http.NewResponseController(w)
+	idleTimeout := bodyIdleTimeout
+	if secs := rt.site.eff.opts.ClientBodyTimeoutSeconds; secs > 0 {
+		// client_body_timeout: idle bound between body reads.
+		idleTimeout = time.Duration(secs) * time.Second
+	}
 	var bodyReader *idleDeadlineReader
 	if r.Body != nil && r.Body != http.NoBody {
-		_ = controller.SetReadDeadline(time.Now().Add(bodyIdleTimeout))
+		_ = controller.SetReadDeadline(time.Now().Add(idleTimeout))
 		bodyReader = &idleDeadlineReader{
 			ReadCloser: r.Body,
 			controller: controller,
-			timeout:    bodyIdleTimeout,
+			timeout:    idleTimeout,
 		}
 		if h.inspect != nil && h.maxBodyInspect > 0 && !isUpgradeRequest(r) {
 			bodyReader.notAfter = time.Now().Add(h.bodyPrefixTimeout)
@@ -366,7 +386,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// large upload mid-stream.
 		if bodyReader != nil {
 			bodyReader.notAfter = time.Time{}
-			_ = controller.SetReadDeadline(time.Now().Add(bodyIdleTimeout))
+			_ = controller.SetReadDeadline(time.Now().Add(idleTimeout))
 		}
 		decision := h.inspectSafely(r.Context(), rc)
 		switch decision.Action {
@@ -398,18 +418,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if rt.proxy == nil {
-		reject(w, "bad gateway", http.StatusBadGateway)
-		return
-	}
 	if bodyReader != nil {
 		// Inspection may have taken a while (cloud model); the
 		// remainder's idle budget starts at forwarding, not at
 		// the last prefix read.
-		_ = controller.SetReadDeadline(time.Now().Add(bodyIdleTimeout))
+		_ = controller.SetReadDeadline(time.Now().Add(idleTimeout))
 	}
-	r = h.sanitiseInbound(r, rc)
-	rt.proxy.ServeHTTP(w, r)
+	r = h.sanitiseInbound(r, rc, realClientIP)
+	rt.site.serve(w, r, rc)
 }
 
 // reject writes a generic, non-cacheable error. WAF verdicts must
@@ -477,7 +493,7 @@ var spoofableHeaders = []string{
 // sanitiseInbound clones the request, strips spoofable headers
 // (including any X-YingShield-* the client invented), and writes
 // forwarding headers derived from what YingShield actually observed.
-func (h *Handler) sanitiseInbound(r *http.Request, rc *core.RequestContext) *http.Request {
+func (h *Handler) sanitiseInbound(r *http.Request, rc *core.RequestContext, realClientIP string) *http.Request {
 	r = r.Clone(r.Context())
 	if r.Header == nil {
 		r.Header = make(http.Header)
@@ -496,7 +512,11 @@ func (h *Handler) sanitiseInbound(r *http.Request, rc *core.RequestContext) *htt
 	if h.trustProxy {
 		chain = append(chain, parseXFF(rc.Headers)...)
 	}
-	if peer := peerIP(r.RemoteAddr); peer != "" {
+	if realClientIP != "" {
+		// real_ip_header applied: the observed client is the
+		// real IP, not the trusted proxy peer.
+		chain = append(chain, realClientIP)
+	} else if peer := peerIP(r.RemoteAddr); peer != "" {
 		chain = append(chain, peer)
 	}
 	if len(chain) > 0 {
@@ -539,7 +559,7 @@ const (
 
 // requestContext builds the shared per-request context. Headers are
 // cloned so modules cannot mutate the inbound request through it.
-func (h *Handler) requestContext(r *http.Request, host, zone string) *core.RequestContext {
+func (h *Handler) requestContext(r *http.Request, host, zone, realClientIP string) *core.RequestContext {
 	path := r.URL.Path
 	if path == "" {
 		path = "/"
@@ -554,7 +574,7 @@ func (h *Handler) requestContext(r *http.Request, host, zone string) *core.Reque
 		StartedAt:   time.Now(),
 		Zone:        zone,
 		Host:        host,
-		ClientIP:    h.clientIP(r),
+		ClientIP:    clientIPOr(h, r, realClientIP),
 		Method:      r.Method,
 		Path:        path,
 		Query:       r.URL.RawQuery,
@@ -968,6 +988,15 @@ func (h *Handler) clientIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
+// clientIPOr prefers a real_ip_header-derived client IP over the
+// trust-proxy/peer derivation.
+func clientIPOr(h *Handler, r *http.Request, realClientIP string) string {
+	if realClientIP != "" {
+		return realClientIP
+	}
+	return h.clientIP(r)
+}
+
 const (
 	// bodyIdleTimeout bounds stalls while a client uploads. It is
 	// an idle timeout, not a total one: progress resets it.
@@ -1000,67 +1029,6 @@ var upstreamTransport = func() *http.Transport {
 	tr.MaxResponseHeaderBytes = 1 << 20
 	return tr
 }()
-
-// newReverseProxy returns nil for an unusable upstream URL.
-func newReverseProxy(upstream string) *httputil.ReverseProxy {
-	target, err := url.Parse(strings.TrimSpace(upstream))
-	if err != nil || target.Host == "" ||
-		(target.Scheme != "http" && target.Scheme != "https") {
-		return nil
-	}
-	// Credentials in the upstream URL would be turned into an
-	// Authorization header by the transport, and a query string
-	// would be merged into every request. Neither is a legitimate
-	// way to configure a site upstream; strip both. A path prefix
-	// is kept: mounting an upstream under a prefix is legitimate.
-	target.User = nil
-	target.RawQuery = ""
-	target.ForceQuery = false
-	target.Fragment = ""
-	target.RawFragment = ""
-	return &httputil.ReverseProxy{
-		Transport: upstreamTransport,
-		// Flush immediately so streaming responses (SSE, LLM token
-		// streams) are not buffered by the WAF.
-		FlushInterval: -1,
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetURL(target)
-			// ReverseProxy deletes forwarding headers from the
-			// outbound request before Rewrite. Restore the values
-			// sanitiseInbound derived from observed addresses —
-			// not SetXForwarded, which would trust inbound values
-			// and append the peer a second time.
-			for _, name := range []string{
-				"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto",
-			} {
-				if value := pr.In.Header.Get(name); value != "" {
-					pr.Out.Header.Set(name, value)
-				}
-			}
-			// Transparent to the upstream: keep the public Host so
-			// virtual-host routing behind YingShield still works.
-			pr.Out.Host = pr.In.Host
-		},
-		ModifyResponse: func(resp *http.Response) error {
-			// An upstream must not spoof YingShield's own signals:
-			// restore the request ID set before proxying and drop
-			// any challenge header it invented.
-			// Upstream headers are copied over the handler's, so
-			// deleting the upstream copies preserves ours.
-			resp.Header.Del("X-YingShield-Request-ID")
-			resp.Header.Del("X-YingShield-Challenge")
-			if resp.Body != nil && resp.StatusCode != http.StatusSwitchingProtocols {
-				resp.Body = newIdleTimeoutReader(resp.Body, responseIdleTimeout)
-			}
-			return nil
-		},
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			slog.Warn("yingshield: upstream request failed",
-				"host", r.Host, "method", r.Method, "error", err)
-			reject(w, "bad gateway", http.StatusBadGateway)
-		},
-	}
-}
 
 // idleDeadlineReader extends the connection read deadline on every
 // successful read, bounding idle time without capping total upload

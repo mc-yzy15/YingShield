@@ -193,7 +193,8 @@ func TestZoneConfigJSONRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	if out.Zone != in.Zone || len(out.Sites) != len(in.Sites) ||
-		out.Sites[1] != in.Sites[1] {
+		out.Sites[1].Host != in.Sites[1].Host ||
+		out.Sites[1].Upstream != in.Sites[1].Upstream {
 		t.Errorf("round trip = %+v, want %+v", out, in)
 	}
 }
