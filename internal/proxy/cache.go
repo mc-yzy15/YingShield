@@ -22,6 +22,10 @@ import (
 const (
 	defaultCacheMaxEntries    = 1024
 	defaultCacheMaxEntryBytes = 8 << 20
+	maxCacheBytes             = 64 << 20
+	maxCacheKeyBytes          = 8 << 10
+	maxCacheUpdates           = 16
+	maxCacheCaptures          = 8
 )
 
 type cacheEntry struct {
@@ -36,6 +40,17 @@ type cacheEntry struct {
 
 func (e *cacheEntry) fresh(now time.Time) bool { return now.Before(e.expiresAt) }
 
+func (e *cacheEntry) size(key string) int {
+	size := len(key) + len(e.body) + len(e.etag) + len(e.lastMod) + 256
+	for name, values := range e.header {
+		size += len(name) + 64
+		for _, value := range values {
+			size += len(value) + 16
+		}
+	}
+	return size
+}
+
 type responseCache struct {
 	mu       sync.Mutex
 	entries  map[string]*cacheEntry
@@ -43,6 +58,8 @@ type responseCache struct {
 	uses     map[string]int
 	locks    map[string]chan struct{}
 	updating map[string]bool
+	bytes    int
+	captures int
 }
 
 func newResponseCache() *responseCache {
@@ -63,6 +80,9 @@ func (c *responseCache) get(key string) *cacheEntry {
 func (c *responseCache) noteUse(key string) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.uses[key] == 0 && len(c.uses) >= defaultCacheMaxEntries {
+		clear(c.uses)
+	}
 	c.uses[key]++
 	return c.uses[key]
 }
@@ -71,16 +91,24 @@ func (c *responseCache) store(key string, entry *cacheEntry, maxEntries int) {
 	if maxEntries <= 0 {
 		maxEntries = defaultCacheMaxEntries
 	}
+	size := entry.size(key)
+	if size > maxCacheBytes {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, exists := c.entries[key]; !exists {
+	if old := c.entries[key]; old != nil {
+		c.bytes -= old.size(key)
+	} else {
 		c.order = append(c.order, key)
 	}
 	c.entries[key] = entry
-	for len(c.entries) > maxEntries && len(c.order) > 0 {
+	c.bytes += size
+	for len(c.entries) > maxEntries || c.bytes > maxCacheBytes {
 		oldest := c.order[0]
 		c.order[0] = ""
 		c.order = c.order[1:]
+		c.bytes -= c.entries[oldest].size(oldest)
 		delete(c.entries, oldest)
 	}
 }
@@ -88,9 +116,11 @@ func (c *responseCache) store(key string, entry *cacheEntry, maxEntries int) {
 func (c *responseCache) purge(key string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, ok := c.entries[key]; !ok {
+	entry := c.entries[key]
+	if entry == nil {
 		return false
 	}
+	c.bytes -= entry.size(key)
 	delete(c.entries, key)
 	if index := slices.Index(c.order, key); index >= 0 {
 		c.order = slices.Delete(c.order, index, index+1)
@@ -127,7 +157,7 @@ func (c *responseCache) lock(key string, timeout time.Duration) (release func(),
 func (c *responseCache) beginUpdate(key string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.updating[key] {
+	if c.updating[key] || len(c.updating) >= maxCacheUpdates {
 		return false
 	}
 	c.updating[key] = true
@@ -140,14 +170,29 @@ func (c *responseCache) endUpdate(key string) {
 	c.mu.Unlock()
 }
 
+func (c *responseCache) beginCapture() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.captures >= maxCacheCaptures {
+		return false
+	}
+	c.captures++
+	return true
+}
+
+func (c *responseCache) endCapture() {
+	c.mu.Lock()
+	c.captures--
+	c.mu.Unlock()
+}
+
 // cacheKeyFor expands the configured key template; the default is
-// nginx's common $scheme$proxy_host$request_uri form, here
-// scheme + site host + request URI.
+// partitioned by location, with scheme, forwarded Host and the effective URI.
 func cacheKeyFor(eff *compiledOptions, vars *varContext) string {
 	if eff.opts.Proxy != nil && eff.opts.Proxy.CacheKey != "" {
-		return vars.expand(eff.opts.Proxy.CacheKey)
+		return eff.cacheNamespace + vars.expand(eff.opts.Proxy.CacheKey)
 	}
-	return vars.scheme() + "://" + vars.siteHost + vars.get("request_uri")
+	return eff.cacheNamespace + vars.scheme() + "://" + vars.req.Host + vars.req.URL.RequestURI()
 }
 
 // cacheableRequest reports whether this request may be served from
@@ -160,13 +205,22 @@ func cacheableRequest(eff *compiledOptions, r *http.Request, vars *varContext) b
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return false
 	}
+	if (r.Method == http.MethodHead && !boolVal(p.CacheConvertHead, true)) ||
+		r.ContentLength != 0 || len(r.TransferEncoding) > 0 ||
+		(r.Body != nil && r.Body != http.NoBody) ||
+		len(r.Header.Values("Authorization")) != 0 || len(r.Header.Values("Cookie")) != 0 ||
+		len(r.Header.Values("X-API-Key")) != 0 ||
+		(p.Method != "" && p.Method != http.MethodGet) {
+		vars.cacheStatus = "BYPASS"
+		return false
+	}
 	for _, cond := range p.CacheBypass {
 		if vars.truthy(cond) {
 			vars.cacheStatus = "BYPASS"
 			return false
 		}
 	}
-	cc := strings.ToLower(r.Header.Get("Cache-Control"))
+	cc := cacheControl(r.Header)
 	if strings.Contains(cc, "no-cache") || strings.Contains(cc, "no-store") {
 		vars.cacheStatus = "BYPASS"
 		return false
@@ -178,7 +232,7 @@ func cacheableRequest(eff *compiledOptions, r *http.Request, vars *varContext) b
 // it may be stored, and for how long. It honours
 // proxy_cache_headers (default on: upstream Cache-Control/Expires/
 // Set-Cookie govern) and proxy_ignore_headers.
-func cacheStoreAllowed(eff *compiledOptions, req *http.Request, resp *http.Response) (ttl time.Duration, ok bool) {
+func cacheStoreAllowed(eff *compiledOptions, resp *http.Response) (ttl time.Duration, ok bool) {
 	p := eff.opts.Proxy
 	switch resp.StatusCode {
 	case 200, 203, 204, 300, 301, 302, 307, 308, 404, 410:
@@ -194,25 +248,13 @@ func cacheStoreAllowed(eff *compiledOptions, req *http.Request, resp *http.Respo
 		if !ignore["Set-Cookie"] && len(resp.Header.Values("Set-Cookie")) > 0 {
 			return 0, false
 		}
-		if vary := resp.Header.Get("Vary"); vary != "" && !ignore["Vary"] {
-			// Only Accept-Encoding variance is safe here (gzip
-			// runs outside the cache); anything else could serve
-			// one client's variant to another.
-			for _, field := range strings.Split(vary, ",") {
-				if !strings.EqualFold(strings.TrimSpace(field), "Accept-Encoding") {
-					return 0, false
-				}
-			}
+		if !ignore["Vary"] && len(resp.Header.Values("Vary")) != 0 {
+			return 0, false
 		}
-		cc := strings.ToLower(resp.Header.Get("Cache-Control"))
+		cc := cacheControl(resp.Header)
 		if !ignore["Cache-Control"] {
 			if strings.Contains(cc, "no-store") || strings.Contains(cc, "no-cache") ||
 				strings.Contains(cc, "private") {
-				return 0, false
-			}
-			if req.Header.Get("Authorization") != "" &&
-				!strings.Contains(cc, "public") && !strings.Contains(cc, "s-maxage") &&
-				!strings.Contains(cc, "must-revalidate") {
 				return 0, false
 			}
 		}
@@ -237,10 +279,14 @@ func cacheStoreAllowed(eff *compiledOptions, req *http.Request, resp *http.Respo
 	return 10 * time.Minute, true
 }
 
+func cacheControl(header http.Header) string {
+	return strings.ToLower(strings.Join(header.Values("Cache-Control"), ","))
+}
+
 // freshnessTTL extracts s-maxage/max-age or Expires.
 func freshnessTTL(resp *http.Response, ignore map[string]bool) (time.Duration, bool) {
 	if !ignore["Cache-Control"] {
-		cc := strings.ToLower(resp.Header.Get("Cache-Control"))
+		cc := cacheControl(resp.Header)
 		for _, directive := range []string{"s-maxage=", "max-age="} {
 			if i := strings.Index(cc, directive); i >= 0 {
 				rest := cc[i+len(directive):]
@@ -283,7 +329,7 @@ func (c *captureReader) Read(p []byte) (int, error) {
 	if n > 0 && !c.over {
 		if int64(c.buf.Len()+n) > c.cap {
 			c.over = true
-			c.buf.Reset()
+			c.buf = bytes.Buffer{}
 		} else {
 			c.buf.Write(p[:n])
 		}

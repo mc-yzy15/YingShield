@@ -134,15 +134,7 @@ func (c *realIPConfig) clientIP(r *http.Request) string {
 	if !c.isTrusted(peer) {
 		return ""
 	}
-	var entries []string
-	for _, line := range r.Header.Values(c.header) {
-		for _, e := range strings.Split(line, ",") {
-			e = strings.TrimSpace(strings.Trim(strings.TrimSpace(e), "[]"))
-			if ip := net.ParseIP(e); ip != nil {
-				entries = append(entries, ip.String())
-			}
-		}
-	}
+	entries := parseForwardedIPs(r.Header.Values(c.header))
 	if len(entries) == 0 {
 		return ""
 	}
@@ -150,6 +142,9 @@ func (c *realIPConfig) clientIP(r *http.Request) string {
 		return entries[len(entries)-1]
 	}
 	for i := len(entries) - 1; i >= 0; i-- {
+		if entries[i] == "" {
+			return ""
+		}
 		if !c.isTrusted(net.ParseIP(entries[i])) {
 			return entries[i]
 		}
@@ -489,7 +484,7 @@ func (l *fileLogger) log(line string) {
 			}
 			l.f = f
 		}
-		if _, err := l.f.WriteString(line + "\n"); err != nil {
+		if _, err := l.f.WriteString(logLineEscaper.Replace(line) + "\n"); err != nil {
 			_ = l.f.Close()
 			l.f = nil
 			continue
@@ -497,3 +492,5 @@ func (l *fileLogger) log(line string) {
 		return
 	}
 }
+
+var logLineEscaper = strings.NewReplacer("\r", "\\r", "\n", "\\n", "\x00", "\\0", "\x1b", "\\x1b")

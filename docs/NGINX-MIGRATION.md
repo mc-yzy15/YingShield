@@ -65,6 +65,24 @@ silently dropped. Community Edition limits (1 zone, 10 hostnames,
 no wildcards) reject over-limit sites individually in the report;
 existing protection is never dropped to make room.
 
+## Request and cache safeguards
+
+Location matching resolves dot segments before access checks. Internal
+redirects, index files and `try_files` targets cannot skip destination ACLs
+or Basic authentication. Multiple `Authorization` or `Content-Type` header
+lines are rejected as ambiguous. An invalid or incomplete trusted
+forwarding suffix is not used as client identity.
+
+The shared proxy cache isolates locations, and bypasses requests with
+Authorization, `X-API-Key`, cookies or a body, and HEAD requests when HEAD conversion
+is disabled. Under the default response-header policy, responses with
+`Vary` are not cached. Header hiding does not disable cache safety checks.
+Per-site stored data is capped at approximately 64 MiB, cache keys at
+8 KiB, and concurrent background refreshes at 16. At most eight cache
+fills run per site, each capturing up to 8 MiB. These are upper bounds;
+smaller configured limits still apply. Admission counters are bounded and
+may forget old misses.
+
 ## TLS defaults after migration
 
 Regardless of the migrated `ssl_protocols` line, YingShield serves

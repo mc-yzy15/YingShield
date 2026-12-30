@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httputil"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -57,6 +58,7 @@ type compiledOptions struct {
 	keepServerHeader bool
 	accessLog        *fileLogger
 	errorLog         *fileLogger
+	cacheNamespace   string
 }
 
 func (e *compiledOptions) gzipTypeMatches(ct string) bool {
@@ -124,6 +126,7 @@ func compileSite(site core.Site, dialGuard UpstreamDialGuard) *siteHandler {
 		c.valid = false
 	}
 	h.eff = c.compileOptions(site.SiteOptions, sitePool)
+	h.eff.cacheNamespace = "0:"
 	siteHasAction := sitePool != nil || site.Root != "" || site.Return != nil
 	locationHasAction := false
 	for _, loc := range site.Locations {
@@ -177,6 +180,7 @@ func compileSite(site core.Site, dialGuard UpstreamDialGuard) *siteHandler {
 			merged.TryFiles = nil
 		}
 		cl.eff = c.compileOptions(merged, pool)
+		cl.eff.cacheNamespace = strconv.Itoa(len(h.locations)+1) + ":"
 		h.locations = append(h.locations, cl)
 	}
 	if !siteHasAction && !locationHasAction {
@@ -713,15 +717,14 @@ func (h *siteHandler) serve(w http.ResponseWriter, r *http.Request, rc *core.Req
 	}
 	// merge_slashes (default on): collapse repeated slashes for
 	// location matching and upstream/static resolution.
-	if boolVal(h.eff.opts.MergeSlashes, true) {
-		vars.uri = mergeSlashes(vars.uri)
-	}
+	vars.uri = h.routingPath(vars.uri)
 	// Server-level rewrites run before location selection.
 	if outcome := h.applyRewrites(w, r, vars, h.eff); outcome != rewriteContinue {
 		h.finishEarly(w, r, rc, vars, h.eff)
 		return
 	}
 	eff, loc := h.selectLocation(vars)
+	locationURI := vars.uri
 	// Location rewrites; "last" re-selects the location, bounded
 	// like nginx's internal redirect limit.
 	for redirects := 0; loc != nil; redirects++ {
@@ -737,11 +740,19 @@ func (h *siteHandler) serve(w http.ResponseWriter, r *http.Request, rc *core.Req
 				return
 			}
 			eff, loc = h.selectLocation(vars)
+			locationURI = vars.uri
 			continue
 		}
 		break
 	}
 	_ = loc
+	if vars.uri != locationURI && eff.opts.Return == nil {
+		target, _ := h.selectLocation(vars)
+		if target != eff && !h.checkAccess(w, r, vars, target) {
+			h.finishEarly(w, r, rc, vars, eff)
+			return
+		}
+	}
 	vars.root = eff.opts.Root
 	r.URL.Path = vars.uri
 	r.URL.RawPath = ""
@@ -810,10 +821,26 @@ func (h *siteHandler) finishEarly(w http.ResponseWriter, r *http.Request, rc *co
 // selectLocation matches vars.uri and returns the effective
 // options (site options when no location matches).
 func (h *siteHandler) selectLocation(vars *varContext) (*compiledOptions, *compiledLocation) {
+	vars.uri = h.routingPath(vars.uri)
 	if cl := h.matchLocation(vars.uri); cl != nil {
 		return cl.eff, cl
 	}
 	return h.eff, nil
+}
+
+func (h *siteHandler) routingPath(uri string) string {
+	if strings.HasSuffix(uri, "/.") || strings.HasSuffix(uri, "/..") ||
+		strings.Contains(uri, "/./") || strings.Contains(uri, "/../") {
+		trailing := strings.HasSuffix(uri, "/") || strings.HasSuffix(uri, "/.") || strings.HasSuffix(uri, "/..")
+		uri = path.Clean(uri)
+		if trailing {
+			uri = ensureTrailingSlash(uri)
+		}
+	}
+	if boolVal(h.eff.opts.MergeSlashes, true) {
+		uri = mergeSlashes(uri)
+	}
+	return uri
 }
 
 type rewriteOutcome int
@@ -850,7 +877,7 @@ func (h *siteHandler) applyRewrites(w http.ResponseWriter, r *http.Request, vars
 		if !strings.HasPrefix(newURI, "/") {
 			newURI = "/" + newURI
 		}
-		vars.uri = newURI
+		vars.uri = h.routingPath(newURI)
 		if hasQuery {
 			r.URL.RawQuery = newQuery
 		}
@@ -1007,9 +1034,7 @@ func mergeSlashes(uri string) string {
 }
 
 // dispatch is the access + content phase for the effective
-// options. internal=true for error_page / X-Accel-Redirect
-// redispatch, which skips access checks (the original request
-// already passed them).
+// options. Internal redirects must also pass the destination's access policy.
 func (h *siteHandler) dispatch(w http.ResponseWriter, r *http.Request, rc *core.RequestContext, vars *varContext, eff *compiledOptions, internal bool) {
 	if internal {
 		vars.internalDepth++
@@ -1020,6 +1045,8 @@ func (h *siteHandler) dispatch(w http.ResponseWriter, r *http.Request, rc *core.
 			return
 		}
 	}
+	r.URL.Path = vars.uri
+	r.URL.RawPath = ""
 	opts := &eff.opts
 	// return runs in the rewrite phase, before access (nginx
 	// semantics): a location return answers even when auth_basic
@@ -1028,10 +1055,10 @@ func (h *siteHandler) dispatch(w http.ResponseWriter, r *http.Request, rc *core.
 		h.serveReturn(w, r, vars, eff)
 		return
 	}
+	if !h.checkAccess(w, r, vars, eff) {
+		return
+	}
 	if !internal {
-		if !h.checkAccess(w, r, vars, eff) {
-			return
-		}
 		if eff.limitReq != nil && !eff.limitReq.allow(vars) {
 			if !eff.limitReq.opts.DryRun {
 				w.Header().Set("Retry-After", "1")
@@ -1048,14 +1075,11 @@ func (h *siteHandler) dispatch(w http.ResponseWriter, r *http.Request, rc *core.
 			}
 			defer release()
 		}
-		// client_max_body_size: Content-Length precheck here,
-		// streaming cap in the proxy/static path.
-		if opts.ClientMaxBodyBytes > 0 && r.ContentLength > opts.ClientMaxBodyBytes &&
-			!isUpgradeRequest(r) {
-			w.Header().Set("Connection", "close")
-			reject(w, "request entity too large", http.StatusRequestEntityTooLarge)
-			return
-		}
+	}
+	if opts.ClientMaxBodyBytes > 0 && r.ContentLength > opts.ClientMaxBodyBytes {
+		w.Header().Set("Connection", "close")
+		reject(w, "request entity too large", http.StatusRequestEntityTooLarge)
+		return
 	}
 	h.serveContent(w, r, rc, vars, eff)
 }

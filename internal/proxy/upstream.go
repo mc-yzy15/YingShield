@@ -117,25 +117,29 @@ func (p *upstreamPool) size() int { return len(p.primaries) + len(p.backups) }
 
 // pick chooses the next server for one attempt. Primaries first;
 // backups only when no primary is available (all excluded by
-// earlier attempts, marked down, or at max_conns). Returns nil
-// when nothing is available.
+// earlier attempts, marked down, or at max_conns). A non-nil
+// result reserves an active slot until end is called.
 func (p *upstreamPool) pick(lb, key string, exclude map[*poolServer]bool) *poolServer {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
-	if srv := p.pickFrom(p.primaries, lb, key, exclude, now, false); srv != nil {
+	reserve := func(ignoreMaxConns bool) *poolServer {
+		srv := p.pickFrom(p.primaries, lb, key, exclude, now, ignoreMaxConns)
+		if srv == nil {
+			srv = p.pickFrom(p.backups, lb, key, exclude, now, ignoreMaxConns)
+		}
+		if srv != nil {
+			srv.active++
+		}
 		return srv
 	}
-	if srv := p.pickFrom(p.backups, lb, key, exclude, now, false); srv != nil {
+	if srv := reserve(false); srv != nil {
 		return srv
 	}
 	// Everything is down or at max_conns. nginx answers 502 while
 	// servers are marked down; but if the only reason is max_conns
 	// (a soft cap), serving from the least loaded beats failing.
-	if srv := p.pickFrom(p.primaries, lb, key, exclude, now, true); srv != nil {
-		return srv
-	}
-	return p.pickFrom(p.backups, lb, key, exclude, now, true)
+	return reserve(true)
 }
 
 // pickFrom implements the balancing methods over one tier.
@@ -228,12 +232,6 @@ func effectiveWeight(srv *poolServer, now time.Time) int {
 	return srv.weight
 }
 
-func (p *upstreamPool) begin(srv *poolServer) {
-	p.mu.Lock()
-	srv.active++
-	p.mu.Unlock()
-}
-
 func (p *upstreamPool) end(srv *poolServer) {
 	p.mu.Lock()
 	srv.active--
@@ -293,6 +291,7 @@ type attemptState struct {
 	headConvert     bool
 	errorSuppressed bool
 	bodyTracker     *bodyLimitTracker
+	cacheCapturing  bool
 	started         time.Time
 }
 

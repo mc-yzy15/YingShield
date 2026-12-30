@@ -93,7 +93,10 @@ func WithTrustedProxyCIDRs(cidrs []netip.Prefix) Option {
 			}
 			// Unmap 4-in-6 so Contains matches the unmapped
 			// peer address form used at request time.
-			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()).Masked()
+			if p.Addr().Is4In6() && p.Bits() >= 96 {
+				p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+			}
+			p = p.Masked()
 			h.trustedProxyCIDRs = append(h.trustedProxyCIDRs, p)
 		}
 		if len(h.trustedProxyCIDRs) > 0 {
@@ -441,12 +444,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if r.URL.Opaque != "" {
+		reject(w, "bad request", http.StatusBadRequest)
+		return
+	}
 	// Duplicate singleton headers are ambiguous: inspection reads the
 	// first value while some upstream stacks read the last, which is
 	// a classic smuggling gap. Legitimate clients send one.
-	if len(r.Header.Values("User-Agent")) > 1 {
-		reject(w, "bad request", http.StatusBadRequest)
-		return
+	for _, name := range []string{"User-Agent", "Content-Type", "Authorization"} {
+		if len(r.Header.Values(name)) > 1 {
+			reject(w, "bad request", http.StatusBadRequest)
+			return
+		}
 	}
 	host := normaliseHost(r.Host)
 	rt, ok := h.routes[host]
@@ -696,9 +705,9 @@ func reject(w http.ResponseWriter, msg string, status int) {
 // log) down with it, and must never result in proxying.
 func (h *Handler) inspectSafely(ctx context.Context, rc *core.RequestContext) (decision core.Decision) {
 	defer func() {
-		if rec := recover(); rec != nil {
+		if recover() != nil {
 			slog.Error("yingshield: inspection module panicked",
-				"request_id", rc.ID, "host", rc.Host, "panic", rec)
+				"request_id", rc.ID, "host", rc.Host)
 			decision = core.Decision{Action: core.ActionBlock, Module: "proxy", Reason: "inspection panic"}
 		}
 	}()
@@ -707,9 +716,9 @@ func (h *Handler) inspectSafely(ctx context.Context, rc *core.RequestContext) (d
 
 func (h *Handler) serveChallenge(w http.ResponseWriter, r *http.Request, rc *core.RequestContext) {
 	defer func() {
-		if rec := recover(); rec != nil {
+		if recover() != nil {
 			slog.Error("yingshield: challenge handler panicked",
-				"request_id", rc.ID, "host", rc.Host, "panic", rec)
+				"request_id", rc.ID, "host", rc.Host)
 			reject(w, "challenge required", http.StatusServiceUnavailable)
 		}
 	}()
@@ -772,11 +781,7 @@ func (h *Handler) sanitiseInbound(r *http.Request, rc *core.RequestContext, real
 	// nearest hop this request actually arrived from.
 	chain := []string{}
 	if h.trustsForwardedHeaders(r) {
-		inbound := parseXFF(rc.Headers)
-		if len(inbound) > h.trustedHops {
-			inbound = inbound[len(inbound)-h.trustedHops:]
-		}
-		chain = append(chain, inbound...)
+		chain = append(chain, trustedForwardedChain(rc.Headers, h.trustedHops)...)
 	}
 	if realClientIP != "" {
 		// real_ip_header applied: the observed client is the
@@ -1248,12 +1253,10 @@ func isUpgradeRequest(r *http.Request) bool {
 	return false
 }
 
-// parseXFF returns every syntactically valid IP in X-Forwarded-For,
-// across all header lines, in order. Invalid entries (obfuscated
-// identifiers, hostnames, ports) are dropped rather than trusted.
-func parseXFF(h http.Header) []string {
+// parseForwardedIPs preserves the positions of invalid entries as empty strings.
+func parseForwardedIPs(values []string) []string {
 	var out []string
-	for _, line := range h.Values("X-Forwarded-For") {
+	for _, line := range values {
 		for _, entry := range strings.Split(line, ",") {
 			entry = strings.TrimSpace(entry)
 			// Tolerate a bracketed IPv6 literal; reject anything
@@ -1261,10 +1264,26 @@ func parseXFF(h http.Header) []string {
 			entry = strings.TrimPrefix(strings.TrimSuffix(entry, "]"), "[")
 			if ip := net.ParseIP(entry); ip != nil {
 				out = append(out, ip.String())
+			} else {
+				out = append(out, "")
 			}
 		}
 	}
 	return out
+}
+
+func trustedForwardedChain(headers http.Header, hops int) []string {
+	chain := parseForwardedIPs(headers.Values("X-Forwarded-For"))
+	if len(chain) < hops {
+		return nil
+	}
+	chain = chain[len(chain)-hops:]
+	for _, ip := range chain {
+		if ip == "" {
+			return nil
+		}
+	}
+	return chain
 }
 
 // peerIP extracts the canonical IP from a RemoteAddr, or "".
@@ -1306,13 +1325,13 @@ func (h *Handler) trustsForwardedHeaders(r *http.Request) bool {
 
 func (h *Handler) clientIP(r *http.Request) string {
 	if h.trustsForwardedHeaders(r) {
-		chain := parseXFF(r.Header)
+		chain := trustedForwardedChain(r.Header, h.trustedHops)
 		// The trusted proxies appended the last trustedHops
 		// entries; the first of those is the address the nearest
 		// trusted proxy observed, i.e. the client. Everything to
 		// its left could have been written by the client itself.
-		if len(chain) >= h.trustedHops {
-			return chain[len(chain)-h.trustedHops]
+		if len(chain) > 0 {
+			return chain[0]
 		}
 		// Chain shorter than the trusted hop count means the
 		// request did not arrive through the expected proxies;

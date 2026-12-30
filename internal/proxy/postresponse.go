@@ -45,9 +45,9 @@ func WithPostResponse(fn PostResponseFunc) Option {
 // was already unwinding through ServeHTTP.
 func (h *Handler) reportPostResponse(rc *core.RequestContext, rec *statusRecorder) {
 	defer func() {
-		if p := recover(); p != nil {
+		if recover() != nil {
 			slog.Error("yingshield: post-response hook panicked",
-				"request_id", rc.ID, "host", rc.Host, "panic", p)
+				"request_id", rc.ID, "host", rc.Host)
 		}
 	}()
 	h.postResponse(rc, rec.Status(), rec.Bytes())

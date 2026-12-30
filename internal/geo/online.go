@@ -124,7 +124,12 @@ type onlineBase struct {
 
 func newOnlineBase(limitPerMinute int) onlineBase {
 	return onlineBase{
-		client: &http.Client{Timeout: 6 * time.Second},
+		client: &http.Client{
+			Timeout: 6 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		cache:  newLookupCache(),
 		budget: &minuteBudget{limit: limitPerMinute},
 		now:    time.Now,

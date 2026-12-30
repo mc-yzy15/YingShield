@@ -17,6 +17,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/mc-yzy15/YingShield/internal/core"
@@ -26,7 +27,7 @@ var errUseStale = errors.New("proxy: cache use stale")
 
 // bodyLimitTracker records whether the streaming body cap tripped,
 // so the attempt loop can answer 413 instead of 502.
-type bodyLimitTracker struct{ overflow bool }
+type bodyLimitTracker struct{ overflow atomic.Bool }
 
 type trackingBody struct {
 	io.ReadCloser
@@ -37,7 +38,7 @@ func (b *trackingBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	var maxErr *http.MaxBytesError
 	if errors.As(err, &maxErr) {
-		b.tracker.overflow = true
+		b.tracker.overflow.Store(true)
 	}
 	return n, err
 }
@@ -65,20 +66,24 @@ func (h *siteHandler) serveProxy(w http.ResponseWriter, r *http.Request, rc *cor
 		noStore     bool
 		releaseLock func()
 	)
-	cacheable := cacheEnabled && !vars.cacheRefresh && cacheableRequest(eff, r, vars)
-	if cacheEnabled && vars.cacheRefresh {
-		cacheable = r.Method == http.MethodGet || r.Method == http.MethodHead
-	}
-	if cacheable {
+	if cacheEnabled && cacheableRequest(eff, r, vars) {
 		cacheKey = cacheKeyFor(eff, vars)
-		cacheUses = h.cache.noteUse(cacheKey)
+		if len(cacheKey) > maxCacheKeyBytes {
+			cacheKey = ""
+			vars.cacheStatus = "BYPASS"
+		}
+	}
+	if cacheKey != "" {
+		if p.CacheMinUses > 1 {
+			cacheUses = h.cache.noteUse(cacheKey)
+		}
 		for _, cond := range p.CacheNoCache {
 			if vars.truthy(cond) {
 				noStore = true
 			}
 		}
 		if entry := h.cache.get(cacheKey); entry != nil {
-			if entry.fresh(time.Now()) {
+			if entry.fresh(time.Now()) && !vars.cacheRefresh {
 				vars.fromUpstream = true
 				serveCacheEntry(w, r, entry, "HIT", vars)
 				return
@@ -126,6 +131,7 @@ func (h *siteHandler) serveProxy(w http.ResponseWriter, r *http.Request, rc *cor
 		}
 	}
 
+	vars.headConvert = cacheKey != "" && r.Method == http.MethodHead
 	replayable, tracker, cleanup, prepStatus := h.prepareProxyRequest(w, r, vars, eff)
 	defer cleanup()
 	if prepStatus != 0 {
@@ -155,8 +161,21 @@ func (h *siteHandler) serveProxy(w http.ResponseWriter, r *http.Request, rc *cor
 	exclude := make(map[*poolServer]bool)
 	var lastAttempt *attemptState
 	for attemptNo := 0; attemptNo < tries; attemptNo++ {
+		var body io.ReadCloser
+		if r.GetBody != nil {
+			var err error
+			body, err = r.GetBody()
+			if err != nil {
+				slog.Warn("yingshield: replaying request body failed", "host", vars.rc.Host, "error", err)
+				lastAttempt = &attemptState{vars: vars, err: err, errorSuppressed: true}
+				break
+			}
+		}
 		srv := pool.pick(eff.opts.UpstreamLB, lbKey, exclude)
 		if srv == nil {
+			if body != nil {
+				_ = body.Close()
+			}
 			break
 		}
 		exclude[srv] = true
@@ -173,19 +192,17 @@ func (h *siteHandler) serveProxy(w http.ResponseWriter, r *http.Request, rc *cor
 			(idempotent || nextUpstreamNonIdempotent(p.NextUpstream))
 		reqClone := r.Clone(context.WithValue(r.Context(), attemptContextKey{}, attempt))
 		if r.GetBody != nil {
-			body, err := r.GetBody()
-			if err != nil {
-				slog.Warn("yingshield: replaying request body failed", "host", vars.rc.Host, "error", err)
-				attempt.err = err
-				attempt.errorSuppressed = true
-				lastAttempt = attempt
-				break
-			}
 			reqClone.Body = body
 		}
-		pool.begin(srv)
-		eff.proxies[srv].ServeHTTP(w, reqClone)
-		pool.end(srv)
+		func() {
+			defer pool.end(srv)
+			defer func() {
+				if attempt.cacheCapturing {
+					h.cache.endCapture()
+				}
+			}()
+			eff.proxies[srv].ServeHTTP(w, reqClone)
+		}()
 		vars.upstreamAddr = srv.addr()
 		vars.upstreamTime += time.Since(attempt.started)
 		healthSuccess := !attempt.failed &&
@@ -219,7 +236,7 @@ func (h *siteHandler) serveProxy(w http.ResponseWriter, r *http.Request, rc *cor
 		if !attempt.failed {
 			return // response written
 		}
-		if tracker != nil && tracker.overflow {
+		if tracker != nil && tracker.overflow.Load() {
 			if attempt.errorSuppressed {
 				w.Header().Set("Connection", "close")
 				reject(w, "request entity too large", http.StatusRequestEntityTooLarge)
@@ -349,10 +366,8 @@ func (h *siteHandler) prepareProxyRequest(w http.ResponseWriter, r *http.Request
 	}
 	// proxy_cache_convert_head: fetch as GET, discard the body
 	// after caching (handled in ModifyResponse).
-	if r.Method == http.MethodHead && boolVal(p.Cache, false) &&
-		boolVal(p.CacheConvertHead, true) {
+	if vars.headConvert {
 		r.Method = http.MethodGet
-		vars.headConvert = true
 	}
 	if p.SetBody != nil {
 		body := []byte(vars.expand(*p.SetBody))
@@ -543,7 +558,7 @@ func buildReverseProxy(eff *compiledOptions, srv *poolServer) *httputil.ReverseP
 				pr.Out.Proto = "HTTP/2.0"
 				pr.Out.ProtoMajor, pr.Out.ProtoMinor = 2, 0
 			}
-			if boolVal(p.IgnoreClientAbort, false) {
+			if boolVal(p.IgnoreClientAbort, false) && (vars == nil || !vars.cacheRefresh) {
 				pr.Out = pr.Out.WithContext(context.WithoutCancel(pr.Out.Context()))
 			}
 			if attempt != nil && attempt.revalidate != nil {
@@ -560,7 +575,7 @@ func buildReverseProxy(eff *compiledOptions, srv *poolServer) *httputil.ReverseP
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			attempt := attemptFromContext(r.Context())
-			if attempt != nil && attempt.bodyTracker != nil && attempt.bodyTracker.overflow {
+			if attempt != nil && attempt.bodyTracker != nil && attempt.bodyTracker.overflow.Load() {
 				attempt.failed = true
 				attempt.err = err
 				w.Header().Set("Connection", "close")
@@ -635,9 +650,8 @@ func modifyUpstreamResponse(eff *compiledOptions, srv *poolServer, resp *http.Re
 		return errNextUpstream
 	}
 
-	processResponseHeaders(eff, srv, resp, attempt)
-
 	if resp.Body == nil || resp.StatusCode == http.StatusSwitchingProtocols {
+		processResponseHeaders(eff, srv, resp, attempt)
 		return nil
 	}
 	// Response idle timeout (proxy_read_timeout between reads, or
@@ -652,19 +666,20 @@ func modifyUpstreamResponse(eff *compiledOptions, srv *poolServer, resp *http.Re
 	// Decide cache storage before body handling.
 	var storeTTL time.Duration
 	store := false
-	if attempt != nil && attempt.cacheKey != "" && !attempt.noStore &&
+	if attempt != nil && attempt.cacheKey != "" && !attempt.noStore && attempt.vars != nil && attempt.vars.cache != nil &&
 		resp.Request != nil {
-		if ttl, ok := cacheStoreAllowed(eff, resp.Request, resp); ok {
-			if accel := resp.Header.Get("X-Accel-Expires"); accel != "" &&
-				!headerIgnored(p, "X-Accel-Expires") {
-				if secs, err := strconv.Atoi(accel); err == nil && secs > 0 {
-					ttl = time.Duration(secs) * time.Second
-				}
-			}
+		if ttl, ok := cacheStoreAllowed(eff, resp); ok {
 			minUses := p.CacheMinUses
-			if minUses <= 0 || attempt.cacheUses >= minUses {
+			if (minUses <= 1 || attempt.cacheUses >= minUses) && attempt.vars.cache.beginCapture() {
 				store, storeTTL = true, ttl
+				attempt.cacheCapturing = true
 			}
+		}
+	}
+	processResponseHeaders(eff, srv, resp, attempt)
+	if store && !headerIgnored(p, "X-Accel-Expires") {
+		if secs, err := strconv.Atoi(resp.Header.Get("X-Accel-Expires")); err == nil && secs > 0 {
+			storeTTL = time.Duration(secs) * time.Second
 		}
 	}
 	var headerSnapshot http.Header
@@ -699,6 +714,7 @@ func modifyUpstreamResponse(eff *compiledOptions, srv *poolServer, resp *http.Re
 	if maxEntry <= 0 {
 		maxEntry = defaultCacheMaxEntryBytes
 	}
+	maxEntry = min(maxEntry, maxCacheBytes/maxCacheCaptures)
 
 	if buffering || headConvert {
 		limit := p.BufferBytes
@@ -708,7 +724,7 @@ func modifyUpstreamResponse(eff *compiledOptions, srv *poolServer, resp *http.Re
 		if p.BusyBuffersBytes > 0 && p.BusyBuffersBytes < limit {
 			limit = p.BusyBuffersBytes
 		}
-		if headConvert && maxEntry > limit {
+		if headConvert && store && maxEntry > limit {
 			limit = maxEntry
 		}
 		body, complete, err := readUpTo(resp.Body, limit)

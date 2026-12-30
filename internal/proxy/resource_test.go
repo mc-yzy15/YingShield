@@ -136,13 +136,18 @@ func TestCacheBackgroundRefreshSnapshotsRequest(t *testing.T) {
 				CacheValidSeconds:     60,
 				CacheBackgroundUpdate: boolPtr(true),
 				CacheUseStale:         []string{"updating"},
+				IgnoreClientAbort:     boolPtr(true),
 			}},
 		}, nil)
-		const key = "http://example.com/page?original"
+		const target = "http://example.com/page?original"
+		key := site.eff.cacheNamespace + target
 		site.cache.store(key, &cacheEntry{status: http.StatusOK, body: []byte("stale")}, 0)
 		resume := make(chan struct{})
 		for _, proxy := range site.eff.proxies {
 			proxy.Transport = resourceRoundTripper(func(req *http.Request) (*http.Response, error) {
+				if _, ok := req.Context().Deadline(); !ok {
+					t.Error("background refresh lost its own deadline")
+				}
 				<-resume
 				vars := attemptFromContext(req.Context()).vars
 				body := vars.expand("$args/$http_x_marker")
@@ -155,7 +160,7 @@ func TestCacheBackgroundRefreshSnapshotsRequest(t *testing.T) {
 				}, nil
 			})
 		}
-		req := httptest.NewRequest(http.MethodGet, key, nil)
+		req := httptest.NewRequest(http.MethodGet, target, nil)
 		rec := httptest.NewRecorder()
 		rc := &core.RequestContext{Path: "/page", StartedAt: time.Now(), Headers: http.Header{"X-Marker": {"before"}}}
 		site.serve(rec, req, rc)

@@ -11,6 +11,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"sort"
@@ -46,6 +47,25 @@ func openRootFile(root, uriPath string) (*os.File, os.FileInfo, error) {
 	return f, st, nil
 }
 
+func staticPath(uriPath string) string {
+	clean := path.Clean("/" + uriPath)
+	if strings.HasSuffix(uriPath, "/") {
+		return ensureTrailingSlash(clean)
+	}
+	return clean
+}
+
+func (h *siteHandler) checkStaticAccess(w http.ResponseWriter, r *http.Request, vars *varContext, eff *compiledOptions, uriPath string) bool {
+	target := h.eff
+	if loc := h.matchLocation(staticPath(uriPath)); loc != nil {
+		target = loc.eff
+	}
+	if target == eff {
+		return true
+	}
+	return h.checkAccess(w, r, vars, target)
+}
+
 func rootStat(root, uriPath string) (os.FileInfo, error) {
 	f, st, err := openRootFile(root, uriPath)
 	if err != nil {
@@ -62,6 +82,9 @@ func (h *siteHandler) serveStatic(w http.ResponseWriter, r *http.Request, vars *
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		reject(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !h.checkStaticAccess(w, r, vars, eff, uriPath) {
 		return
 	}
 	f, st, err := openRootFile(eff.opts.Root, uriPath)
@@ -81,6 +104,9 @@ func (h *siteHandler) serveStatic(w http.ResponseWriter, r *http.Request, vars *
 			return
 		}
 		h.serveDirectory(w, r, vars, eff, uriPath)
+		return
+	}
+	if strings.HasSuffix(uriPath, "/") && !h.checkStaticAccess(w, r, vars, eff, strings.TrimRight(uriPath, "/")) {
 		return
 	}
 	h.serveFile(w, r, vars, eff, f, st, uriPath)
@@ -103,15 +129,19 @@ func (h *siteHandler) serveDirectory(w http.ResponseWriter, r *http.Request, var
 			return
 		}
 		candidate := path.Join(uriPath, idx)
-		if st, err := rootStat(eff.opts.Root, candidate); err == nil && !st.IsDir() {
-			f, st2, err := openRootFile(eff.opts.Root, candidate)
-			if err != nil {
-				continue
-			}
-			defer f.Close()
-			h.serveFile(w, r, vars, eff, f, st2, candidate)
-			return
+		f, st, err := openRootFile(eff.opts.Root, candidate)
+		if err != nil {
+			continue
 		}
+		if st.IsDir() {
+			_ = f.Close()
+			continue
+		}
+		defer f.Close()
+		if h.checkStaticAccess(w, r, vars, eff, candidate) {
+			h.serveFile(w, r, vars, eff, f, st, candidate)
+		}
+		return
 	}
 	if boolVal(eff.opts.AutoIndex, false) {
 		h.serveAutoIndex(w, r, vars, eff, uriPath)
@@ -334,7 +364,7 @@ func (h *siteHandler) serveAutoIndex(w http.ResponseWriter, r *http.Request, var
 			_, _ = io.WriteString(w, "<a href=\"../\">../</a>\n")
 		}
 		for _, it := range items {
-			href := it.Name
+			href := "./" + url.PathEscape(it.Name)
 			display := it.Name
 			if it.Dir {
 				href += "/"
