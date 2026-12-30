@@ -479,8 +479,13 @@ func TestBuiltinCandidates(t *testing.T) {
 		}
 	}
 
-	if !strings.HasPrefix(DefaultClassifier.URL, "https://huggingface.co/xxhama/bert-base-uncased-webattack") {
-		t.Errorf("DefaultClassifier URL = %q, want the xxhama Hugging Face repo", DefaultClassifier.URL)
+	if DefaultClassifier.URL != "https://github.com/mc-yzy15/YingShield/releases/download/model/bert-base-uncased-webattack.onnx" {
+		t.Errorf("DefaultClassifier URL = %q, want the GitHub release asset (tag model)", DefaultClassifier.URL)
+	}
+	if DefaultClassifierVocab.URL != "https://github.com/mc-yzy15/YingShield/releases/download/model/vocab.txt" ||
+		DefaultClassifierVocab.SHA256 != "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3" ||
+		DefaultClassifierVocab.SizeBytes != 231508 {
+		t.Errorf("DefaultClassifierVocab = %+v, want pinned vocab.txt release asset", DefaultClassifierVocab)
 	}
 	// Pinned INT8 ONNX artifact exported from the upstream weights
 	// 2026-12-31: exact size/hash, measured resource figures.

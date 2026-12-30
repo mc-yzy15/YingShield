@@ -145,8 +145,8 @@ vendor、未随 Docker 镜像分发、默认不下载**（本地模型路径
   仅 FP32 `model.safetensors`）。2026-12-31 已自导出
   ONNX 并 INT8 量化，工件已钉版（181,454,871 字节，
   SHA256 0f46ae7f…b8fa04，见 `internal/modeldl`），Go
-  引擎实测跑通。工件尚未托管公开 URL，下载仍
-  fail-closed，运维者手动放置并验哈希；永不内嵌
+  引擎实测跑通。工件已发布于 GitHub release（tag `model`），下载验哈希、
+  不匹配 fail-closed；永不内嵌
   二进制/镜像、永不静默拉取。资源数字已实测（2026-12-31）：INT8 ONNX 工件
   181,454,871 字节、内存约 320 MB、单核 seq64 约 40 ms。非商业许可证模型一律排除。
 

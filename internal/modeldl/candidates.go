@@ -25,13 +25,11 @@ package modeldl
 // yingshield_ort engine. DefaultClassifier pins that artifact's
 // SHA256 and exact size (locally computed from the artifact).
 //
-// TODO(hosting): the artifact is not hosted at a public URL yet, so
-// URL still points at the upstream repository and Download fails
-// closed (hash mismatch on whatever it fetches) until URL is
-// pointed at the hosted artifact file (e.g. a GitHub release
-// asset). Operators can place the artifact + vocab.txt manually at
-// the documented paths today; Verify checks them against the pin.
-// OptionalSmallLLM is not pinned at all yet.
+// Hosting: the artifact is published as a GitHub release asset
+// (tag "model", 2026-12-31) together with vocab.txt;
+// DefaultClassifier.URL points at that asset and the pinned
+// SHA256 remains the trust root (Download fails closed on any
+// mismatch). OptionalSmallLLM is not pinned at all yet.
 //
 // All resource figures are estimates (see ResourceEstimate), sized
 // for a 1-CPU-core budget on ordinary server hardware.
@@ -144,11 +142,11 @@ var DefaultClassifierPin = PinnedModel{
 var DefaultClassifier = ModelSpec{
 	Name:    "bert-base-uncased-webattack",
 	Version: "856ac73d-int8-export1", // upstream rev 856ac73d78af… + our ONNX/INT8 export, 2026-12-31
-	URL:     "https://huggingface.co/xxhama/bert-base-uncased-webattack",
+	URL:     "https://github.com/mc-yzy15/YingShield/releases/download/model/bert-base-uncased-webattack.onnx",
 	// SHA256/size of our INT8 ONNX export of the pinned upstream
 	// weights, computed locally from the artifact 2026-12-31.
-	// TODO(hosting): URL above is still the upstream repo; point it
-	// at the hosted artifact before enabling download (see header).
+	// Hosted at the GitHub release above (tag "model"); vocab.txt
+	// ships as a sibling asset of the same release.
 	SHA256:    "0f46ae7f8a9c7cfef113ac46c1aa437558b3b08fd3212657e652968013b8fa04",
 	SizeBytes: 181454871,
 	License:   "Apache-2.0",
@@ -162,6 +160,20 @@ var DefaultClassifier = ModelSpec{
 		CPUCores:   1,   // hard budget: never starve the proxy
 		LatencyMS:  "~40 ms at seq 64, ~126 ms at seq 190 (measured 2026-12-31, 1 thread, shared VM; estimate for other hardware)",
 	},
+}
+
+// DefaultClassifierVocab is the BERT vocab.txt for
+// DefaultClassifier, published as a sibling asset of the same
+// GitHub release (tag "model"). Hash/size from the pinned
+// upstream manifest (DefaultClassifierPin).
+var DefaultClassifierVocab = ModelSpec{
+	Name:      "bert-base-uncased-webattack-vocab",
+	Version:   "856ac73d",
+	URL:       "https://github.com/mc-yzy15/YingShield/releases/download/model/vocab.txt",
+	SHA256:    "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3",
+	SizeBytes: 231508,
+	License:   "Apache-2.0",
+	FileName:  "vocab.txt",
 }
 
 // OptionalSmallLLM is an optional, heavier second opinion: a
