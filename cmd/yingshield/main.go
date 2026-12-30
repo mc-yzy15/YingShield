@@ -27,6 +27,7 @@ import (
 	"github.com/mc-yzy15/YingShield/internal/challenge"
 	"github.com/mc-yzy15/YingShield/internal/config"
 	"github.com/mc-yzy15/YingShield/internal/core"
+	"github.com/mc-yzy15/YingShield/internal/crsdata"
 	"github.com/mc-yzy15/YingShield/internal/detect"
 	"github.com/mc-yzy15/YingShield/internal/events"
 	"github.com/mc-yzy15/YingShield/internal/panel"
@@ -101,19 +102,31 @@ func buildHandlers(cfg *config.Config, secret []byte) (proxyHandler, panelHandle
 	// Shared module instances: verified and unverified traffic draw
 	// from the same rate-limit buckets, so solving a challenge does
 	// not double a client's quota.
-	ruleEngine := rules.Default()
+	// Ruleset preset: "filtered" (default) runs YingShield's own
+	// rules plus the filtered OWASP CRS subset; "off" disables both.
+	// CRS block threshold 10 anomaly points = mapped score 100
+	// (docs/CRS-STRATEGY.md §5): a single critical scores 50 and
+	// needs a second signal or behaviour-chain score to block.
+	var ruleModules []core.Module
+	if cfg.Ruleset != config.RulesetOff {
+		ruleModules = append(ruleModules, rules.Default())
+		if crsEngine, err := crsdata.Engine(10); err == nil {
+			ruleModules = append(ruleModules, crsEngine)
+		} else {
+			// Embedded data failing to compile is a build defect;
+			// fail loud in logs but keep serving with own rules.
+			slog.Error("embedded CRS subset failed to load", "err", err)
+		}
+	}
 	limiter := ratelimit.New(preset.rateLimit, preset.rateWindow)
-	pipe := pipeline.New(
-		ruleEngine,
-		detect.New(),
-		limiter,
-	).WithOptions(pipeline.WithScoreThreshold(preset.scoreThreshold))
+	modules := append(append([]core.Module{}, ruleModules...), detect.New(), limiter)
+	pipe := pipeline.New(modules...).WithOptions(pipeline.WithScoreThreshold(preset.scoreThreshold))
 
 	inspect := func(ctx context.Context, rc *core.RequestContext) core.Decision {
 		if cookie := cookieFromHeaders(rc.Headers); cookie != nil &&
 			challenge.CheckCookie(secret, rc.Host, cookie) {
 			rc.Verified = true
-			decision := inspectVerified(ctx, rc, ruleEngine, limiter)
+			decision := inspectVerified(ctx, rc, ruleModules, limiter)
 			store.Record(rc, decision)
 			return decision
 		}
@@ -122,7 +135,10 @@ func buildHandlers(cfg *config.Config, secret []byte) (proxyHandler, panelHandle
 		return decision
 	}
 
-	proxyOpts := []proxy.Option{proxy.WithChallengeHandler(challenger)}
+	proxyOpts := []proxy.Option{
+		proxy.WithChallengeHandler(challenger),
+		proxy.WithMaxBodyInspectBytes(int64(cfg.BodyInspectLimitBytes())),
+	}
 	if cfg.TrustProxy {
 		hops := cfg.TrustedProxyHops
 		if hops <= 0 {
@@ -153,11 +169,13 @@ func buildHandlers(cfg *config.Config, secret []byte) (proxyHandler, panelHandle
 // that just solved one would loop — and rule-level Challenge actions
 // are treated as satisfied. Rule Log/score decisions are recorded on
 // rc for the event log but do not enforce.
-func inspectVerified(ctx context.Context, rc *core.RequestContext, ruleEngine, limiter core.Module) core.Decision {
-	ruleDecision := ruleEngine.Inspect(ctx, rc)
-	rc.Decisions = append(rc.Decisions, ruleDecision)
-	if ruleDecision.Action == core.ActionBlock {
-		return ruleDecision
+func inspectVerified(ctx context.Context, rc *core.RequestContext, ruleModules []core.Module, limiter core.Module) core.Decision {
+	for _, ruleEngine := range ruleModules {
+		ruleDecision := ruleEngine.Inspect(ctx, rc)
+		rc.Decisions = append(rc.Decisions, ruleDecision)
+		if ruleDecision.Action == core.ActionBlock {
+			return ruleDecision
+		}
 	}
 	limitDecision := limiter.Inspect(ctx, rc)
 	rc.Decisions = append(rc.Decisions, limitDecision)

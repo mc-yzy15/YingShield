@@ -44,6 +44,9 @@ the exploit lands. AI API abuse is one scenario, not the main purpose.
   验证服务；设计上参照 ALTCHA、Cap、Anubis 等开源项目
   （见 [致谢](docs/CREDITS.md)），不整合其代码
 - 行为链评分、规则引擎、限流、事件日志与管理面板
+- 规则以 **OWASP CRS**（Core Rule Set）为底座：社区版默认规则集
+  是经筛选的高置信子集，任何人的任何网站装上都应被保护、且不被
+  默认规则打挂；完整规则集与精细调优在商业版解锁
 - 规则集通过签名更新通道持续下发，0day 虚拟补丁快速跟进
 
 - Single Go binary, self-hosted, no external service dependency
@@ -54,6 +57,11 @@ the exploit lands. AI API abuse is one scenario, not the main purpose.
   [credits](docs/CREDITS.md)), their code is not integrated
 - Behavior-chain scoring, rules engine, rate limiting, event log,
   and a management panel
+- Rules are based on the **OWASP CRS** (Core Rule Set): the
+  Community Edition default ruleset is a filtered, high-confidence
+  subset, so any website can be protected out of the box without
+  default rules breaking it; the full ruleset and fine-grained
+  tuning are commercial unlocks
 - Signed rule updates, with fast virtual patching for 0-days
 
 ### 社区版与商业版 / Community vs. commercial
@@ -69,6 +77,9 @@ the exploit lands. AI API abuse is one scenario, not the main purpose.
 - 只保护 **1 个 zone**（一个注册域及其全部子域，按
   [Cloudflare 的 zone 模型](https://www.cloudflare.com/learning/dns/glossary/dns-zone/)
   理解即可），zone 下最多 **10 个主机名**
+- 默认规则集为 OWASP CRS 的筛选子集：只含高置信、低误杀规则，
+  目标是任何网站默认即受保护。完整规则集、规则分级与例外调优
+  是商业版功能
 - 只有粗粒度预设：保护等级（低 / 中 / 高 / 被攻击中）与开关，
   默认参数由我们调好。精细调整（阈值、窗口、规则例外、按路径
   策略等）是商业版功能
@@ -87,8 +98,10 @@ the exploit lands. AI API abuse is one scenario, not the main purpose.
 - 稳定版、长期维护、安全补丁优先与支持/SLA
 
 The Community Edition protects 1 zone (a registrable domain and its
-subdomains, Cloudflare-style) with up to 10 hostnames, and offers
-preset protection levels and coarse switches only. Creations beyond
+subdomains, Cloudflare-style) with up to 10 hostnames, ships a
+filtered high-confidence subset of the OWASP CRS as its default
+ruleset (any website protected by default, without breakage), and
+offers preset protection levels and coarse switches only. Creations beyond
 the limits are rejected; existing protected sites keep running.
 Fine-grained settings, multiple zones, full AI attack-chain
 detection, threat intel, clustering, and support/SLA are part of the
@@ -109,7 +122,9 @@ Early development (v0.1 skeleton), not production-ready yet.
 | 能力 / Capability | 状态 / Status | 说明 / Notes |
 | --- | --- | --- |
 | 反向代理（按 Host 路由） | ✅ | HTTP；流式透传 |
-| 规则引擎与基础规则集 | ✅ | 原创规则；敏感文件、穿越、扫描器 UA 等 |
+| 规则引擎与基础规则集 | ✅ | 原创基础规则；敏感文件、穿越、扫描器 UA 等 |
+| OWASP CRS 规则导入 | 🚧 | CRS 导入/转换层开发中；社区版默认将切换为 CRS 筛选子集（高置信、低误杀） |
+| 请求体检查 | 🚧 | 请求体进入检查上下文开发中，覆盖 POST body 注入等 |
 | 行为链评分 | 🚧 | 基础信号已实现，未经真实流量调优 |
 | 限流 | ✅ | 令牌桶，per-IP 与 per-IP+路径 |
 | 人机挑战（原创 PoW） | ✅ | 原创实现：签名挑战、单次兑换、防重放、host 绑定 cookie；ALTCHA/Cap/Anubis 仅作设计参照 |
@@ -193,7 +208,8 @@ edition; see the status table above.)
 
 ## 致谢 / Credits
 
-瀛盾在设计上参照了优秀的开源项目，明细见
+瀛盾在设计上参照了优秀的开源项目；规则集以 OWASP CRS
+（Apache-2.0）为底座。明细见
 [docs/CREDITS.md](docs/CREDITS.md) 与
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 

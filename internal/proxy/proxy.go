@@ -10,6 +10,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -70,6 +71,18 @@ func WithChallengeHandler(handler http.Handler) Option {
 	return func(h *Handler) { h.challenge = handler }
 }
 
+// DefaultMaxBodyInspectBytes is how much of a request body is read
+// into core.RequestContext.Body for inspection (64 KiB). The full
+// body is always restored for the upstream, however large.
+const DefaultMaxBodyInspectBytes = 64 << 10
+
+// WithMaxBodyInspectBytes overrides the body inspection limit.
+// A value <= 0 disables body inspection entirely (rc.Body stays
+// empty); the body is then streamed through untouched.
+func WithMaxBodyInspectBytes(n int64) Option {
+	return func(h *Handler) { h.maxBodyInspect = n }
+}
+
 type route struct {
 	zone  string
 	proxy *httputil.ReverseProxy // nil when the upstream URL is invalid
@@ -78,11 +91,12 @@ type route struct {
 // Handler routes by Host to per-site reverse proxies. It is safe for
 // concurrent use; the route table is immutable after New.
 type Handler struct {
-	routes      map[string]*route // normalised hostname -> route
-	inspect     InspectFunc
-	trustProxy  bool
-	trustedHops int
-	challenge   http.Handler
+	routes         map[string]*route // normalised hostname -> route
+	inspect        InspectFunc
+	trustProxy     bool
+	trustedHops    int
+	challenge      http.Handler
+	maxBodyInspect int64
 }
 
 // New builds a Handler from zone configuration. inspect may be nil,
@@ -92,8 +106,9 @@ type Handler struct {
 // 502, so misconfiguration is visible instead of silently 404ing.
 func New(zones []core.ZoneConfig, inspect InspectFunc, opts ...Option) http.Handler {
 	h := &Handler{
-		routes:  make(map[string]*route),
-		inspect: inspect,
+		routes:         make(map[string]*route),
+		inspect:        inspect,
+		maxBodyInspect: DefaultMaxBodyInspectBytes,
 	}
 	for _, opt := range opts {
 		opt(h)
@@ -143,7 +158,32 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rc := h.requestContext(r, host, rt.zone)
 	w.Header().Set("X-YingShield-Request-ID", rc.ID)
 
+	// Bound how long a client may stall while sending its body
+	// (slowloris uploads), including the inspection read below.
+	// The deadline is pushed forward on every successful read, so
+	// large but progressing uploads are fine. Unsupported (tests,
+	// HTTP/2 streams) is not an error.
+	controller := http.NewResponseController(w)
+	if r.Body != nil && r.Body != http.NoBody {
+		_ = controller.SetReadDeadline(time.Now().Add(bodyIdleTimeout))
+		r.Body = &idleDeadlineReader{
+			ReadCloser: r.Body,
+			controller: controller,
+			timeout:    bodyIdleTimeout,
+		}
+		defer func() { _ = controller.SetReadDeadline(time.Time{}) }()
+	}
+
 	if h.inspect != nil {
+		if err := h.populateBody(r, rc); err != nil {
+			// Body could not be read whole (client vanished,
+			// truncated upload). Fail closed: never proxy a
+			// body inspection could not see the start of.
+			slog.Warn("yingshield: reading request body for inspection failed",
+				"request_id", rc.ID, "host", rc.Host, "error", err)
+			reject(w, "bad request", http.StatusBadRequest)
+			return
+		}
 		decision := h.inspectSafely(r.Context(), rc)
 		switch decision.Action {
 		case core.ActionAllow, core.ActionLog:
@@ -179,20 +219,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r = h.sanitiseInbound(r, rc)
-	// Bound how long a client may stall while sending its body
-	// (slowloris uploads). The deadline is pushed forward on every
-	// successful read, so large but progressing uploads are fine.
-	// Unsupported (tests, HTTP/2 streams) is not an error.
-	controller := http.NewResponseController(w)
-	if r.Body != nil && r.Body != http.NoBody {
-		_ = controller.SetReadDeadline(time.Now().Add(bodyIdleTimeout))
-		r.Body = &idleDeadlineReader{
-			ReadCloser: r.Body,
-			controller: controller,
-			timeout:    bodyIdleTimeout,
-		}
-		defer func() { _ = controller.SetReadDeadline(time.Time{}) }()
-	}
 	rt.proxy.ServeHTTP(w, r)
 }
 
@@ -309,17 +335,84 @@ func (h *Handler) requestContext(r *http.Request, host, zone string) *core.Reque
 		path = "/"
 	}
 	return &core.RequestContext{
-		ID:        newRequestID(),
-		StartedAt: time.Now(),
-		Zone:      zone,
-		Host:      host,
-		ClientIP:  h.clientIP(r),
-		Method:    r.Method,
-		Path:      path,
-		Query:     r.URL.RawQuery,
-		UserAgent: r.UserAgent(),
-		Headers:   r.Header.Clone(),
+		ID:          newRequestID(),
+		StartedAt:   time.Now(),
+		Zone:        zone,
+		Host:        host,
+		ClientIP:    h.clientIP(r),
+		Method:      r.Method,
+		Path:        path,
+		Query:       r.URL.RawQuery,
+		UserAgent:   r.UserAgent(),
+		Headers:     r.Header.Clone(),
+		ContentType: r.Header.Get("Content-Type"),
 	}
+}
+
+// populateBody reads up to maxBodyInspect bytes of the request body
+// into rc.Body for inspection, then restores the body so the
+// upstream receives it byte-for-byte, however large: the inspected
+// prefix is replayed from memory and the remainder streams from the
+// client untouched (chunked uploads included; ContentLength and
+// Transfer-Encoding semantics are preserved).
+//
+// The body is inspected raw, exactly as sent. Content-Encoding
+// (gzip etc.) is NOT decoded: decompressing would invite zip bombs
+// and break byte-exact restoration, so modules that care must check
+// the Content-Encoding header and treat compressed bodies as opaque.
+//
+// Upgrade requests (WebSocket) are skipped: they carry no inspectable
+// body and reading would stall the handshake. rc.Body stays empty
+// and BodyTruncated stays false for them.
+func (h *Handler) populateBody(r *http.Request, rc *core.RequestContext) error {
+	if h.maxBodyInspect <= 0 || r.Body == nil || r.Body == http.NoBody || isUpgradeRequest(r) {
+		return nil
+	}
+	// Read one byte past the limit so truncation is detected
+	// exactly, without consuming the rest of a large upload.
+	prefix, err := io.ReadAll(io.LimitReader(r.Body, h.maxBodyInspect+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(prefix)) > h.maxBodyInspect {
+		rc.BodyTruncated = true
+		rc.Body = prefix[:h.maxBodyInspect]
+	} else {
+		rc.Body = prefix
+	}
+	// Restore: replay everything read (including the truncation
+	// probe byte), then stream the remainder. Close still closes
+	// the underlying client body.
+	r.Body = &restoredBody{
+		Reader: io.MultiReader(bytes.NewReader(prefix), r.Body),
+		closer: r.Body,
+	}
+	return nil
+}
+
+// restoredBody replays the inspected prefix before the live remainder.
+type restoredBody struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (b *restoredBody) Close() error { return b.closer.Close() }
+
+// isUpgradeRequest reports whether r asks to switch protocols
+// (WebSocket and friends): an Upgrade header plus "upgrade" in the
+// Connection token list.
+func isUpgradeRequest(r *http.Request) bool {
+	if r.Header.Get("Upgrade") == "" {
+		return false
+	}
+	for _, line := range r.Header.Values("Connection") {
+		for _, token := range strings.Split(line, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // parseXFF returns every syntactically valid IP in X-Forwarded-For,

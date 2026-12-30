@@ -1,8 +1,8 @@
 // Package config loads and validates YingShield Community Edition
 // configuration. Community limits are enforced here: at most one zone,
 // at most ten protected hostnames, and no wildcard hosts. Fine-grained
-// settings are a commercial feature; Community exposes only the coarse
-// protection level.
+// settings are a commercial feature; Community exposes only coarse
+// presets (protection level and ruleset).
 package config
 
 import (
@@ -30,6 +30,35 @@ const (
 	MaxSites = 10
 )
 
+// RulesetPreset is the coarse Community Edition ruleset choice. There
+// is deliberately no fine-grained rule tuning in Community Edition:
+// either the filtered default ruleset (high-confidence rules chosen so
+// any website can be protected without breakage) or no ruleset.
+// Full rulesets and per-rule tuning are commercial features.
+type RulesetPreset string
+
+const (
+	// RulesetFiltered is the filtered default ruleset.
+	RulesetFiltered RulesetPreset = "filtered"
+	// RulesetOff disables the ruleset entirely.
+	RulesetOff RulesetPreset = "off"
+)
+
+// Valid reports whether p is a known ruleset preset.
+func (p RulesetPreset) Valid() bool {
+	return p == RulesetFiltered || p == RulesetOff
+}
+
+func (p RulesetPreset) String() string { return string(p) }
+
+// Body inspection limit bounds, in kibibytes. The cap matches the
+// rules engine's maximum inspected body size (1 MiB); a larger
+// configured limit would have no effect.
+const (
+	DefaultBodyInspectLimitKB = 64
+	MaxBodyInspectLimitKB     = 1024
+)
+
 // Config is the Community Edition configuration file format (JSON).
 type Config struct {
 	// Listen is the proxy listen address, e.g. ":8080".
@@ -39,6 +68,13 @@ type Config struct {
 	PanelListen string `json:"panel_listen"`
 	// Level is the coarse protection level.
 	Level core.ProtectionLevel `json:"level"`
+	// Ruleset is the coarse ruleset preset: "filtered" (default) or
+	// "off". Empty means the default.
+	Ruleset RulesetPreset `json:"ruleset"`
+	// BodyInspectLimitKB bounds how much of a request body is
+	// inspected, in kibibytes. Zero means the default (64); the
+	// maximum is MaxBodyInspectLimitKB.
+	BodyInspectLimitKB int `json:"body_inspect_limit_kb"`
 	// Zones holds at most one zone in Community Edition.
 	Zones []core.ZoneConfig `json:"zones"`
 	// ChallengeSecret signs human-verification cookies. When empty the
@@ -61,13 +97,31 @@ type Config struct {
 }
 
 // Defaults returns the default configuration: proxy on :8080, panel on
-// loopback :8081, medium protection, no zones yet.
+// loopback :8081, medium protection, filtered ruleset, 64 KiB body
+// inspection limit, no zones yet.
 func Defaults() *Config {
 	return &Config{
-		Listen:      ":8080",
-		PanelListen: "127.0.0.1:8081",
-		Level:       core.LevelMedium,
+		Listen:             ":8080",
+		PanelListen:        "127.0.0.1:8081",
+		Level:              core.LevelMedium,
+		Ruleset:            RulesetFiltered,
+		BodyInspectLimitKB: DefaultBodyInspectLimitKB,
 	}
+}
+
+// BodyInspectLimitBytes returns the body inspection limit in bytes.
+// A zero or negative configured value yields the default; values above
+// the cap are clamped, so callers can use the result directly even on
+// a Config that has not been validated.
+func (c *Config) BodyInspectLimitBytes() int {
+	kb := DefaultBodyInspectLimitKB
+	if c != nil && c.BodyInspectLimitKB > 0 {
+		kb = c.BodyInspectLimitKB
+	}
+	if kb > MaxBodyInspectLimitKB {
+		kb = MaxBodyInspectLimitKB
+	}
+	return kb * 1024
 }
 
 // Load reads a JSON config file, applies defaults for omitted fields,
@@ -164,6 +218,13 @@ func (c *Config) normalize() {
 	c.Listen = strings.TrimSpace(c.Listen)
 	c.PanelListen = strings.TrimSpace(c.PanelListen)
 	c.Level = core.ProtectionLevel(strings.ToLower(strings.TrimSpace(string(c.Level))))
+	c.Ruleset = RulesetPreset(strings.ToLower(strings.TrimSpace(string(c.Ruleset))))
+	if c.Ruleset == "" {
+		c.Ruleset = RulesetFiltered
+	}
+	if c.BodyInspectLimitKB == 0 {
+		c.BodyInspectLimitKB = DefaultBodyInspectLimitKB
+	}
 	for i := range c.Zones {
 		c.Zones[i].Zone = canonicalName(c.Zones[i].Zone)
 		for j := range c.Zones[i].Sites {
@@ -217,6 +278,13 @@ func (c *Config) Validate() error {
 	case core.LevelLow, core.LevelMedium, core.LevelHigh, core.LevelUnderAttack:
 	default:
 		return fmt.Errorf("config: invalid level %q (want low, medium, high or under_attack)", c.Level)
+	}
+	if !c.Ruleset.Valid() {
+		return fmt.Errorf("config: invalid ruleset %q (want filtered or off; fine-grained rule tuning requires a commercial edition)", c.Ruleset)
+	}
+	if c.BodyInspectLimitKB < 0 || c.BodyInspectLimitKB > MaxBodyInspectLimitKB {
+		return fmt.Errorf("config: body_inspect_limit_kb %d out of range (want 1-%d, or 0 for the %d KiB default)",
+			c.BodyInspectLimitKB, MaxBodyInspectLimitKB, DefaultBodyInspectLimitKB)
 	}
 	if c.ChallengeSecret != "" &&
 		(len(strings.TrimSpace(c.ChallengeSecret)) < 16 ||

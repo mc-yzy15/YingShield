@@ -45,6 +45,14 @@ type Rule struct {
 	UserAgentContains string
 	Method            string
 
+	// BodyContains must appear in the canonicalised raw request
+	// body (rc.Body, any content type incl. multipart raw).
+	BodyContains string
+	// ArgContains must appear in at least one extracted argument
+	// value (CRS ARGS): query parameters, urlencoded/multipart form
+	// fields, or JSON values. See args.go.
+	ArgContains string
+
 	// HeaderName selects a request header (canonicalised at load);
 	// HeaderContains must appear in one of its values. Setting
 	// HeaderContains without HeaderName never matches.
@@ -55,7 +63,9 @@ type Rule struct {
 // Engine is a core.Module evaluating a fixed rule set. It is safe for
 // concurrent use: rules are normalised once in New and never mutated.
 type Engine struct {
-	rules []Rule
+	rules    []Rule
+	needBody bool // some rule inspects the raw body
+	needArgs bool // some rule inspects extracted arguments
 }
 
 // Compile-time check that Engine satisfies the pipeline contract.
@@ -76,9 +86,16 @@ func New(rules []Rule) *Engine {
 			r.HeaderName = textproto.CanonicalMIMEHeaderKey(r.HeaderName)
 		}
 		r.HeaderContains = normalizeText(r.HeaderContains)
+		r.BodyContains = normalizeQuery(r.BodyContains)
+		r.ArgContains = normalizeQuery(r.ArgContains)
 		normalised[i] = r
 	}
-	return &Engine{rules: normalised}
+	e := &Engine{rules: normalised}
+	for _, r := range normalised {
+		e.needBody = e.needBody || r.BodyContains != ""
+		e.needArgs = e.needArgs || r.ArgContains != ""
+	}
+	return e
 }
 
 // Default returns an Engine loaded with DefaultRules.
@@ -125,11 +142,19 @@ func (e *Engine) Inspect(_ context.Context, rc *core.RequestContext) core.Decisi
 	query := normalizeQuery(rc.Query)
 	ua := normalizeText(rc.UserAgent)
 	method := strings.ToUpper(rc.Method)
+	var body string
+	var args []string
+	if e.needBody && len(rc.Body) > 0 {
+		body = normalizeBody(rc.Body)
+	}
+	if e.needArgs {
+		args = requestArgs(rc)
+	}
 
 	var best *Rule
 	for i := range e.rules {
 		r := &e.rules[i]
-		if !r.matches(path, query, ua, method, rc) {
+		if !r.matches(path, query, ua, method, body, args, rc) {
 			continue
 		}
 		if best == nil ||
@@ -157,7 +182,7 @@ func (e *Engine) Inspect(_ context.Context, rc *core.RequestContext) core.Decisi
 
 // matches reports whether every non-empty condition on r holds.
 // path, query and ua must already be lower-cased, method upper-cased.
-func (r *Rule) matches(path, query, ua, method string, rc *core.RequestContext) bool {
+func (r *Rule) matches(path, query, ua, method, body string, args []string, rc *core.RequestContext) bool {
 	if r.PathContains != "" && !strings.Contains(path, r.PathContains) {
 		return false
 	}
@@ -175,6 +200,21 @@ func (r *Rule) matches(path, query, ua, method string, rc *core.RequestContext) 
 	}
 	if r.Method != "" && method != r.Method {
 		return false
+	}
+	if r.BodyContains != "" && !strings.Contains(body, r.BodyContains) {
+		return false
+	}
+	if r.ArgContains != "" {
+		found := false
+		for _, a := range args {
+			if strings.Contains(a, r.ArgContains) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
 	}
 	if r.HeaderContains != "" {
 		if r.HeaderName == "" || rc.Headers == nil {
@@ -249,6 +289,16 @@ func DefaultRules() []Rule {
 		{ID: "YS-R-020", Name: "sql union select shape", Action: core.ActionBlock, Score: 80, QueryContains: "union select"},
 		{ID: "YS-R-021", Name: "sql tautology shape", Action: core.ActionBlock, Score: 70, QueryContains: "or 1=1"},
 		{ID: "YS-R-022", Name: "script tag in query", Action: core.ActionBlock, Score: 70, QueryContains: "<script"},
+
+		// --- Injection shapes in arguments / request body: block.
+		// ArgContains covers query + form + JSON values (CRS ARGS);
+		// BodyContains covers raw bodies incl. multipart. ---
+		{ID: "YS-R-070", Name: "sql union select in argument", Action: core.ActionBlock, Score: 80, ArgContains: "union select"},
+		{ID: "YS-R-071", Name: "sql tautology in argument", Action: core.ActionBlock, Score: 70, ArgContains: "or 1=1"},
+		{ID: "YS-R-072", Name: "script tag in argument", Action: core.ActionBlock, Score: 70, ArgContains: "<script"},
+		{ID: "YS-R-073", Name: "path traversal in argument", Action: core.ActionBlock, Score: 80, ArgContains: "../"},
+		{ID: "YS-R-074", Name: "sql union select in body", Action: core.ActionBlock, Score: 80, BodyContains: "union select"},
+		{ID: "YS-R-075", Name: "script tag in body", Action: core.ActionBlock, Score: 70, BodyContains: "<script"},
 
 		// --- Known scanner / attack-tool user agents: block. ---
 		{ID: "YS-R-030", Name: "sqlmap user agent", Action: core.ActionBlock, Score: 90, UserAgentContains: "sqlmap"},

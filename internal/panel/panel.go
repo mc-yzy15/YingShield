@@ -332,11 +332,19 @@ type credit struct {
 	Author  string
 	Repo    string
 	License string
-	Kind    string // 设计参照 / 功能参照 / 机制参照
+	Kind    string // 规则底座 / 设计参照 / 功能参照 / 机制参照
 	Note    string
 }
 
 var credits = []credit{
+	{
+		Name:    "OWASP CRS (Core Rule Set) 4.32.0",
+		Author:  "OWASP Foundation / CRS project",
+		Repo:    "https://github.com/coreruleset/coreruleset",
+		License: "Apache-2.0",
+		Kind:    "规则底座",
+		Note:    "检测规则集底座：基于 OWASP CRS 4.32.0（2026-12-22 发布）筛选转换的高置信子集，筛选/转换已标注修改；不是完整的 CRS。",
+	},
 	{
 		Name:    "ALTCHA",
 		Author:  "altcha-org (BAU Software s.r.o.)",
@@ -500,8 +508,8 @@ var creditsTemplate = template.Must(template.New("credits").Parse(
 	pageHead + `
 {{define "title"}}开源致谢{{end}}
 <h1>开源致谢</h1>
-<p class="sub">YingShield 参照了以下开源项目，在此致谢。
-瀛盾的人机验证为原创实现；设计/功能/机制参照均为学习思路后自行实现，未整合其代码。</p>
+<p class="sub">YingShield 使用与参照了以下开源项目，在此致谢。
+检测规则集以 OWASP CRS 为底座筛选转换；瀛盾的人机验证为原创实现，设计/功能/机制参照均为学习思路后自行实现，未整合其代码。</p>
 <nav><a href="/">概览</a><a href="/credits">开源致谢</a><a href="/api/stats">API</a></nav>
 
 <table>

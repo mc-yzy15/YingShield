@@ -4,13 +4,38 @@
 被瀛盾参照。我们把作者和仓库挂出来，是因为参照了人家的成果，
 就该让人家被看见。
 
-瀛盾的人机验证是**原创实现**：不整合、不 vendor 以下任何项目
-的代码，ALTCHA、Cap、Anubis 都只是设计参照。
+瀛盾的人机验证是**原创实现**：不整合、不 vendor ALTCHA、Cap、
+Anubis 的代码，它们只是设计参照。检测规则集则以 OWASP CRS
+为底座导入/转换，社区版默认是筛选过的高置信子集。
 
-YingShield's human verification is an **original implementation**.
-The projects below are design references only — none of their code
-is integrated or vendored. We credit their authors and
-repositories here, and in the product panel's credits page.
+YingShield's human verification is an **original implementation**;
+ALTCHA, Cap and Anubis are design references only — none of their
+code is integrated or vendored. The detection ruleset is based on
+OWASP CRS, imported/converted as described below. We credit all
+authors and repositories here, and in the product panel's credits
+page.
+
+## 规则集底座 / Ruleset base
+
+### OWASP CRS（Core Rule Set）
+
+- 作者 / 组织：OWASP Foundation / CRS project
+  （Copyright (c) 2006-2020 Trustwave and contributors;
+  Copyright (c) 2021-2026 CRS project）
+- 仓库：https://github.com/coreruleset/coreruleset
+- 官网：https://coreruleset.org
+- 版本：4.32.0（2026-12-22 发布）
+- 许可证：Apache-2.0
+- 使用方式：瀛盾检测规则集的底座，规则由 OWASP CRS 4.32.0
+  导入/转换为瀛盾的规则格式，筛选/转换已标注为相对上游的
+  修改。社区版默认规则集是筛选过的高置信子集，目标是任何
+  网站默认装上就能被保护、不被打挂；它不是完整的 CRS。
+- 致谢义务（Apache-2.0）：保留 CRS 版权与归属声明；分发
+  含 CRS 派生规则的产物时附 Apache License 2.0 全文；复现
+  上游随附的 NOTICE 内容；转换/筛选过的规则标注已修改；
+  不得用 OWASP/CRS 商标为瀛盾背书。当前内置规则集基于
+  CRS 4.32.0（2026-12-22 发布）；每次更新内置规则集时，
+  须在此与发布说明中重新记录所导入的 CRS 确切版本。
 
 ## 设计参照 / Design reference
 

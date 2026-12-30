@@ -115,6 +115,9 @@ type event struct {
 	cat       category
 	sensitive bool // strong probe target (secret/backup/admin tooling)
 	static    bool // static asset, excluded from enumeration/velocity
+	login     bool // POST login attempt (credential-stuffing shape)
+	credHash  uint64
+	keyHash   uint64
 }
 
 // slowEvent is one sensitive probe remembered over LongWindow.
@@ -166,10 +169,15 @@ func (m *Module) Inspect(_ context.Context, rc *core.RequestContext) core.Decisi
 	}
 	now := m.now()
 	ev, curPath := classify(rc, now)
+	args := argValues(rc)
+	ev.login = isLoginPost(rc, ev, args)
+	ev.credHash = credentialHash(args)
+	ev.keyHash = apiKeyHash(rc, args)
 
 	var signals []signal
 	signals = append(signals, userAgentSignals(rc)...)
 	signals = append(signals, headerSignals(rc)...)
+	signals = append(signals, bodySignals(rc, args)...)
 
 	// Only track syntactically valid IPs. A garbage/oversized
 	// ClientIP (e.g. a spoofed forwarding header upstream) must not
@@ -398,6 +406,47 @@ func (m *Module) scorePattern(events []event, slow []slowEvent, curPath string, 
 		case n >= 4:
 			signals = append(signals, signal{"slow-sensitive-enumeration", 20,
 				fmt.Sprintf("slow-probed %d distinct sensitive paths in %s", n, m.cfg.LongWindow)})
+		}
+	}
+
+	// Credential stuffing shape: many login POSTs, especially with
+	// many distinct usernames, from one IP in the window. A human
+	// mistyping a password is a handful of attempts, one username.
+	{
+		logins := 0
+		creds := make(map[uint64]struct{})
+		keys := make(map[uint64]struct{})
+		for _, e := range events {
+			if e.login {
+				logins++
+				if e.credHash != 0 {
+					creds[e.credHash] = struct{}{}
+				}
+			}
+			if e.keyHash != 0 {
+				keys[e.keyHash] = struct{}{}
+			}
+		}
+		switch {
+		case logins >= 20 || len(creds) >= 15:
+			signals = append(signals, signal{"credential-stuffing", 45,
+				fmt.Sprintf("%d login POSTs with %d distinct usernames in %s", logins, len(creds), m.cfg.Window)})
+		case logins >= 10 || len(creds) >= 8:
+			signals = append(signals, signal{"credential-stuffing", 30,
+				fmt.Sprintf("%d login POSTs with %d distinct usernames in %s", logins, len(creds), m.cfg.Window)})
+		case logins >= 6 && len(creds) >= 4:
+			signals = append(signals, signal{"credential-stuffing", 15,
+				fmt.Sprintf("%d login POSTs with %d distinct usernames in %s", logins, len(creds), m.cfg.Window)})
+		}
+		// API key probing: rotating many distinct keys from one IP.
+		// Legit clients present one key, rotation is a few.
+		switch {
+		case len(keys) >= 10:
+			signals = append(signals, signal{"api-key-probing", 45,
+				fmt.Sprintf("%d distinct API keys presented in %s", len(keys), m.cfg.Window)})
+		case len(keys) >= 5:
+			signals = append(signals, signal{"api-key-probing", 30,
+				fmt.Sprintf("%d distinct API keys presented in %s", len(keys), m.cfg.Window)})
 		}
 	}
 

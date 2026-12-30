@@ -152,6 +152,14 @@ type RequestContext struct {
 	Query     string
 	UserAgent string
 	Headers   http.Header
+	// Body holds up to the inspection limit of the request body
+	// (proxy-populated, restored for upstream). Empty for GET/no body.
+	Body []byte
+	// BodyTruncated is true when the body exceeded the inspection
+	// limit; modules must not assume Body is complete.
+	BodyTruncated bool
+	// ContentType is the request Content-Type header value.
+	ContentType string
 	// Verified is true when the client holds a valid challenge cookie.
 	Verified bool
 	// Decisions accumulated by earlier modules in the pipeline.

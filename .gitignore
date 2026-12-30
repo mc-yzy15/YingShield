@@ -32,3 +32,6 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Fetched upstream trees (tools/crs-fetch); derived subset is committed
+third_party/
