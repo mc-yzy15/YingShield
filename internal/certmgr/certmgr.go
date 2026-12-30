@@ -53,6 +53,7 @@ import (
 	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/mc-yzy15/YingShield/internal/config"
+	"github.com/mc-yzy15/YingShield/internal/tlspolicy"
 )
 
 // ErrHostNotAllowed reports an obtain/renew request for a hostname
@@ -266,13 +267,25 @@ func (m *Manager) HTTPHandler(next http.Handler) http.Handler {
 
 // TLSConfig is the HTTPS listener configuration: SNI-selected
 // ACME certificates (issuing on first use for allowlisted hosts),
-// TLS 1.2 floor, ALPN for HTTP/2 and the tls-alpn-01 challenge.
+// TLS 1.3 only with post-quantum hybrid key exchange preferred
+// (X25519MLKEM768 first, classical groups as compatibility
+// fallback — see internal/tlspolicy), ALPN for HTTP/2 and the
+// tls-alpn-01 challenge.
+//
+// tls-alpn-01 note: the challenge is negotiated purely via the
+// "acme-tls/1" ALPN protocol and the challenge certificate
+// autocert returns from GetCertificate; it is not tied to a TLS
+// version, so the TLS 1.3 floor does not remove the challenge —
+// the CA validator simply negotiates acme-tls/1 over TLS 1.3
+// (Let's Encrypt's validator speaks TLS 1.3). If a future CA
+// validator could not do TLS 1.3, HTTP-01 (HTTPHandler) remains
+// available and unaffected; do not lower MinVersion to
+// accommodate a validator.
 func (m *Manager) TLSConfig() *tls.Config {
-	return &tls.Config{
+	return tlspolicy.DefaultPolicy().ServerTLSConfig(&tls.Config{
 		GetCertificate: m.inner.GetCertificate,
-		MinVersion:     tls.VersionTLS12,
 		NextProtos:     []string{"h2", "http/1.1", "acme-tls/1"},
-	}
+	})
 }
 
 // Obtain issues or renews the certificate for host synchronously.

@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -277,5 +278,43 @@ func TestObtainAsyncRejectsForeignAndDuplicate(t *testing.T) {
 			t.Fatal("state never became valid")
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestTLSConfigPQAndTLS13 pins the listener transport floor:
+// TLS 1.3 only (previously TLS 1.2 — raised deliberately, there
+// is no downgrade path), X25519MLKEM768 post-quantum hybrid
+// preferred with the classical compatibility order behind it,
+// and ALPN keeping h2/http1.1 plus acme-tls/1 for tls-alpn-01.
+func TestTLSConfigPQAndTLS13(t *testing.T) {
+	m := newTestManager(t, "www.example.com")
+	cfg := m.TLSConfig()
+	if cfg.GetCertificate == nil {
+		t.Fatal("GetCertificate is nil, want autocert SNI issuance")
+	}
+	if cfg.MinVersion != tls.VersionTLS13 {
+		t.Fatalf("MinVersion = %x, want TLS 1.3 (%x)", cfg.MinVersion, tls.VersionTLS13)
+	}
+	wantCurves := []tls.CurveID{
+		tls.X25519MLKEM768, tls.X25519, tls.SecP256r1MLKEM768,
+		tls.CurveP256, tls.CurveP384,
+	}
+	if len(cfg.CurvePreferences) != len(wantCurves) {
+		t.Fatalf("CurvePreferences = %v, want %v", cfg.CurvePreferences, wantCurves)
+	}
+	for i, want := range wantCurves {
+		if cfg.CurvePreferences[i] != want {
+			t.Fatalf("CurvePreferences[%d] = %v, want %v (full: %v)",
+				i, cfg.CurvePreferences[i], want, cfg.CurvePreferences)
+		}
+	}
+	wantProtos := []string{"h2", "http/1.1", "acme-tls/1"}
+	if len(cfg.NextProtos) != len(wantProtos) {
+		t.Fatalf("NextProtos = %v, want %v", cfg.NextProtos, wantProtos)
+	}
+	for i, want := range wantProtos {
+		if cfg.NextProtos[i] != want {
+			t.Fatalf("NextProtos[%d] = %q, want %q", i, cfg.NextProtos[i], want)
+		}
 	}
 }
