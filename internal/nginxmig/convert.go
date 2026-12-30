@@ -129,6 +129,7 @@ func (p *parser) convert(stmts []stmt) *Report {
 	}
 
 	details, zones := e.applyQuota(models)
+	p.checkCertificates(details)
 	return &Report{
 		SourceFiles: p.sourceFiles,
 		Zones:       zones,
@@ -401,7 +402,7 @@ func (e *env) convertServer(s stmt, defaults core.SiteOptions, defaultCert, defa
 			if m.opts.Proxy == nil {
 				m.opts.Proxy = &core.ProxyOptions{}
 			}
-			m.opts.Proxy.Protocol = true
+			m.opts.Proxy.Protocol = boolPtr(true)
 		}
 	}
 	if ssl && m.cert == "" {

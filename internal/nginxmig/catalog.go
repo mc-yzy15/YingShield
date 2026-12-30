@@ -203,7 +203,7 @@ func buildCatalog() map[string]catalogEntry {
 	reg("upstream", ClassWorkaround, "DNS-resolved upstream members are not auto-migrated; list servers explicitly", "resolve")
 
 	// ---- ssl module --------------------------------------------------
-	reg("ssl", ClassMapped, "certificate path recorded (file not read by the migrator)", "ssl_certificate")
+	reg("ssl", ClassMapped, "certificate file read (never the key) and validated per hostname; self-signed/expired/hostname-mismatched certificates are marked rejected for enablement in the report", "ssl_certificate")
 	reg("ssl", ClassMapped, "private key path recorded; the key file is never opened", "ssl_certificate_key")
 	reg("ssl", ClassMapped, "TLS protocol list recorded; weak protocols flagged", "ssl_protocols")
 	reg("ssl", ClassEquivalent, "legacy ssl on/off folded into the listen ssl flag", "ssl")

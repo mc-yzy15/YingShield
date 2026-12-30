@@ -172,10 +172,10 @@ func (e *env) applyProxyOption(t *target, s stmt, ctx string) bool {
 		return mapped("proxy busy buffers size " + arg(0))
 	case "proxy_cache":
 		if arg(0) == "off" {
-			t.proxy().Cache = false
+			t.proxy().Cache = boolPtr(false)
 			return mapped("proxy cache off")
 		}
-		t.proxy().Cache = true
+		t.proxy().Cache = boolPtr(true)
 		return mapped("proxy cache zone " + arg(0) + " (entries held in memory)")
 	case "proxy_cache_path":
 		px := t.proxy()
@@ -208,13 +208,13 @@ func (e *env) applyProxyOption(t *target, s stmt, ctx string) bool {
 		t.proxy().CacheMinUses, _ = strconv.Atoi(arg(0))
 		return mapped("proxy cache min uses " + arg(0))
 	case "proxy_cache_revalidate":
-		return onOff(func(v bool) { t.proxy().CacheRevalidate = v })
+		return onOff(func(v bool) { t.proxy().CacheRevalidate = boolPtr(v) })
 	case "proxy_cache_background_update":
-		return onOff(func(v bool) { t.proxy().CacheBackgroundUpdate = v })
+		return onOff(func(v bool) { t.proxy().CacheBackgroundUpdate = boolPtr(v) })
 	case "proxy_cache_convert_head":
 		return onOff(func(v bool) { t.proxy().CacheConvertHead = boolPtr(v) })
 	case "proxy_cache_lock":
-		return onOff(func(v bool) { t.proxy().CacheLock = v })
+		return onOff(func(v bool) { t.proxy().CacheLock = boolPtr(v) })
 	case "proxy_cache_use_stale":
 		t.proxy().CacheUseStale = append([]string(nil), args...)
 		return mapped("proxy cache use stale " + strings.Join(args, " "))
@@ -242,7 +242,7 @@ func (e *env) applyProxyOption(t *target, s stmt, ctx string) bool {
 		t.proxy().IgnoreHeaders = append(t.proxy().IgnoreHeaders, args...)
 		return mapped("ignore upstream headers " + strings.Join(args, " "))
 	case "proxy_intercept_errors":
-		return onOff(func(v bool) { t.proxy().InterceptErrors = v })
+		return onOff(func(v bool) { t.proxy().InterceptErrors = boolPtr(v) })
 	case "proxy_redirect":
 		t.resetOnce("proxy_redirect", func() { t.proxy().Redirects = nil })
 		if arg(0) == "off" {
@@ -292,7 +292,7 @@ func (e *env) applyProxyOption(t *target, s stmt, ctx string) bool {
 		}
 		return mapped(note)
 	case "proxy_ignore_client_abort":
-		return onOff(func(v bool) { t.proxy().IgnoreClientAbort = v })
+		return onOff(func(v bool) { t.proxy().IgnoreClientAbort = boolPtr(v) })
 	case "proxy_next_upstream":
 		t.proxy().NextUpstream = append([]string(nil), args...)
 		return mapped("proxy next upstream on " + strings.Join(args, " "))

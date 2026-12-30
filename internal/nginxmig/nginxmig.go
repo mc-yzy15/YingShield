@@ -8,9 +8,22 @@
 // configuration, never reads private-key material (ssl_certificate_key
 // paths are recorded, not opened), and bounds its input (include
 // depth, file count, file and total size, statement count) so a
-// hostile or accidental config cannot exhaust memory. Include paths
-// are followed exactly as nginx would follow them, so callers should
-// only point it at configurations they already trust nginx to read.
+// hostile or accidental config cannot exhaust memory.
+//
+// Include confinement: Parse and ParseFile confine include (and
+// ssl_certificate) reads to the import root — the entry file's
+// directory, or Parse's baseDir — by default, which is the mode
+// panel/upload import of untrusted trees must use. Absolute paths,
+// ".." segments and symlinks that escape the root are refused and
+// reported, never followed. A trusted local CLI migration may opt
+// out with ParseFileWithOptions/ParseWithOptions and
+// ParseOptions{ConfineToRoot: false}; includes that then cross the
+// root are still annotated as cross-root in the report.
+//
+// The certificate named by ssl_certificate (never the key) is read
+// and validated per hostname with internal/tlspolicy; a self-signed,
+// expired, hostname-mismatched or otherwise untrusted certificate
+// is marked rejected-for-enable in the report with the reason.
 //
 // Every directive encountered is classified into one of four classes
 // (see catalog.go for the full core/http module matrix):
@@ -30,9 +43,11 @@
 package nginxmig
 
 import (
+	"crypto/x509"
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/mc-yzy15/YingShield/internal/core"
 )
@@ -47,6 +62,7 @@ const (
 	maxStatements   = 200_000
 	maxBlockDepth   = 32
 	maxTokenBytes   = 64 << 10
+	maxCertBytes    = 1 << 20 // ssl_certificate PEM chain
 )
 
 // Community Edition quotas, mirroring internal/config. They are
@@ -97,6 +113,70 @@ type DirectiveSupport struct {
 	Occurrences int `json:"occurrences"`
 }
 
+// ParseOptions controls include confinement and certificate
+// validation. The zero value is the trusted-local (CLI) mode:
+// includes may cross the import root (annotated in the report) and
+// self-signed certificates are rejected. Panel/upload import of an
+// untrusted tree must set ConfineToRoot — or simply use Parse /
+// ParseFile, which default to confined. Never pass a zero
+// ParseOptions for untrusted input.
+type ParseOptions struct {
+	// ConfineToRoot restricts every file the parser opens through
+	// the configuration — include targets and the ssl_certificate
+	// file — to the import root (Root, else the entry file's
+	// directory / Parse's baseDir). Absolute paths, ".." segments
+	// and symlinks escaping the root are refused and reported;
+	// the files are not read. Reads go through os.OpenRoot, so a
+	// symlink swapped in after the check still cannot escape.
+	ConfineToRoot bool
+
+	// Root overrides the import root confinement and cross-root
+	// annotation are measured against, e.g. the directory an
+	// uploaded archive was extracted to when the entry config sits
+	// in a subdirectory of it. "" means the entry file's directory
+	// (ParseFile) or baseDir (Parse). Relative certificate paths
+	// also resolve against Root first. In confined mode the entry
+	// file itself must lie inside Root.
+	Root string
+
+	// AllowSelfSigned is passed to tlspolicy: it waives the
+	// chain-of-trust check for a self-signed leaf certificate
+	// during ssl_certificate validation. Default false; expiry
+	// and hostname matching are enforced either way.
+	AllowSelfSigned bool
+
+	// CertRoots is the trust-anchor pool for ssl_certificate
+	// chain validation (a private CA). Nil means the system
+	// roots. Prefer this over AllowSelfSigned for private CAs.
+	CertRoots *x509.CertPool
+}
+
+// CertCheck is the ssl_certificate validation verdict for one
+// hostname. Rejected means the imported certificate must not be
+// enabled for this site (self-signed, expired, hostname mismatch,
+// untrusted chain, unreadable, or outside the import root in
+// confined mode); Reason says why. The site itself is not rejected
+// for this — it can still be imported and issued a certificate via
+// ACME, or the operator can supply a valid certificate.
+type CertCheck struct {
+	// Checked is true when the certificate file was read and
+	// validated. It is false when validation could not run at
+	// all (missing/unreadable file, variable path, confinement
+	// refusal, no hostname to check against).
+	Checked bool `json:"checked"`
+	// Valid is true only when Checked and validation passed.
+	Valid bool `json:"valid,omitempty"`
+	// Rejected marks the certificate refused for enablement.
+	Rejected bool   `json:"rejected,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+	// Leaf facts, present when the certificate file parsed.
+	Subject    string     `json:"subject,omitempty"`
+	Issuer     string     `json:"issuer,omitempty"`
+	DNSNames   []string   `json:"dns_names,omitempty"`
+	NotAfter   *time.Time `json:"not_after,omitempty"`
+	SelfSigned bool       `json:"self_signed,omitempty"`
+}
+
 // Listen is one parsed listen directive.
 type Listen struct {
 	Addr          string `json:"addr,omitempty"` // bind address, "" = wildcard
@@ -121,14 +201,17 @@ type SiteDetail struct {
 	SSL           bool     `json:"ssl,omitempty"`
 	// CertFile/KeyFile are paths recorded from ssl_certificate /
 	// ssl_certificate_key. The key file is never opened.
-	CertFile     string   `json:"cert_file,omitempty"`
-	KeyFile      string   `json:"key_file,omitempty"`
-	SSLProtocols []string `json:"ssl_protocols,omitempty"`
-	WebSocket    bool     `json:"websocket,omitempty"`
-	AccessLog    string   `json:"access_log,omitempty"`
-	ErrorLog     string   `json:"error_log,omitempty"`
-	SourceFile   string   `json:"source_file"`
-	SourceLine   int      `json:"source_line"`
+	CertFile string `json:"cert_file,omitempty"`
+	KeyFile  string `json:"key_file,omitempty"`
+	// CertCheck is the validation verdict for CertFile against
+	// this hostname; nil when no ssl_certificate was set.
+	CertCheck    *CertCheck `json:"cert_check,omitempty"`
+	SSLProtocols []string   `json:"ssl_protocols,omitempty"`
+	WebSocket    bool       `json:"websocket,omitempty"`
+	AccessLog    string     `json:"access_log,omitempty"`
+	ErrorLog     string     `json:"error_log,omitempty"`
+	SourceFile   string     `json:"source_file"`
+	SourceLine   int        `json:"source_line"`
 	// Rejected marks sites kept out of Report.Zones (quota,
 	// wildcard, duplicate, nameless, ...). RejectReason says why;
 	// Site still carries the mapped configuration so a commercial
@@ -165,12 +248,38 @@ type Report struct {
 // include directives (globs and paths relative to the including file,
 // falling back to the entry file's directory, as nginx resolves
 // relative to its prefix). It only reads; nothing is modified.
+//
+// Default behaviour: includes and the ssl_certificate file are
+// confined to the entry file's directory (the import root) — the
+// safe default for panel/upload import. A trusted local migration
+// whose tree legitimately includes files elsewhere (e.g. a BaoTa
+// vhost directory outside the nginx conf dir) must use
+// ParseFileWithOptions with ConfineToRoot false; cross-root includes
+// are then followed but annotated in the report.
 func ParseFile(path string) (*Report, error) {
+	return ParseFileWithOptions(path, ParseOptions{ConfineToRoot: true})
+}
+
+// ParseFileWithOptions is ParseFile with explicit ParseOptions. A
+// zero ParseOptions is the trusted-local CLI mode (no confinement);
+// do not use it for untrusted/uploaded configurations.
+func ParseFileWithOptions(path string, opts ParseOptions) (*Report, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return nil, fmt.Errorf("nginxmig: %w", err)
 	}
-	p := newParser(filepath.Dir(abs))
+	root := opts.Root
+	if root == "" {
+		root = filepath.Dir(abs)
+	}
+	p, err := newParser(filepath.Dir(abs), root, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer p.close()
+	if opts.ConfineToRoot && !p.withinRoot(abs) {
+		return nil, fmt.Errorf("nginxmig: entry file %s is outside import root %s; refusing to read it in confined mode", abs, p.root)
+	}
 	stmts, err := p.loadFile(abs, 0)
 	if err != nil {
 		return nil, err
@@ -181,7 +290,18 @@ func ParseFile(path string) (*Report, error) {
 // Parse parses nginx configuration text held in memory. Relative
 // include paths resolve against baseDir ("" means the process working
 // directory). The entry text is labelled "<input>" in notes.
+//
+// Default behaviour: confined to baseDir, exactly like ParseFile —
+// the safe default for panel/upload import. Use ParseWithOptions
+// with ConfineToRoot false only for trusted local input.
 func Parse(data []byte, baseDir string) (*Report, error) {
+	return ParseWithOptions(data, baseDir, ParseOptions{ConfineToRoot: true})
+}
+
+// ParseWithOptions is Parse with explicit ParseOptions. A zero
+// ParseOptions is the trusted-local CLI mode (no confinement); do
+// not use it for untrusted/uploaded configurations.
+func ParseWithOptions(data []byte, baseDir string, opts ParseOptions) (*Report, error) {
 	if len(data) > maxFileBytes {
 		return nil, fmt.Errorf("nginxmig: input is %d bytes, limit is %d", len(data), maxFileBytes)
 	}
@@ -192,7 +312,15 @@ func Parse(data []byte, baseDir string) (*Report, error) {
 	if err != nil {
 		return nil, fmt.Errorf("nginxmig: %w", err)
 	}
-	p := newParser(abs)
+	root := opts.Root
+	if root == "" {
+		root = abs
+	}
+	p, err := newParser(abs, root, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer p.close()
 	p.sourceFiles = append(p.sourceFiles, "<input>")
 	p.totalBytes += len(data)
 	stmts, err := p.parseText(data, "<input>", abs, 0, nil)
@@ -205,11 +333,17 @@ func Parse(data []byte, baseDir string) (*Report, error) {
 // readBounded reads at most limit+1 bytes and errors past the limit,
 // so a huge file is rejected without being loaded whole.
 func readBounded(path string, limit int64) ([]byte, error) {
-	f, err := os.Open(path) //nolint:gosec // operator-supplied nginx config path; read-only by design
+	f, err := os.Open(path) //nolint:gosec // path vetted by confinement check or trusted-local mode; read-only by design
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	return readBoundedFile(f, path, limit)
+}
+
+// readBoundedFile is readBounded over an already-open file (used for
+// os.Root-confined reads).
+func readBoundedFile(f *os.File, path string, limit int64) ([]byte, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return nil, err

@@ -181,7 +181,7 @@ func (e *env) applyDirective(t *target, s stmt, ctx string) {
 		return
 	case "autoindex_localtime":
 		if v, ok := parseOnOff(arg(0)); ok {
-			o.AutoIndexLocalTime = v
+			o.AutoIndexLocalTime = boolPtr(v)
 		}
 		mapped("autoindex localtime " + arg(0))
 		return
@@ -310,7 +310,7 @@ func (e *env) applyDirective(t *target, s stmt, ctx string) {
 			return
 		}
 		*t.cert = arg(0)
-		mapped("certificate path recorded: " + arg(0))
+		mapped("certificate path recorded: " + arg(0) + "; validated per hostname in the report")
 		return
 	case "ssl_certificate_key":
 		if t.key == nil {
@@ -524,7 +524,7 @@ func (e *env) applyDirective(t *target, s stmt, ctx string) {
 		return
 	case "real_ip_recursive":
 		if v, ok := parseOnOff(arg(0)); ok {
-			o.RealIPRecursive = v
+			o.RealIPRecursive = boolPtr(v)
 		}
 		mapped("real IP recursive " + arg(0))
 		return

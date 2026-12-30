@@ -538,7 +538,7 @@ http {
 	if len(opts.AccessRules) != 2 || opts.AccessRules[1].Action != "deny" || opts.Satisfy != "any" {
 		t.Errorf("access rules = %+v satisfy=%q", opts.AccessRules, opts.Satisfy)
 	}
-	if opts.RealIPHeader != "X-Forwarded-For" || !opts.RealIPRecursive || len(opts.SetRealIPFrom) != 1 {
+	if opts.RealIPHeader != "X-Forwarded-For" || opts.RealIPRecursive == nil || !*opts.RealIPRecursive || len(opts.SetRealIPFrom) != 1 {
 		t.Errorf("realip = %+v", opts)
 	}
 	if opts.LogFormat != "$remote_addr - $request $status" {
@@ -551,7 +551,7 @@ http {
 	if loc.LimitConn == nil || loc.LimitConn.Max != 5 || loc.LimitConn.Key != "$binary_remote_addr" {
 		t.Errorf("limit_conn = %+v", loc.LimitConn)
 	}
-	if loc.Proxy == nil || !loc.Proxy.Cache || loc.Proxy.CacheValidSeconds != 600 ||
+	if loc.Proxy == nil || loc.Proxy.Cache == nil || !*loc.Proxy.Cache || loc.Proxy.CacheValidSeconds != 600 ||
 		len(loc.Proxy.Redirects) != 1 || len(loc.Proxy.CookiePath) != 1 ||
 		len(loc.Proxy.HideHeaders) != 1 {
 		t.Errorf("proxy options = %+v", loc.Proxy)
