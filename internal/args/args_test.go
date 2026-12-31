@@ -97,6 +97,27 @@ func TestJSONTopLevelArrayAndVendorType(t *testing.T) {
 	}
 }
 
+func TestJSONTrailingDataAttribution(t *testing.T) {
+	for _, tc := range []struct {
+		name, suffix string
+		errors       int
+	}{
+		{"second value", `{"id":2}`, 1},
+		{"garbage", " garbage", 1},
+		{"whitespace", " \t\r\n", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := Extract(rc("q=ok", "application/json", `{"id":1}`+tc.suffix))
+			if res.ParseErrors != tc.errors || res.ParseErrorsBySource[SourceJSON] != tc.errors || res.ParseErrorsBySource[SourceQuery] != 0 {
+				t.Fatalf("parse errors = %d, by source = %v; want %d JSON errors only", res.ParseErrors, res.ParseErrorsBySource, tc.errors)
+			}
+			if fields := res.BySource(SourceJSON); len(fields) != 1 || fields[0].Name != "id" || fields[0].Value != "1" {
+				t.Fatalf("expected first document to remain available for inspection, got %+v", fields)
+			}
+		})
+	}
+}
+
 func TestJSONMalformedPartial(t *testing.T) {
 	res := Extract(rc("", "application/json", `{"a":"1","b":`))
 	if res.Get("a") != "1" {

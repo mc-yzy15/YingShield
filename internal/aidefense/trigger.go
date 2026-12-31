@@ -144,23 +144,10 @@ const (
 	maxTriggerBodyBytes = 32 << 10
 )
 
-// Body media types whose fields internal/args decodes into separate
-// values. Any other type contributes the raw body as one value, as
-// shape analysis wants the payload text regardless of labels.
-func triggerBodyTyped(ct string) bool {
-	mediaType := strings.ToLower(strings.TrimSpace(strings.SplitN(ct, ";", 2)[0]))
-	switch mediaType {
-	case "application/x-www-form-urlencoded", "application/json",
-		"application/xml", "text/xml", "multipart/form-data":
-		return true
-	}
-	return strings.HasSuffix(mediaType, "+json") || strings.HasSuffix(mediaType, "+xml")
-}
-
 // paramValues is the trigger's view over internal/args: query
 // and body values (form, JSON, multipart, XML) in extraction
-// order, capped to maxTriggerValues. Bodies of an unrecognised
-// media type contribute the raw body as one value. Heavy
+// order, capped to maxTriggerValues. Multipart, XML and unrecognised
+// media types also contribute the raw body as one value. Heavy
 // percent-encoding is measured on the raw query/body and reported
 // as a marked pseudo-value, since decoding erases the evidence.
 func paramValues(rc *core.RequestContext) []string {
@@ -174,13 +161,20 @@ func paramValues(rc *core.RequestContext) []string {
 		}
 		out = append(out, v)
 	}
+	addArg := func(a args.Arg) {
+		if a.Bare {
+			add(a.Name)
+		} else {
+			add(a.Value)
+		}
+	}
 	boundedRC := *rc
 	if len(boundedRC.Body) > maxTriggerBodyBytes {
 		boundedRC.Body = boundedRC.Body[:maxTriggerBodyBytes]
 	}
 	res := args.ExtractWithLimits(&boundedRC, args.Limits{MaxArgs: 512, MaxValueBytes: maxTriggerValueLen})
 	for _, a := range res.BySource(args.SourceQuery) {
-		add(a.Value)
+		addArg(a)
 	}
 	if rc.Query != "" && countEncodedBytes(rc.Query) >= 6 {
 		add("\x00heavy-encoding\x00" + rc.Query)
@@ -188,18 +182,22 @@ func paramValues(rc *core.RequestContext) []string {
 	if len(rc.Body) == 0 {
 		return out
 	}
-	body := rc.Body
-	if len(body) > maxTriggerBodyBytes {
-		body = body[:maxTriggerBodyBytes]
+	body := string(boundedRC.Body)
+	ct, _, _ := strings.Cut(rc.ContentType, ";")
+	mediaType := strings.ToLower(strings.TrimSpace(ct))
+	formOrJSON := mediaType == "application/x-www-form-urlencoded" || mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")
+	multipartOrXML := mediaType == "multipart/form-data" || mediaType == "application/xml" || mediaType == "text/xml" || strings.HasSuffix(mediaType, "+xml")
+	if !formOrJSON {
+		// Keep the bounded raw body alongside decoded multipart/XML fields:
+		// the fields omit uploaded file contents and XML declarations.
+		add(body)
 	}
-	if triggerBodyTyped(rc.ContentType) {
+	if formOrJSON || multipartOrXML {
 		for _, a := range res.BodyArgs() {
-			add(a.Value)
+			addArg(a)
 		}
-	} else {
-		add(string(body))
 	}
-	if countEncodedBytes(string(body)) >= 6 {
+	if countEncodedBytes(body) >= 6 {
 		add("\x00heavy-encoding\x00")
 	}
 	return out
@@ -225,7 +223,7 @@ func isHexByte(c byte) bool {
 // alone is ordinary; " select " with spaces or a function shape
 // is one weak signal among the two required.
 var sqlKeywords = []string{
-	" select ", " union ", "sleep(", "benchmark(", "waitfor ",
+	" select ", " union ", "union select", "sleep(", "benchmark(", "waitfor ",
 	"information_schema", " xp_", "extractvalue(", "updatexml(",
 	"pg_sleep(", "load_file(", "into outfile",
 }

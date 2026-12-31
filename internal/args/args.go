@@ -71,6 +71,7 @@ type Arg struct {
 	Value    string
 	Source   Source
 	Filename string // multipart file parts only
+	Bare     bool   // query/form token with no '=' delimiter
 	// Truncated is true when this argument's name, value or
 	// filename was shortened to fit a cap (window truncation: the
 	// retained text is head+tail, not a prefix), or when it was
@@ -868,11 +869,12 @@ func (e *extractor) parsePairs(raw string, source Source) {
 		if pair == "" {
 			continue
 		}
-		name, value, _ := strings.Cut(pair, "=")
+		name, value, hasEquals := strings.Cut(pair, "=")
 		if !e.add(Arg{
 			Name:   e.unescape(name, source),
 			Value:  e.unescape(value, source),
 			Source: source,
+			Bare:   !hasEquals,
 		}) {
 			return
 		}
@@ -947,7 +949,8 @@ func mediaTypeOf(rc *core.RequestContext) (string, map[string]string) {
 func (e *extractor) extractJSON(body []byte) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
-	if !e.jsonValue(dec, "", 0, false) && !e.exhausted {
+	complete := e.jsonValue(dec, "", 0, false)
+	if !e.exhausted && (!complete || len(bytes.TrimLeft(body[dec.InputOffset():], " \t\r\n")) != 0) {
 		e.parseError(SourceJSON)
 	}
 }

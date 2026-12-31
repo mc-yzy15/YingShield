@@ -21,6 +21,51 @@ func jsonRC(query, body string) *core.RequestContext {
 	}
 }
 
+func TestValidateRejectsJSONTrailingData(t *testing.T) {
+	spec := EndpointSpec{Params: []ParamSpec{{Name: "id", Type: ParamInt, Required: true, Location: ParamBody}}}
+	for _, suffix := range []string{`{"id":2}`, " garbage"} {
+		t.Run(suffix, func(t *testing.T) {
+			v := ValidateParams(jsonRC("", `{"id":1}`+suffix), spec)
+			if v.RiskDelta != 25+missingParamRisk || len(v.Missing) != 1 || v.Missing[0] != "id" ||
+				!strings.Contains(strings.Join(v.Reasons, "; "), "malformed JSON body") {
+				t.Fatalf("trailing data should score 25 and leave id untrusted: %+v", v)
+			}
+		})
+	}
+}
+
+func TestValidateScoresMalformedXML(t *testing.T) {
+	spec := EndpointSpec{Params: []ParamSpec{{Name: "root.id", Type: ParamInt, Location: ParamBody}}}
+	rc := jsonRC("", `<root><id>42</id><broken`)
+	rc.ContentType = "application/xml"
+	if v := ValidateParams(rc, spec); v.RiskDelta != 15 ||
+		!strings.Contains(strings.Join(v.Reasons, "; "), "malformed XML body") {
+		t.Fatalf("malformed XML should score 15: %+v", v)
+	}
+}
+
+func TestValidateSniffedJSONUsesStrictKinds(t *testing.T) {
+	spec := EndpointSpec{Params: []ParamSpec{{Name: "id", Type: ParamInt, Required: true, Location: ParamBody}}}
+	for _, contentType := range []string{"application/json", "text/plain", ""} {
+		t.Run("content-type="+contentType, func(t *testing.T) {
+			for _, tc := range []struct {
+				body string
+				risk int
+			}{
+				{`{"id":"42"}`, invalidParamRisk},
+				{`{"id":42}`, 0},
+			} {
+				rc := jsonRC("", tc.body)
+				rc.ContentType = contentType
+				v := ValidateParams(rc, spec)
+				if v.RiskDelta != tc.risk || v.OK() != (tc.risk == 0) {
+					t.Errorf("body %s: validation = %+v, want risk %d", tc.body, v, tc.risk)
+				}
+			}
+		})
+	}
+}
+
 func TestValidateConforming(t *testing.T) {
 	v := ValidateParams(jsonRC("id=42&verbose=true", `{"name":"ada","score":1.5}`), userSpec)
 	if !v.OK() || v.RiskDelta != 0 {

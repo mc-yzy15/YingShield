@@ -3,6 +3,7 @@ package detect
 import (
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/mc-yzy15/YingShield/internal/args"
@@ -22,20 +23,42 @@ const maxBodyScan = 64 << 10
 // name. Extraction, decoding and caps live in args; detect only
 // applies its own retention shape (128 names, 8 values each, 2048
 // byte values) so the behaviour scan stays bounded.
-func argValues(rc *core.RequestContext) map[string][]string {
+func argValues(rc *core.RequestContext, credentialAliases bool) map[string][]string {
 	out := make(map[string][]string)
 	boundedRC := *rc
 	if len(boundedRC.Body) > maxBodyScan {
 		boundedRC.Body = boundedRC.Body[:maxBodyScan]
 	}
 	res := args.ExtractWithLimits(&boundedRC, args.Limits{MaxArgs: 256, MaxValueBytes: 2048})
-	for _, a := range res.ParameterArgs() {
+	params := res.ParameterArgs()
+	for _, a := range params {
 		if len(out) >= 128 {
 			break
 		}
 		name := strings.ToLower(a.Name)
 		if len(out[name]) < 8 {
 			out[name] = append(out[name], truncate(a.Value, 2048))
+		}
+	}
+	if !credentialAliases {
+		return out
+	}
+	for _, a := range params {
+		if len(out) >= 128 {
+			break
+		}
+		if a.Source != args.SourceJSON {
+			continue
+		}
+		name := strings.ToLower(a.Name)
+		pos := strings.LastIndexByte(name, '.')
+		if pos < 0 {
+			continue
+		}
+		leaf := name[pos+1:]
+		if values := out[name]; len(values) > 0 && len(out[leaf]) == 0 &&
+			(slices.Contains(usernameFields, leaf) || slices.Contains(passwordFields, leaf)) {
+			out[leaf] = values[:1]
 		}
 	}
 	return out

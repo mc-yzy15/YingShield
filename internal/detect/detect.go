@@ -169,7 +169,7 @@ func (m *Module) Inspect(_ context.Context, rc *core.RequestContext) core.Decisi
 	}
 	now := m.now()
 	ev, curPath := classify(rc, now)
-	args := argValues(rc)
+	args := argValues(rc, true)
 	ev.login = isLoginPost(rc, ev, args)
 	ev.credHash = credentialHash(args)
 	ev.keyHash = apiKeyHash(rc, args)

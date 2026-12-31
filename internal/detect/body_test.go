@@ -81,3 +81,32 @@ func TestAPIKeyProbing(t *testing.T) {
 		t.Fatalf("legit key scored: %+v", d)
 	}
 }
+
+func TestNestedJSONCredentialStuffingMatchesFlat(t *testing.T) {
+	stuffingDecision := func(body string) core.Decision {
+		module := New()
+		var decision core.Decision
+		for attempt := 0; attempt < 12; attempt++ {
+			decision = module.Inspect(context.Background(), post("203.0.113.12", "/submit",
+				"application/json", fmt.Sprintf(body, attempt)))
+		}
+		return decision
+	}
+	flat := `{"username":"user%d","password":"guess"}`
+	want := stuffingDecision(flat)
+	if want.RuleID != "credential-stuffing" || want.Score < 30 {
+		t.Fatalf("flat JSON did not produce a credential-stuffing signal: %+v", want)
+	}
+	for _, tc := range []struct{ name, body string }{
+		{"nested object", `{"user":` + flat + `}`},
+		{"top-level array", `[` + flat + `]`},
+		{"GraphQL variables", `{"query":"mutation Login","variables":` + flat + `}`},
+		{"nested array", `{"items":[null,null,` + flat + `]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := stuffingDecision(tc.body); got.Score != want.Score || got.RuleID != want.RuleID || got.Action != want.Action {
+				t.Fatalf("nested decision = %+v, want the same credential signal as flat JSON: %+v", got, want)
+			}
+		})
+	}
+}

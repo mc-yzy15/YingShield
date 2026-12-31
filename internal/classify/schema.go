@@ -349,6 +349,20 @@ func collectParams(rc *core.RequestContext, spec EndpointSpec) (query, body map[
 			dst[a.Name] = append(dst[a.Name], paramValue{text: a.Value, kind: "string"})
 		}
 	}
+	trimmed := bytes.TrimSpace(rc.Body)
+	fillJSON := func() {
+		if len(trimmed) == 0 || trimmed[0] != '{' || badSource(args.SourceJSON) {
+			risk += 25
+			reasons = append(reasons, "malformed JSON body")
+			return
+		}
+		// Duplicate JSON keys are kept as multiple occurrences
+		// so the scalar duplicate check fires: parsers disagree
+		// on which copy wins, which is the pollution risk.
+		for _, f := range res.JSONFields {
+			body[f.Name] = append(body[f.Name], paramValue{text: f.Text, kind: f.Kind, fromJSON: true})
+		}
+	}
 
 	if badSource(args.SourceQuery) {
 		risk += 20
@@ -368,18 +382,7 @@ func collectParams(rc *core.RequestContext, spec EndpointSpec) (query, body map[
 	case len(rc.Body) == 0:
 		// Nothing to parse; required body params will read missing.
 	case strings.Contains(ct, "application/json") || strings.Contains(ct, "+json"):
-		trimmed := bytes.TrimSpace(rc.Body)
-		if len(trimmed) == 0 || trimmed[0] != '{' || badSource(args.SourceJSON) {
-			risk += 25
-			reasons = append(reasons, "malformed JSON body")
-		} else {
-			// Duplicate JSON keys are kept as multiple occurrences
-			// so the scalar duplicate check fires: parsers disagree
-			// on which copy wins, which is the pollution risk.
-			for _, f := range res.JSONFields {
-				body[f.Name] = append(body[f.Name], paramValue{text: f.Text, kind: f.Kind, fromJSON: true})
-			}
-		}
+		fillJSON()
 	case strings.Contains(ct, "application/x-www-form-urlencoded"):
 		if badSource(args.SourceForm) {
 			risk += 20
@@ -393,11 +396,16 @@ func collectParams(rc *core.RequestContext, spec EndpointSpec) (query, body map[
 		}
 		fill(body, args.SourceMultipart)
 	case strings.Contains(ct, "xml"):
+		if badSource(args.SourceXML) && needsBody {
+			risk += 15
+			reasons = append(reasons, "malformed XML body")
+		}
 		fill(body, args.SourceXML)
+	case len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '['):
+		fillJSON()
 	default:
 		// Sniffed by args: use whatever shape it recognised, and
 		// score the body only when nothing was decodable.
-		fill(body, args.SourceJSON)
 		fill(body, args.SourceForm)
 		fill(body, args.SourceXML)
 		if needsBody && len(body) == 0 {

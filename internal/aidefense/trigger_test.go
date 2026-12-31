@@ -3,6 +3,7 @@ package aidefense
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -68,6 +69,68 @@ func TestShapeSignalsAttackFragments(t *testing.T) {
 		if sig := shapeSignals(pageRC(q)); sig == nil {
 			t.Errorf("%s: no shape signals, want trigger", q)
 		}
+	}
+}
+
+func TestShapeSignalsRawMultipartFileAndXMLDeclaration(t *testing.T) {
+	for _, tc := range []struct {
+		name, contentType, body string
+		want                    []string
+	}{
+		{
+			name:        "multipart file contents",
+			contentType: "multipart/form-data; boundary=test-boundary",
+			body: "--test-boundary\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"notes.txt\"\r\n" +
+				"Content-Type: text/plain\r\n\r\n<sample onclick=\"example\">\r\n--test-boundary--\r\n",
+			want: []string{"shape:angle_pair", "shape:event_handler"},
+		},
+		{
+			name:        "XML entity declaration",
+			contentType: "application/xml",
+			body:        `<!DOCTYPE root [<!ENTITY fixture 'sample=(text)'>]><root>ok</root>`,
+			want:        []string{"shape:quote_equals", "shape:quote_paren"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc := pageRC("")
+			rc.Method, rc.ContentType, rc.Body = "POST", tc.contentType, []byte(tc.body)
+			got := shapeSignals(rc)
+			for _, want := range tc.want {
+				if !slices.Contains(got, want) {
+					t.Errorf("shape signals = %v, missing %s", got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestShapeSignalsBareQueryAndFormTokens(t *testing.T) {
+	for _, tc := range []struct{ name, query, body string }{
+		{"query", "union+select", ""},
+		{"form", "", "union+select"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc := pageRC(tc.query)
+			if tc.body != "" {
+				rc.Method, rc.ContentType, rc.Body = "POST", "application/x-www-form-urlencoded", []byte(tc.body)
+			}
+			if got := paramValues(rc); !slices.Equal(got, []string{"union select"}) {
+				t.Fatalf("parameter haystack = %q, want decoded bare token", got)
+			}
+			if got := shapeSignals(rc); got != nil {
+				t.Fatalf("one weak shape should not trigger on its own: %v", got)
+			}
+			if rc.Query != "" {
+				rc.Query += "&"
+			}
+			rc.Query += "q=%3Csample%3E"
+			if got := shapeSignals(rc); !slices.Equal(got, []string{"shape:angle_pair", "shape:sql_keyword"}) {
+				t.Fatalf("shape signals = %v, want angle_pair and sql_keyword", got)
+			}
+		})
+	}
+	if got := paramValues(pageRC("union+select=")); len(got) != 0 {
+		t.Fatalf("explicitly empty parameter supplied a haystack value: %q", got)
 	}
 }
 
