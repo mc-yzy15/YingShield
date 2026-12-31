@@ -209,8 +209,13 @@ func TestRegistryAndChains(t *testing.T) {
 	if _, ok := Lookup("URLDECODE"); !ok {
 		t.Error("Lookup must be case-insensitive")
 	}
-	if len(Names()) != 23 {
-		t.Errorf("Names() = %v, want 23 transformations", Names())
+	if len(Names()) != 28 {
+		t.Errorf("Names() = %v, want 28 transformations", Names())
+	}
+	for _, name := range []string{"normalizepath", "removetag", "removetags", "trimleft", "trimright"} {
+		if _, ok := Lookup(name); !ok {
+			t.Errorf("Lookup(%q) must resolve", name)
+		}
 	}
 }
 

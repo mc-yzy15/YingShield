@@ -2,14 +2,13 @@ package classify
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"math"
-	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/mc-yzy15/YingShield/internal/args"
 	"github.com/mc-yzy15/YingShield/internal/core"
 )
 
@@ -184,11 +183,11 @@ type paramValue struct {
 }
 
 // ValidateParams checks rc's query and body parameters against spec.
-// Body parameters are read from a JSON object body or an
-// application/x-www-form-urlencoded body, per ContentType; multipart
-// bodies are not inspected by this subset and score a small
-// "uninspectable" contribution when the schema declares body
-// parameters. ValidateParams never mutates rc.
+// Extraction is delegated to internal/args, so JSON, urlencoded,
+// multipart and XML bodies all reach validation with the same
+// decoding and caps the rules engine uses. A body whose shape cannot
+// be decoded scores a small "uninspectable" contribution when the
+// schema declares body parameters. ValidateParams never mutates rc.
 func ValidateParams(rc *core.RequestContext, spec EndpointSpec) Validation {
 	var v Validation
 	if rc == nil {
@@ -335,25 +334,27 @@ func ValidateParams(rc *core.RequestContext, spec EndpointSpec) Validation {
 	return v
 }
 
-// collectParams parses query and body into occurrence maps.
+// collectParams is the schema view over internal/args: query, form,
+// JSON, multipart and XML parameters become occurrence maps, so every
+// body shape args can decode (not only form/JSON) reaches validation.
 func collectParams(rc *core.RequestContext, spec EndpointSpec) (query, body map[string][]paramValue, risk int, reasons []string) {
 	query = map[string][]paramValue{}
 	body = map[string][]paramValue{}
-
-	if rc.Query != "" {
-		values, err := url.ParseQuery(rc.Query)
-		if err != nil {
-			// ParseQuery still returns the pairs it could read;
-			// the malformed remainder is itself a signal.
-			risk += 20
-			reasons = append(reasons, "malformed query string")
-		}
-		for name, vs := range values {
-			for _, s := range vs {
-				query[name] = append(query[name], paramValue{text: s, kind: "string"})
-			}
+	res := args.Extract(rc)
+	badSource := func(src args.Source) bool {
+		return res.ParseErrorsBySource[src] > 0
+	}
+	fill := func(dst map[string][]paramValue, src args.Source) {
+		for _, a := range res.BySource(src) {
+			dst[a.Name] = append(dst[a.Name], paramValue{text: a.Value, kind: "string"})
 		}
 	}
+
+	if badSource(args.SourceQuery) {
+		risk += 20
+		reasons = append(reasons, "malformed query string")
+	}
+	fill(query, args.SourceQuery)
 
 	needsBody := false
 	for _, p := range spec.Params {
@@ -367,34 +368,39 @@ func collectParams(rc *core.RequestContext, spec EndpointSpec) (query, body map[
 	case len(rc.Body) == 0:
 		// Nothing to parse; required body params will read missing.
 	case strings.Contains(ct, "application/json") || strings.Contains(ct, "+json"):
-		parsed, err := parseJSONObject(rc.Body)
-		if err != nil {
+		trimmed := bytes.TrimSpace(rc.Body)
+		if len(trimmed) == 0 || trimmed[0] != '{' || badSource(args.SourceJSON) {
 			risk += 25
 			reasons = append(reasons, "malformed JSON body")
 		} else {
 			// Duplicate JSON keys are kept as multiple occurrences
 			// so the scalar duplicate check fires: parsers disagree
 			// on which copy wins, which is the pollution risk.
-			body = parsed
+			for _, f := range res.JSONFields {
+				body[f.Name] = append(body[f.Name], paramValue{text: f.Text, kind: f.Kind, fromJSON: true})
+			}
 		}
 	case strings.Contains(ct, "application/x-www-form-urlencoded"):
-		values, err := url.ParseQuery(string(rc.Body))
-		if err != nil {
+		if badSource(args.SourceForm) {
 			risk += 20
 			reasons = append(reasons, "malformed form body")
 		}
-		for name, vs := range values {
-			for _, s := range vs {
-				body[name] = append(body[name], paramValue{text: s, kind: "string"})
-			}
-		}
+		fill(body, args.SourceForm)
 	case strings.Contains(ct, "multipart/form-data"):
-		if needsBody {
+		if badSource(args.SourceMultipart) {
 			risk += 10
-			reasons = append(reasons, "multipart body not inspected by schema subset")
+			reasons = append(reasons, "malformed multipart body")
 		}
+		fill(body, args.SourceMultipart)
+	case strings.Contains(ct, "xml"):
+		fill(body, args.SourceXML)
 	default:
-		if needsBody {
+		// Sniffed by args: use whatever shape it recognised, and
+		// score the body only when nothing was decodable.
+		fill(body, args.SourceJSON)
+		fill(body, args.SourceForm)
+		fill(body, args.SourceXML)
+		if needsBody && len(body) == 0 {
 			risk += 15
 			reasons = append(reasons, "body present with unrecognised content type")
 		}
@@ -415,65 +421,6 @@ func collectParams(rc *core.RequestContext, spec EndpointSpec) (query, body map[
 		reasons = append(reasons, "excessive parameter count")
 	}
 	return query, body, risk, reasons
-}
-
-// parseJSONObject decodes a top-level JSON object, preserving
-// duplicate keys as multiple occurrences.
-func parseJSONObject(data []byte) (map[string][]paramValue, error) {
-	out := map[string][]paramValue{}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, err
-	}
-	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
-		return nil, fmt.Errorf("top-level JSON value is not an object")
-	}
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return nil, err
-		}
-		key, ok := keyTok.(string)
-		if !ok {
-			return nil, fmt.Errorf("non-string object key")
-		}
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err != nil {
-			return nil, err
-		}
-		out[key] = append(out[key], jsonParamValue(raw))
-	}
-	if _, err := dec.Token(); err != nil { // closing '}'
-		return nil, err
-	}
-	if dec.More() {
-		return nil, fmt.Errorf("trailing data after JSON object")
-	}
-	return out, nil
-}
-
-func jsonParamValue(raw json.RawMessage) paramValue {
-	s := strings.TrimSpace(string(raw))
-	switch {
-	case s == "null":
-		return paramValue{kind: "null", fromJSON: true}
-	case s == "true" || s == "false":
-		return paramValue{text: s, kind: "bool", fromJSON: true}
-	case strings.HasPrefix(s, "\""):
-		var str string
-		if err := json.Unmarshal(raw, &str); err == nil {
-			return paramValue{text: str, kind: "string", fromJSON: true}
-		}
-		return paramValue{text: s, kind: "string", fromJSON: true}
-	case strings.HasPrefix(s, "{"):
-		return paramValue{text: s, kind: "object", fromJSON: true}
-	case strings.HasPrefix(s, "["):
-		return paramValue{text: s, kind: "array", fromJSON: true}
-	default:
-		return paramValue{text: s, kind: "number", fromJSON: true}
-	}
 }
 
 // checkValue returns "" when val conforms to p, else a short reason.

@@ -15,6 +15,7 @@ import (
 
 	"github.com/mc-yzy15/YingShield/internal/crs"
 	"github.com/mc-yzy15/YingShield/internal/crsengine"
+	"github.com/mc-yzy15/YingShield/internal/transform"
 )
 
 // SeverityScore maps CRS severity to CRS anomaly points.
@@ -64,17 +65,15 @@ var engineVariables = map[string]bool{
 // transformAliases maps CRS transform spellings to engine spellings.
 var transformAliases = map[string]string{"removetags": "removetag"}
 
-var engineTransforms = map[string]bool{
-	"none": true, "lowercase": true, "uppercase": true,
-	"urldecode": true, "urldecodeuni": true, "removenulls": true,
-	"compresswhitespace": true, "removewhitespace": true,
-	"htmlentitydecode": true, "jsdecode": true, "cssdecode": true,
-	"trim": true, "trimleft": true, "trimright": true,
-	"normalizepath": true, "removetag": true, "length": true,
-	"utf8tounicode": true, "replacecomments": true, "removecomments": true,
-	"base64decode": true, "cmdline": true, "sha1": true, "md5": true,
-	"normalizepathwin": true, "normalisepathwin": true,
-	"removecommentschar": true, "escapeseqdecode": true,
+// isEngineTransform reports whether crsengine can execute a
+// transformation. The transform package is the single registry;
+// "none" is the engine's chain-reset marker and has no function.
+func isEngineTransform(name string) bool {
+	if name == "none" {
+		return true
+	}
+	_, ok := transform.Lookup(name)
+	return ok
 }
 
 // Options controls conversion. DataFiles resolves @pmFromFile names to
@@ -117,7 +116,7 @@ func Convert(r *crs.Rule, opts Options) (crsengine.Rule, string) {
 		if alias, ok := transformAliases[name]; ok {
 			name = alias
 		}
-		if !engineTransforms[name] {
+		if !isEngineTransform(name) {
 			return crsengine.Rule{}, "transformation t:" + t + " not supported by engine"
 		}
 		transforms = append(transforms, name)

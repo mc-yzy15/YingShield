@@ -45,10 +45,8 @@ func (h *Handler) healthTargets() []healthTarget {
 			if eff.pool == nil {
 				return
 			}
-			for _, tier := range [][]*poolServer{eff.pool.primaries, eff.pool.backups} {
-				for _, server := range tier {
-					targets = append(targets, healthTarget{host, location, eff.pool, server, eff.transport, check})
-				}
+			for _, server := range eff.pool.servers() {
+				targets = append(targets, healthTarget{host, location, eff.pool, server, eff.transport, check})
 			}
 		}
 		add("", site.eff, site.site.HealthCheck)
@@ -66,24 +64,9 @@ func (h *Handler) UpstreamHealth() []UpstreamHealth {
 	now := time.Now()
 	for _, target := range h.healthTargets() {
 		server := target.server
-		target.pool.mu.Lock()
-		active := "off"
-		if target.check != nil {
-			switch {
-			case server.probeDown:
-				active = "down"
-			case server.probeFailures != 0:
-				active = "failing"
-			case server.probePasses != 0:
-				active = "up"
-			default:
-				active = "pending"
-			}
-		}
-		passive := now.Before(server.downUntil)
+		active, passive, available := target.pool.serverHealth(server, target.check, now)
 		status = append(status, UpstreamHealth{target.host, target.location, server.target.Scheme + "://" + server.target.Host,
-			server.cfg.Backup, active, passive, !passive && !server.probeDown})
-		target.pool.mu.Unlock()
+			server.cfg.Backup, active, passive, available})
 	}
 	return status
 }
@@ -161,36 +144,6 @@ func (target healthTarget) probe(ctx context.Context) {
 		_ = response.Body.Close()
 	}
 	if ctx.Err() == nil {
-		target.record(success)
+		target.pool.probeRecord(target.server, success, target.check)
 	}
-}
-
-func (target healthTarget) record(success bool) {
-	target.pool.mu.Lock()
-	defer target.pool.mu.Unlock()
-	server := target.server
-	if success {
-		server.probeFailures = 0
-		threshold := max(1, target.check.SuccessThreshold)
-		server.probePasses = min(threshold, server.probePasses+1)
-		if server.probeDown && server.probePasses == threshold {
-			server.probeDown = false
-			server.recoveredAt = maxTime(server.downUntil, time.Now())
-		}
-		return
-	}
-	server.probePasses = 0
-	threshold := target.check.FailureThreshold
-	if threshold <= 0 {
-		threshold = 2
-	}
-	server.probeFailures = min(threshold, server.probeFailures+1)
-	server.probeDown = server.probeDown || server.probeFailures == threshold
-}
-
-func maxTime(first, second time.Time) time.Time {
-	if first.After(second) {
-		return first
-	}
-	return second
 }

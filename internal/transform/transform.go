@@ -100,6 +100,11 @@ var registry = map[string]Func{
 	"normalisepathwin":   NormalizePathWin,
 	"removecommentschar": RemoveCommentsChar,
 	"escapeseqdecode":    EscapeSeqDecode,
+	"trimleft":           TrimLeft,
+	"trimright":          TrimRight,
+	"normalizepath":      NormalizePath,
+	"removetag":          RemoveTag,
+	"removetags":         RemoveTag,
 }
 
 // Lookup returns the transformation for a SecLang name, with or

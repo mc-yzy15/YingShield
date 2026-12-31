@@ -224,9 +224,30 @@ type Result struct {
 	// retained set was already full of equally or more suspicious
 	// arguments — or a single argument exceeded the total budget.
 	DroppedSuspicious int
+	// JSONFields records the top-level entries of a JSON object
+	// body, in document order, with each entry's JSON kind. It is
+	// the schema view: consumers that validate declared parameters
+	// need the top-level container kind and raw scalar text, which
+	// the flattened Args cannot carry. Empty for non-JSON bodies.
+	JSONFields []JSONField
+	// ParseErrorsBySource attributes ParseErrors to the source whose
+	// parser failed (query, form, json, multipart, xml), so
+	// consumers can score "malformed JSON body" separately from
+	// "malformed query string".
+	ParseErrorsBySource map[Source]int
 	// ParseErrors counts body/query parse failures that were
 	// recovered from (partial extraction). Zero on clean input.
 	ParseErrors int
+}
+
+// JSONField is one top-level entry of a JSON object body. Kind is
+// one of "string", "number", "bool", "null", "object", "array".
+// Text is the scalar text for string/number/bool (and empty for
+// containers and null).
+type JSONField struct {
+	Name string
+	Kind string
+	Text string
 }
 
 const (
@@ -619,6 +640,16 @@ func (e *extractor) mark(reason TruncationReason) {
 	e.res.Reasons |= reason
 }
 
+// parseError records one recovered parse failure and the source it
+// came from.
+func (e *extractor) parseError(src Source) {
+	e.res.ParseErrors++
+	if e.res.ParseErrorsBySource == nil {
+		e.res.ParseErrorsBySource = map[Source]int{}
+	}
+	e.res.ParseErrorsBySource[src]++
+}
+
 // add examines one candidate argument. It reports whether the
 // parser may keep feeding candidates: false only when the scan
 // budget is exhausted. A candidate that does not fit the retention
@@ -839,8 +870,8 @@ func (e *extractor) parsePairs(raw string, source Source) {
 		}
 		name, value, _ := strings.Cut(pair, "=")
 		if !e.add(Arg{
-			Name:   e.unescape(name),
-			Value:  e.unescape(value),
+			Name:   e.unescape(name, source),
+			Value:  e.unescape(value, source),
 			Source: source,
 		}) {
 			return
@@ -848,13 +879,13 @@ func (e *extractor) parsePairs(raw string, source Source) {
 	}
 }
 
-func (e *extractor) unescape(s string) string {
+func (e *extractor) unescape(s string, src Source) string {
 	if !strings.ContainsAny(s, "%+") {
 		return s
 	}
 	decoded, err := url.QueryUnescape(s)
 	if err != nil {
-		e.res.ParseErrors++
+		e.parseError(src)
 		return s
 	}
 	return decoded
@@ -916,14 +947,24 @@ func mediaTypeOf(rc *core.RequestContext) (string, map[string]string) {
 func (e *extractor) extractJSON(body []byte) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
-	if !e.jsonValue(dec, "", 0) && !e.exhausted {
-		e.res.ParseErrors++
+	if !e.jsonValue(dec, "", 0, false) && !e.exhausted {
+		e.parseError(SourceJSON)
 	}
+}
+
+// jsonField records a top-level JSON object entry for the schema
+// view. Top-level status is tracked separately from the path because
+// valid JSON keys can themselves contain path punctuation.
+func (e *extractor) jsonField(path, kind, text string) {
+	if path == "" {
+		return
+	}
+	e.res.JSONFields = append(e.res.JSONFields, JSONField{Name: path, Kind: kind, Text: text})
 }
 
 // jsonValue consumes one JSON value. It returns false on malformed
 // input (whatever was extracted before stands).
-func (e *extractor) jsonValue(dec *json.Decoder, path string, depth int) bool {
+func (e *extractor) jsonValue(dec *json.Decoder, path string, depth int, topLevel bool) bool {
 	if e.exhausted {
 		return false
 	}
@@ -939,6 +980,9 @@ func (e *extractor) jsonValue(dec *json.Decoder, path string, depth int) bool {
 	case json.Delim:
 		switch t {
 		case '{':
+			if topLevel {
+				e.jsonField(path, "object", "")
+			}
 			for dec.More() {
 				keyTok, err := dec.Token()
 				if err != nil {
@@ -949,16 +993,19 @@ func (e *extractor) jsonValue(dec *json.Decoder, path string, depth int) bool {
 				if path != "" {
 					child = path + "." + key
 				}
-				if !e.jsonValue(dec, child, depth+1) {
+				if !e.jsonValue(dec, child, depth+1, depth == 0) {
 					return false
 				}
 			}
 			_, err := dec.Token() // closing }
 			return err == nil
 		case '[':
+			if topLevel {
+				e.jsonField(path, "array", "")
+			}
 			for i := 0; dec.More(); i++ {
 				child := path + "[" + strconv.Itoa(i) + "]"
-				if !e.jsonValue(dec, child, depth+1) {
+				if !e.jsonValue(dec, child, depth+1, false) {
 					return false
 				}
 			}
@@ -968,13 +1015,26 @@ func (e *extractor) jsonValue(dec *json.Decoder, path string, depth int) bool {
 			return false
 		}
 	case string:
+		if topLevel {
+			e.jsonField(path, "string", t)
+		}
 		e.add(Arg{Name: path, Value: t, Source: SourceJSON})
 	case json.Number:
+		if topLevel {
+			e.jsonField(path, "number", t.String())
+		}
 		e.add(Arg{Name: path, Value: t.String(), Source: SourceJSON})
 	case bool:
+		if topLevel {
+			e.jsonField(path, "bool", strconv.FormatBool(t))
+		}
 		e.add(Arg{Name: path, Value: strconv.FormatBool(t), Source: SourceJSON})
 	case nil:
-		// null leaf: nothing inspectable.
+		// null leaf: nothing inspectable, but the schema view
+		// records the kind so a null value is not read as missing.
+		if topLevel {
+			e.jsonField(path, "null", "")
+		}
 	default:
 		e.add(Arg{Name: path, Value: "", Source: SourceJSON})
 	}
@@ -1028,7 +1088,7 @@ func (e *extractor) surfaceDeep(s, path string) {
 
 func (e *extractor) extractMultipart(body []byte, boundary string) {
 	if boundary == "" {
-		e.res.ParseErrors++
+		e.parseError(SourceMultipart)
 		return
 	}
 	reader := multipart.NewReader(bytes.NewReader(body), boundary)
@@ -1038,7 +1098,7 @@ func (e *extractor) extractMultipart(body []byte, boundary string) {
 			return
 		}
 		if err != nil {
-			e.res.ParseErrors++
+			e.parseError(SourceMultipart)
 			return
 		}
 		name := part.FormName()
@@ -1173,7 +1233,7 @@ func (e *extractor) extractXML(body []byte) {
 			return
 		}
 		if err != nil {
-			e.res.ParseErrors++
+			e.parseError(SourceXML)
 			flush()
 			return
 		}

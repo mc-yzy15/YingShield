@@ -1,11 +1,9 @@
 package aidefense
 
 import (
-	"bytes"
-	"encoding/json"
-	"net/url"
 	"strings"
 
+	"github.com/mc-yzy15/YingShield/internal/args"
 	"github.com/mc-yzy15/YingShield/internal/classify"
 	"github.com/mc-yzy15/YingShield/internal/core"
 )
@@ -146,13 +144,25 @@ const (
 	maxTriggerBodyBytes = 32 << 10
 )
 
-// paramValues extracts parameter values for shape analysis: query
-// pairs, urlencoded form fields, and JSON string values. Other
-// bodies contribute the raw body as one value (XML/text payloads).
-// Values are percent-decoded once where the encoding calls for
-// it. Heavy percent-encoding is measured on the raw query/body
-// and reported as a marked pseudo-value, since decoding erases
-// the evidence.
+// Body media types whose fields internal/args decodes into separate
+// values. Any other type contributes the raw body as one value, as
+// shape analysis wants the payload text regardless of labels.
+func triggerBodyTyped(ct string) bool {
+	mediaType := strings.ToLower(strings.TrimSpace(strings.SplitN(ct, ";", 2)[0]))
+	switch mediaType {
+	case "application/x-www-form-urlencoded", "application/json",
+		"application/xml", "text/xml", "multipart/form-data":
+		return true
+	}
+	return strings.HasSuffix(mediaType, "+json") || strings.HasSuffix(mediaType, "+xml")
+}
+
+// paramValues is the trigger's view over internal/args: query
+// and body values (form, JSON, multipart, XML) in extraction
+// order, capped to maxTriggerValues. Bodies of an unrecognised
+// media type contribute the raw body as one value. Heavy
+// percent-encoding is measured on the raw query/body and reported
+// as a marked pseudo-value, since decoding erases the evidence.
 func paramValues(rc *core.RequestContext) []string {
 	var out []string
 	add := func(v string) {
@@ -164,29 +174,16 @@ func paramValues(rc *core.RequestContext) []string {
 		}
 		out = append(out, v)
 	}
-	addPairs := func(raw string) {
-		for raw != "" && len(out) < maxTriggerValues {
-			pair := raw
-			if i := strings.IndexAny(raw, "&;"); i >= 0 {
-				pair, raw = raw[:i], raw[i+1:]
-			} else {
-				raw = ""
-			}
-			if i := strings.IndexByte(pair, '='); i >= 0 {
-				pair = pair[i+1:]
-			}
-			if v, err := url.QueryUnescape(pair); err == nil {
-				add(v)
-			} else {
-				add(pair)
-			}
-		}
+	boundedRC := *rc
+	if len(boundedRC.Body) > maxTriggerBodyBytes {
+		boundedRC.Body = boundedRC.Body[:maxTriggerBodyBytes]
 	}
-	if rc.Query != "" {
-		addPairs(rc.Query)
-		if countEncodedBytes(rc.Query) >= 6 {
-			add("\x00heavy-encoding\x00" + rc.Query)
-		}
+	res := args.ExtractWithLimits(&boundedRC, args.Limits{MaxArgs: 512, MaxValueBytes: maxTriggerValueLen})
+	for _, a := range res.BySource(args.SourceQuery) {
+		add(a.Value)
+	}
+	if rc.Query != "" && countEncodedBytes(rc.Query) >= 6 {
+		add("\x00heavy-encoding\x00" + rc.Query)
 	}
 	if len(rc.Body) == 0 {
 		return out
@@ -195,69 +192,17 @@ func paramValues(rc *core.RequestContext) []string {
 	if len(body) > maxTriggerBodyBytes {
 		body = body[:maxTriggerBodyBytes]
 	}
-	mediaType := strings.ToLower(strings.TrimSpace(strings.SplitN(rc.ContentType, ";", 2)[0]))
-	switch {
-	case mediaType == "application/x-www-form-urlencoded":
-		addPairs(string(body))
-	case mediaType == "application/json" || strings.HasSuffix(mediaType, "+json"):
-		addJSONValues(body, add)
-	default:
-		// XML, text, multipart raw: one haystack. Multipart
-		// boundaries and headers add punctuation but stay well
-		// under the density threshold for ordinary uploads.
+	if triggerBodyTyped(rc.ContentType) {
+		for _, a := range res.BodyArgs() {
+			add(a.Value)
+		}
+	} else {
 		add(string(body))
 	}
 	if countEncodedBytes(string(body)) >= 6 {
 		add("\x00heavy-encoding\x00")
 	}
 	return out
-}
-
-// addJSONValues streams JSON string values (not keys: keys are
-// schema, values are payload) with a token cap.
-func addJSONValues(body []byte, add func(string)) {
-	dec := json.NewDecoder(bytes.NewReader(body))
-	type frame struct {
-		object    bool
-		expectKey bool
-	}
-	var stack []frame
-	for tokens := 0; tokens < 8192; tokens++ {
-		tok, err := dec.Token()
-		if err != nil {
-			return
-		}
-		switch t := tok.(type) {
-		case json.Delim:
-			switch t {
-			case '{':
-				stack = append(stack, frame{object: true, expectKey: true})
-			case '[':
-				stack = append(stack, frame{})
-			case '}', ']':
-				if len(stack) == 0 {
-					return
-				}
-				stack = stack[:len(stack)-1]
-				if n := len(stack); n > 0 && stack[n-1].object {
-					stack[n-1].expectKey = true
-				}
-			}
-		case string:
-			if n := len(stack); n > 0 && stack[n-1].object && stack[n-1].expectKey {
-				stack[n-1].expectKey = false
-			} else {
-				add(t)
-				if n := len(stack); n > 0 && stack[n-1].object {
-					stack[n-1].expectKey = true
-				}
-			}
-		default:
-			if n := len(stack); n > 0 && stack[n-1].object {
-				stack[n-1].expectKey = true
-			}
-		}
-	}
 }
 
 func countEncodedBytes(s string) int {

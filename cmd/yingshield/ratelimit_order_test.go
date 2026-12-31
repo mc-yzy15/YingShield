@@ -152,16 +152,18 @@ func TestVerifiedRateLimitedSkipsCRS(t *testing.T) {
 	own := allowModule("rules", 0)
 	crs := &countingModule{name: "crs", decision: core.Decision{Action: core.ActionBlock, Module: "crs", Score: 100}}
 	limiter := ratelimit.New(1, time.Minute)
+	pipe := pipeline.New(assembleModules(own, nil, limiter, crs, nil)...).
+		WithOptions(pipeline.WithScoreThreshold(60))
 
 	// First verified request pays a token, reaches CRS, is blocked.
-	got := inspectVerified(context.Background(), testRC("203.0.113.7", "/"), own, limiter, crs, nil)
+	got := pipe.InspectWithPolicy(context.Background(), testRC("203.0.113.7", "/"), pipeline.PolicyVerified)
 	if got.Action != core.ActionBlock || crs.ran != 1 {
 		t.Fatalf("first verified = %+v crs.ran=%d, want CRS block after 1 run", got, crs.ran)
 	}
 	// Second is over limit: 429-equivalent, CRS not executed again.
 	// (CRS-blocked requests counting against quota is what bounds
 	// CRS CPU per source; previously they were free.)
-	got = inspectVerified(context.Background(), testRC("203.0.113.7", "/"), own, limiter, crs, nil)
+	got = pipe.InspectWithPolicy(context.Background(), testRC("203.0.113.7", "/"), pipeline.PolicyVerified)
 	if got.Action != core.ActionRateLimit {
 		t.Fatalf("second verified = %+v, want rate limit", got)
 	}

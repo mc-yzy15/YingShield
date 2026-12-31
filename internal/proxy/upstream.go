@@ -266,6 +266,81 @@ func (p *upstreamPool) record(srv *poolServer, success bool) {
 	}
 }
 
+// probeRecord applies one active health-check result to srv. Probe
+// thresholds and their effect on availability live beside the passive
+// health state so all transitions of a server's availability are
+// owned by the pool.
+func (p *upstreamPool) probeRecord(srv *poolServer, success bool, check *core.UpstreamHealthCheck) {
+	if srv == nil || check == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if success {
+		srv.probeFailures = 0
+		threshold := max(1, check.SuccessThreshold)
+		srv.probePasses = min(threshold, srv.probePasses+1)
+		if srv.probeDown && srv.probePasses == threshold {
+			srv.probeDown = false
+			srv.recoveredAt = maxTime(srv.downUntil, time.Now())
+		}
+		return
+	}
+	srv.probePasses = 0
+	threshold := check.FailureThreshold
+	if threshold <= 0 {
+		threshold = 2
+	}
+	srv.probeFailures = min(threshold, srv.probeFailures+1)
+	srv.probeDown = srv.probeDown || srv.probeFailures == threshold
+}
+
+// serverHealth reports the active status, passive down state and
+// overall availability of one server. Callers never take pool.mu or
+// touch a poolServer field themselves.
+func (p *upstreamPool) serverHealth(srv *poolServer, check *core.UpstreamHealthCheck, now time.Time) (active string, passiveDown, available bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	active = "off"
+	if check != nil {
+		switch {
+		case srv.probeDown:
+			active = "down"
+		case srv.probeFailures != 0:
+			active = "failing"
+		case srv.probePasses != 0:
+			active = "up"
+		default:
+			active = "pending"
+		}
+	}
+	passiveDown = now.Before(srv.downUntil)
+	return active, passiveDown, !passiveDown && !srv.probeDown
+}
+
+// servers returns every server in the pool, primaries first.
+func (p *upstreamPool) servers() []*poolServer {
+	out := make([]*poolServer, 0, len(p.primaries)+len(p.backups))
+	out = append(out, p.primaries...)
+	out = append(out, p.backups...)
+	return out
+}
+
+// clearPassiveDown clears a server's passive down window. Used by
+// tests that need to observe slow-start recovery.
+func (p *upstreamPool) clearPassiveDown(srv *poolServer) {
+	p.mu.Lock()
+	srv.downUntil = time.Time{}
+	p.mu.Unlock()
+}
+
+func maxTime(first, second time.Time) time.Time {
+	if first.After(second) {
+		return first
+	}
+	return second
+}
+
 // --- per-attempt state ---
 
 type attemptContextKey struct{}

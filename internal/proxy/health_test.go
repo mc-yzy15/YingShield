@@ -59,9 +59,7 @@ func TestActiveAndPassiveHealthKeepIndependentFailureState(t *testing.T) {
 	if status := handler.UpstreamHealth()[0]; status.ActiveStatus != "up" || !status.PassiveDown || status.Available {
 		t.Fatalf("active recovery cleared passive health: %+v", status)
 	}
-	primary.pool.mu.Lock()
-	primary.server.downUntil = time.Time{}
-	primary.pool.mu.Unlock()
+	primary.pool.clearPassiveDown(primary.server)
 	checkPick(primary.server)
 }
 

@@ -129,6 +129,27 @@ func (p *Pipeline) ScoreThreshold() int { return int(p.scoreThreshold.Load()) }
 // IsObservationMode reports whether observation mode is enabled.
 func (p *Pipeline) IsObservationMode() bool { return p.observationMode.Load() }
 
+// Policy selects how module decisions are enforced. The module list
+// and its order are identical across policies; only the enforcement
+// rules differ.
+type Policy int
+
+const (
+	// PolicyStandard is the default: Block, Challenge and RateLimit
+	// short-circuit, and the accumulated score threshold can issue
+	// a Challenge.
+	PolicyStandard Policy = iota
+
+	// PolicyVerified is for clients holding a valid challenge cookie.
+	// Solving a PoW proves CPU was spent, not that the client is
+	// benign: Block and RateLimit still enforce, while Challenge
+	// verdicts are treated as satisfied (no re-challenge loop), the
+	// behaviour-chain module ("detect") is skipped, and the score
+	// threshold does not issue a Challenge. A verified client over
+	// its rate limit is still rejected before CRS spends CPU.
+	PolicyVerified
+)
+
 // Inspect runs the pipeline against one request and returns the final
 // verdict. Each module decision is appended to rc.Decisions.
 //
@@ -137,6 +158,13 @@ func (p *Pipeline) IsObservationMode() bool { return p.observationMode.Load() }
 // must never enforce). A buggy or hostile module must not be able to
 // wave a request through by returning garbage.
 func (p *Pipeline) Inspect(ctx context.Context, rc *core.RequestContext) core.Decision {
+	return p.InspectWithPolicy(ctx, rc, PolicyStandard)
+}
+
+// InspectWithPolicy runs the pipeline under the given policy. See
+// PolicyVerified for the narrowed enforcement used for clients that
+// solved a challenge.
+func (p *Pipeline) InspectWithPolicy(ctx context.Context, rc *core.RequestContext, policy Policy) core.Decision {
 	if rc == nil {
 		return core.Decision{Action: core.ActionAllow, Module: "pipeline", Reason: "no request context"}
 	}
@@ -148,6 +176,9 @@ func (p *Pipeline) Inspect(ctx context.Context, rc *core.RequestContext) core.De
 	}
 	observation := p.observationMode.Load()
 	threshold := int(p.scoreThreshold.Load())
+	if policy == PolicyVerified {
+		threshold = 0
+	}
 
 	var firstObserved *core.Decision
 	enforce := func(d core.Decision) (core.Decision, bool) {
@@ -167,6 +198,9 @@ func (p *Pipeline) Inspect(ctx context.Context, rc *core.RequestContext) core.De
 	}
 
 	for _, m := range p.modules {
+		if policy == PolicyVerified && safeName(m) == "detect" {
+			continue
+		}
 		if ctx.Err() != nil {
 			d := core.Decision{Action: core.ActionBlock, Module: "pipeline", RuleID: "context_cancelled", Reason: "request context cancelled"}
 			if verdict, stop := enforce(d); stop {
@@ -182,6 +216,13 @@ func (p *Pipeline) Inspect(ctx context.Context, rc *core.RequestContext) core.De
 				d.RuleID = "invalid_action"
 			}
 			d.Reason = "module returned an unknown action; failing closed"
+		}
+		if policy == PolicyVerified && d.Action == core.ActionChallenge {
+			// A verified client just solved a challenge; rule-level
+			// Challenge actions are treated as satisfied and only
+			// recorded.
+			rc.Decisions = append(rc.Decisions, d)
+			continue
 		}
 		if isEnforcing(d.Action) {
 			if verdict, stop := enforce(d); stop {
@@ -213,6 +254,9 @@ func (p *Pipeline) Inspect(ctx context.Context, rc *core.RequestContext) core.De
 
 	if firstObserved != nil {
 		return *firstObserved
+	}
+	if policy == PolicyVerified {
+		return core.Decision{Action: core.ActionAllow, Module: "challenge", Reason: "verified cookie (rules and rate limit still applied)"}
 	}
 	return core.Decision{Action: core.ActionAllow, Module: "pipeline", Reason: "no module enforced an action"}
 }

@@ -273,15 +273,14 @@ func buildGeneration(cfg *config.Config, secret []byte, state *runtimeState, con
 
 	inspect := func(ctx context.Context, rc *core.RequestContext) core.Decision {
 		applyRuleExceptions(rc, exceptions)
+		policy := pipeline.PolicyStandard
 		if cookie := cookieFromHeaders(rc.Headers); cookie != nil &&
 			(!cfg.ChallengeBrowserSignals || !challenge.IsProofCookie(cookie)) &&
 			challenge.CheckCookie(secret, rc.Host, cookie) {
 			rc.Verified = true
-			decision := inspectVerified(ctx, rc, ownRules, limiter, crsModule, aiModule)
-			state.observability.record(rc, decision)
-			return decision
+			policy = pipeline.PolicyVerified
 		}
-		decision := pipe.Inspect(ctx, rc)
+		decision := pipe.InspectWithPolicy(ctx, rc, policy)
 		state.observability.record(rc, decision)
 		return decision
 	}
@@ -409,56 +408,6 @@ func buildGeneration(cfg *config.Config, secret []byte, state *runtimeState, con
 		Level: cfg.Level, Version: version, AuthToken: state.panelToken,
 	})
 	return proxyHandler, panelHandler, certs, nil
-}
-
-// inspectVerified is the narrowed bypass for clients holding a valid
-// challenge cookie. Solving a PoW proves CPU was spent, not that the
-// client is benign, so a verified cookie must never be a free pass:
-// hard rule blocks (e.g. .env probes, injection shapes) and rate
-// limits still apply. What verification does skip is behaviour-chain
-// scoring and score-threshold challenges — re-challenging a client
-// that just solved one would loop — and rule-level Challenge actions
-// are treated as satisfied. Rule Log/score decisions are recorded on
-// rc for the event log but do not enforce.
-//
-// Order matches the unverified pipeline (see assembleModules): own
-// rules, then the rate limiter, then CRS — a verified client over
-// its limit is rejected before CRS spends CPU on it, exactly like
-// an unverified one. Any of ownRules/crsModule may be nil
-// (ruleset:"off").
-func inspectVerified(ctx context.Context, rc *core.RequestContext, ownRules, limiter, crsModule, aiModule core.Module) core.Decision {
-	if ownRules != nil {
-		ruleDecision := ownRules.Inspect(ctx, rc)
-		rc.Decisions = append(rc.Decisions, ruleDecision)
-		if ruleDecision.Action == core.ActionBlock {
-			return ruleDecision
-		}
-	}
-	limitDecision := limiter.Inspect(ctx, rc)
-	rc.Decisions = append(rc.Decisions, limitDecision)
-	if limitDecision.Action == core.ActionRateLimit {
-		return limitDecision
-	}
-	if crsModule != nil {
-		crsDecision := crsModule.Inspect(ctx, rc)
-		rc.Decisions = append(rc.Decisions, crsDecision)
-		if crsDecision.Action == core.ActionBlock {
-			return crsDecision
-		}
-	}
-	// AI defense block verdicts also survive verification: a PoW
-	// cookie satisfies the human challenge, it does not disable
-	// unknown-API blocking or high-confidence AI blocks. Challenge
-	// verdicts from AI are treated as satisfied (no re-challenge
-	// loop), exactly like rule-level challenges.
-	if aiModule != nil {
-		aiDecision := aiModule.Inspect(ctx, rc)
-		rc.Decisions = append(rc.Decisions, aiDecision)
-		if aiDecision.Action == core.ActionBlock {
-			return aiDecision
-		}
-	}
-	return core.Decision{Action: core.ActionAllow, Module: "challenge", Reason: "verified cookie (rules and rate limit still applied)"}
 }
 
 func cookieFromHeaders(h http.Header) *http.Cookie {

@@ -61,9 +61,7 @@
 package endpoint
 
 import (
-	"bytes"
 	"container/list"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -76,6 +74,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mc-yzy15/YingShield/internal/args"
 	"github.com/mc-yzy15/YingShield/internal/core"
 )
 
@@ -1462,56 +1461,82 @@ func isULID(s string) bool {
 	return hasDigit
 }
 
-// observedParams extracts the parameter summary of one request for
-// learning: query parameters (types inferred from values) and, when
+// observedParams is the endpoint-learning view over internal/args:
+// query parameters (type inferred from the first value) and, when
 // the body is a JSON object within the scan cap, its top-level
-// keys. The result is bounded and sorted for determinism.
+// fields with their JSON kinds. The result is bounded and sorted
+// for determinism.
 func observedParams(rc *core.RequestContext) []Param {
+	boundedRC := *rc
+	if len(boundedRC.Body) > maxBodyScanBytes {
+		boundedRC.Body = nil
+	}
+	res := args.Extract(&boundedRC)
 	var out []Param
-	if rc.Query != "" {
-		if vals, err := url.ParseQuery(rc.Query); err == nil {
-			names := make([]string, 0, len(vals))
-			for name := range vals {
-				names = append(names, name)
-			}
-			sort.Strings(names)
-			for _, name := range names {
-				if !learnableParamName(name) {
-					continue
-				}
-				typ := "string"
-				if len(vals[name]) > 0 {
-					typ = inferScalarType(vals[name][0])
-				}
-				out = append(out, Param{Name: name, In: ParamQuery, Type: typ})
+	queryTypes := map[string]string{}
+	if res.ParseErrorsBySource[args.SourceQuery] == 0 {
+		for _, a := range res.BySource(args.SourceQuery) {
+			if _, seen := queryTypes[a.Name]; !seen {
+				queryTypes[a.Name] = inferScalarType(a.Value)
 			}
 		}
 	}
-	if body := rc.Body; len(body) > 0 && len(body) <= maxBodyScanBytes && !rc.BodyTruncated {
-		trimmed := bytes.TrimSpace(body)
-		if len(trimmed) > 0 && trimmed[0] == '{' {
-			dec := json.NewDecoder(bytes.NewReader(trimmed))
-			dec.UseNumber()
-			var obj map[string]any
-			if err := dec.Decode(&obj); err == nil {
-				names := make([]string, 0, len(obj))
-				for name := range obj {
-					names = append(names, name)
-				}
-				sort.Strings(names)
-				for _, name := range names {
-					if !learnableParamName(name) {
-						continue
-					}
-					out = append(out, Param{Name: name, In: ParamBody, Type: jsonValueType(obj[name])})
-				}
+	names := make([]string, 0, len(queryTypes))
+	for name := range queryTypes {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if !learnableParamName(name) {
+			continue
+		}
+		out = append(out, Param{Name: name, In: ParamQuery, Type: queryTypes[name]})
+	}
+	if body := rc.Body; len(body) > 0 && len(body) <= maxBodyScanBytes && !rc.BodyTruncated &&
+		res.ParseErrorsBySource[args.SourceJSON] == 0 {
+		bodyTypes := map[string]string{}
+		for _, f := range res.JSONFields {
+			if _, seen := bodyTypes[f.Name]; seen {
+				continue
 			}
+			bodyTypes[f.Name] = observedFieldType(f)
+		}
+		names = names[:0]
+		for name := range bodyTypes {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			if !learnableParamName(name) {
+				continue
+			}
+			out = append(out, Param{Name: name, In: ParamBody, Type: bodyTypes[name]})
 		}
 	}
 	if len(out) > maxParamsPerLearn {
 		out = out[:maxParamsPerLearn]
 	}
 	return out
+}
+
+// observedFieldType maps an args JSON kind to the endpoint
+// vocabulary (integer is split out of number by text shape).
+func observedFieldType(f args.JSONField) string {
+	switch f.Kind {
+	case "bool":
+		return "boolean"
+	case "number":
+		return inferScalarType(f.Text)
+	case "string":
+		return "string"
+	case "null":
+		return "null"
+	case "object":
+		return "object"
+	case "array":
+		return "array"
+	}
+	return "string"
 }
 
 func learnableParamName(name string) bool {
@@ -1542,28 +1567,6 @@ func inferScalarType(v string) string {
 		}
 	}
 	return "string"
-}
-
-func jsonValueType(v any) string {
-	switch n := v.(type) {
-	case nil:
-		return "null"
-	case bool:
-		return "boolean"
-	case json.Number:
-		if _, err := n.Int64(); err == nil {
-			return "integer"
-		}
-		return "number"
-	case string:
-		return "string"
-	case []any:
-		return "array"
-	case map[string]any:
-		return "object"
-	default:
-		return "string"
-	}
 }
 
 // mergeParamStats folds one request's parameters into learning

@@ -383,7 +383,8 @@ func (r *chainRegistry) chainID(list []string) int {
 		if n == "base64decode" {
 			fns[i] = chainStep{base64: true}
 		} else {
-			fns[i] = chainStep{fn: transforms[n]}
+			fn, _ := transform.Lookup(n)
+			fns[i] = chainStep{fn: fn}
 		}
 	}
 	id := len(r.chains)

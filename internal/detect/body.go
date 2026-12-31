@@ -1,11 +1,11 @@
 package detect
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/url"
 	"strings"
 
+	"github.com/mc-yzy15/YingShield/internal/args"
 	"github.com/mc-yzy15/YingShield/internal/core"
 )
 
@@ -17,81 +17,28 @@ import (
 
 const maxBodyScan = 64 << 10
 
-// argValues extracts argument values from query + POST body
-// (form-encoded or JSON). Bounded work: body scan capped, value
-// count capped.
+// argValues is detect's view over internal/args: query and body
+// parameters (form, JSON, multipart, XML) grouped by lower-cased
+// name. Extraction, decoding and caps live in args; detect only
+// applies its own retention shape (128 names, 8 values each, 2048
+// byte values) so the behaviour scan stays bounded.
 func argValues(rc *core.RequestContext) map[string][]string {
 	out := make(map[string][]string)
-	add := func(k, v string) {
-		if len(out) > 128 {
-			return
-		}
-		k = strings.ToLower(k)
-		if len(out[k]) < 8 {
-			out[k] = append(out[k], truncate(v, 2048))
-		}
+	boundedRC := *rc
+	if len(boundedRC.Body) > maxBodyScan {
+		boundedRC.Body = boundedRC.Body[:maxBodyScan]
 	}
-	if q, err := url.ParseQuery(rc.Query); err == nil {
-		for k, vs := range q {
-			for _, v := range vs {
-				add(k, v)
-			}
+	res := args.ExtractWithLimits(&boundedRC, args.Limits{MaxArgs: 256, MaxValueBytes: 2048})
+	for _, a := range res.ParameterArgs() {
+		if len(out) >= 128 {
+			break
 		}
-	}
-	body := rc.Body
-	if len(body) > maxBodyScan {
-		body = body[:maxBodyScan]
-	}
-	if len(body) == 0 {
-		return out
-	}
-	ct := strings.ToLower(rc.ContentType)
-	switch {
-	case strings.Contains(ct, "application/x-www-form-urlencoded"):
-		if q, err := url.ParseQuery(string(body)); err == nil {
-			for k, vs := range q {
-				for _, v := range vs {
-					add(k, v)
-				}
-			}
-		}
-	case strings.Contains(ct, "json"):
-		var v any
-		if json.Unmarshal(body, &v) == nil {
-			flattenJSON("", v, add, 0)
-		}
-	default:
-		// Unknown type: still try form shape, it is cheap and the
-		// injection scan below also sees the raw text.
-		if q, err := url.ParseQuery(string(body)); err == nil {
-			for k, vs := range q {
-				for _, v := range vs {
-					add(k, v)
-				}
-			}
+		name := strings.ToLower(a.Name)
+		if len(out[name]) < 8 {
+			out[name] = append(out[name], truncate(a.Value, 2048))
 		}
 	}
 	return out
-}
-
-func flattenJSON(key string, v any, add func(string, string), depth int) {
-	if depth > 6 {
-		return
-	}
-	switch t := v.(type) {
-	case map[string]any:
-		for k, val := range t {
-			flattenJSON(k, val, add, depth+1)
-		}
-	case []any:
-		for _, val := range t {
-			flattenJSON(key, val, add, depth+1)
-		}
-	case string:
-		if key != "" {
-			add(key, t)
-		}
-	}
 }
 
 // normalizeArg folds common evasion spellings before shape matching.
