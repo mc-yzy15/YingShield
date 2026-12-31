@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"unicode"
@@ -144,12 +145,17 @@ type Config struct {
 	// forwarding them. Default off so large legitimate uploads
 	// keep working; opaque bodies still score enough to trigger
 	// a human challenge.
-	StrictBodyInspection bool `json:"strict_body_inspection,omitempty"`
+	StrictBodyInspection    bool             `json:"strict_body_inspection,omitempty"`
+	ChallengeBrowserSignals bool             `json:"challenge_browser_signals,omitempty"`
+	PSLFile                 string           `json:"psl_file,omitempty"`
+	RuleUpdates             RuleUpdateConfig `json:"rule_updates,omitempty"`
 	// Warnings lists Community-limit rejections applied by Load:
 	// over-limit creations are rejected individually, existing
 	// entries keep working.
 	Warnings         []string `json:"-"`
 	secretReferences map[string]string
+	psl              *zonepkg.PSL
+	pslPath          string
 }
 
 // Defaults returns the default configuration: proxy on :8080, panel on
@@ -225,6 +231,9 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	cfg.normalize()
+	if err := cfg.loadPSL(filepath.Dir(path)); err != nil {
+		return nil, err
+	}
 	cfg.applyCommunityLimits()
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -260,7 +269,7 @@ func (c *Config) applyCommunityLimits() {
 				"rejected wildcard zone %q: wildcard hosts require a commercial edition", z.Zone))
 			continue
 		}
-		if err := validateZoneName(z.Zone); err != nil {
+		if err := c.validateZoneName(z.Zone); err != nil {
 			c.Warnings = append(c.Warnings, fmt.Sprintf(
 				"rejected zone %q: %s", z.Zone, strings.TrimPrefix(err.Error(), "config: ")))
 			continue
@@ -297,7 +306,7 @@ func (c *Config) applyCommunityLimits() {
 					"rejected wildcard site %q: wildcard hosts require a commercial edition", s.Host))
 				continue
 			}
-			if err := validateSiteHost(c.Zones[i].Zone, s.Host); err != nil {
+			if err := c.validateSiteHost(c.Zones[i].Zone, s.Host); err != nil {
 				c.Warnings = append(c.Warnings, fmt.Sprintf(
 					"rejected site %q: %s", s.Host, strings.TrimPrefix(err.Error(), "config: ")))
 				continue
@@ -383,6 +392,14 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("config: nil config")
 	}
 	c.normalize()
+	if c.pslPath != c.PSLFile {
+		if err := c.loadPSL("."); err != nil {
+			return err
+		}
+	}
+	if err := c.RuleUpdates.validate(c.StateDir); err != nil {
+		return err
+	}
 	if err := validateRuleExceptions(c.RuleExceptions); err != nil {
 		return err
 	}
@@ -480,7 +497,7 @@ func (c *Config) Validate() error {
 	totalSites := 0
 	seenHosts := make(map[string]bool)
 	for _, z := range c.Zones {
-		if err := validateZoneName(z.Zone); err != nil {
+		if err := c.validateZoneName(z.Zone); err != nil {
 			return err
 		}
 		for _, s := range z.Sites {
@@ -488,7 +505,7 @@ func (c *Config) Validate() error {
 			if totalSites > MaxSites {
 				return fmt.Errorf("config: community edition allows at most %d sites/hostnames, got more (more hostnames require a commercial edition)", MaxSites)
 			}
-			if err := validateSite(z.Zone, s, listenHost, listenPort, panelHost, panelPort); err != nil {
+			if err := c.validateSite(z.Zone, s, listenHost, listenPort, panelHost, panelPort); err != nil {
 				return err
 			}
 			host := s.Host // already canonicalised by normalize
@@ -638,7 +655,24 @@ func listenHostsOverlap(a, b string) bool {
 	return (a == "localhost" && loopback(b)) || (b == "localhost" && loopback(a))
 }
 
-func validateZoneName(zone string) error {
+func (c *Config) loadPSL(base string) error {
+	var psl *zonepkg.PSL
+	if c.PSLFile != "" {
+		path := c.PSLFile
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(base, path)
+		}
+		var err error
+		psl, err = zonepkg.LoadPSL(path)
+		if err != nil {
+			return fmt.Errorf("config: psl_file: %w", err)
+		}
+	}
+	c.psl, c.pslPath = psl, c.PSLFile
+	return nil
+}
+
+func (c *Config) validateZoneName(zone string) error {
 	if zone == "" {
 		return fmt.Errorf("config: zone name is required")
 	}
@@ -655,14 +689,14 @@ func validateZoneName(zone string) error {
 	// "com" (or "com.cn", "github.io") would smuggle up to ten
 	// unrelated registrable domains into the single CE zone slot,
 	// and a subdomain-as-zone would do the same in miniature.
-	if zonepkg.RegistrableDomain(zone) != zone {
+	if c.psl.RegistrableDomain(zone) != zone {
 		return fmt.Errorf("config: zone %q is not a registrable domain (community edition protects one registrable zone, e.g. example.com or example.com.cn)", zone)
 	}
 	return nil
 }
 
-func validateSite(zone string, s core.Site, listenHost string, listenPort int, panelHost string, panelPort int) error {
-	if err := validateSiteHost(zone, s.Host); err != nil {
+func (c *Config) validateSite(zone string, s core.Site, listenHost string, listenPort int, panelHost string, panelPort int) error {
+	if err := c.validateSiteHost(zone, s.Host); err != nil {
 		return err
 	}
 	return validateSiteNginx(s, listenHost, listenPort, panelHost, panelPort)
@@ -673,7 +707,7 @@ func validateSite(zone string, s core.Site, listenHost string, listenPort int, p
 // applyCommunityLimits uses it to reject bad entries one by one
 // before quota counting, while upstream errors of kept sites stay
 // fatal in Validate.
-func validateSiteHost(zone, host string) error {
+func (c *Config) validateSiteHost(zone, host string) error {
 	if host == "" {
 		return fmt.Errorf("config: site host is required (zone %q)", zone)
 	}
@@ -692,8 +726,7 @@ func validateSiteHost(zone, host string) error {
 	}
 	// The site must belong to the zone and share its registrable
 	// domain, so no spelling trick places a foreign domain inside.
-	if !zonepkg.IsSubdomainOf(host, zone) ||
-		zonepkg.RegistrableDomain(host) != zone {
+	if (host != zone && !strings.HasSuffix(host, "."+zone)) || c.psl.RegistrableDomain(host) != zone {
 		return fmt.Errorf("config: site host %q is not inside zone %q", host, zone)
 	}
 	return nil

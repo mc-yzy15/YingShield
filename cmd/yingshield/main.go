@@ -237,7 +237,7 @@ func buildHandlers(cfg *config.Config, secret []byte, configPath string) (proxyH
 	return
 }
 
-func buildGeneration(cfg *config.Config, secret []byte, state *runtimeState, configDeps panel.ConfigStore, certs *certmgr.Manager, certificates panel.CertificateProvider) (http.Handler, http.Handler, *certmgr.Manager, error) {
+func buildGeneration(cfg *config.Config, secret []byte, state *runtimeState, configDeps panel.ConfigStore, certs *certmgr.Manager, certificates panel.CertificateProvider, generation *handlerGeneration) (http.Handler, http.Handler, *certmgr.Manager, error) {
 	preset := presetFor(cfg.Level)
 	store, challenger := state.events, state.challenge
 
@@ -254,6 +254,8 @@ func buildGeneration(cfg *config.Config, secret []byte, state *runtimeState, con
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	crsModule, ruleStatus, signedBaseline := runtimeRules(cfg, state.dir, crsModule)
+	generation.ruleUpdates = ruleStatus
 	limiter := state.limiter(cfg.Level)
 	ai, err := state.aiModule(cfg.AIDefense)
 	if err != nil {
@@ -272,6 +274,7 @@ func buildGeneration(cfg *config.Config, secret []byte, state *runtimeState, con
 	inspect := func(ctx context.Context, rc *core.RequestContext) core.Decision {
 		applyRuleExceptions(rc, exceptions)
 		if cookie := cookieFromHeaders(rc.Headers); cookie != nil &&
+			(!cfg.ChallengeBrowserSignals || !challenge.IsProofCookie(cookie)) &&
 			challenge.CheckCookie(secret, rc.Host, cookie) {
 			rc.Verified = true
 			decision := inspectVerified(ctx, rc, ownRules, limiter, crsModule, aiModule)
@@ -284,7 +287,8 @@ func buildGeneration(cfg *config.Config, secret []byte, state *runtimeState, con
 	}
 
 	proxyOpts := []proxy.Option{
-		proxy.WithChallengeHandler(challenger.HandlerForDifficulty(preset.difficulty)),
+		proxy.WithChallengeHandler(challenger.HandlerForPolicy(preset.difficulty, cfg.ChallengeBrowserSignals)),
+		proxy.WithChallengeVerificationLimit(limiter.Inspect),
 		proxy.WithMaxBodyInspectBytes(int64(cfg.BodyInspectLimitBytes())),
 	}
 	if ai != nil {
@@ -313,7 +317,8 @@ func buildGeneration(cfg *config.Config, secret []byte, state *runtimeState, con
 		proxyOpts = append(proxyOpts, proxy.WithStrictBodyInspection(true))
 	}
 	proxyOpts = append(proxyOpts, proxy.WithUpstreamDialGuard(ownListenerDialGuard(cfg)))
-	proxyHandler := cfg.TLS.Policy().Middleware(proxy.New(cfg.Zones, inspect, proxyOpts...))
+	generation.health = proxy.NewHandler(cfg.Zones, inspect, proxyOpts...)
+	proxyHandler := cfg.TLS.Policy().Middleware(generation.health)
 	for _, warning := range cfg.TLS.Warnings() {
 		slog.Warn("tls policy weakened by configuration", "detail", warning)
 	}
@@ -352,6 +357,9 @@ func buildGeneration(cfg *config.Config, secret []byte, state *runtimeState, con
 	}
 	adapter := panelAdapter{store: store}
 	ownCount, crsCount, crsVersion := ruleCounts(ownRules, crsModule)
+	if signedBaseline != nil {
+		crsCount, crsVersion = signedBaseline.RuleCount, signedBaseline.CRSVersion
+	}
 	ruleset := string(cfg.Ruleset)
 	if ruleset == "" {
 		ruleset = string(config.RulesetFiltered)
@@ -369,16 +377,19 @@ func buildGeneration(cfg *config.Config, secret []byte, state *runtimeState, con
 		ImportOpenAPI: state.registry.ImportOpenAPI,
 		Models:        newPanelModels(cfg.AIDefense),
 		System: systemAdapter{
-			version:     version,
-			startedAt:   state.startedAt,
-			listen:      cfg.Listen,
-			panelListen: cfg.PanelListen,
-			ruleset:     ruleset,
-			preset:      preset,
-			ownRules:    ownCount,
-			crsRules:    crsCount,
-			crsVersion:  crsVersion,
-			store:       store,
+			version:        version,
+			startedAt:      state.startedAt,
+			listen:         cfg.Listen,
+			panelListen:    cfg.PanelListen,
+			ruleset:        ruleset,
+			preset:         preset,
+			ownRules:       ownCount,
+			crsRules:       crsCount,
+			crsVersion:     crsVersion,
+			store:          store,
+			health:         generation.health.UpstreamHealth,
+			browserSignals: cfg.ChallengeBrowserSignals,
+			ruleUpdates:    ruleStatus,
 		},
 		Config:       configDeps,
 		ReloadConfig: reload,
@@ -605,7 +616,7 @@ func run(args []string, stdout io.Writer) error {
 	if len(args) > 0 && args[0] == "migrate" {
 		return runMigrate(args[1:], stdout)
 	}
-	if len(args) > 0 && (args[0] == "model" || args[0] == "openapi") {
+	if len(args) > 0 && (args[0] == "model" || args[0] == "openapi" || args[0] == "rules") {
 		return runProductCommand(args, stdout)
 	}
 	fs := flag.NewFlagSet("yingshield", flag.ContinueOnError)
@@ -619,7 +630,7 @@ func run(args []string, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() > 0 {
-		if fs.Arg(0) == "model" || fs.Arg(0) == "openapi" {
+		if fs.Arg(0) == "model" || fs.Arg(0) == "openapi" || fs.Arg(0) == "rules" {
 			command := fs.Args()
 			if fs.NArg() >= 2 && *configPath != defaultConfigPath {
 				command = append([]string{fs.Arg(0), fs.Arg(1), "-config=" + *configPath}, command[2:]...)
@@ -690,6 +701,9 @@ func run(args []string, stdout io.Writer) error {
 	if leaf != nil {
 		fileCerts = fileCertificate{leaf: leaf}
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	state.lifecycle = ctx
 	proxyHandler, panelHandler, certs, store, err := newLiveHandlers(cfg, secret, *configPath, state, fileCerts)
 	if err != nil {
 		return err
@@ -699,8 +713,6 @@ func run(args []string, stdout io.Writer) error {
 	}
 	proxySrv, tlsSrv, panelSrv := newServers(cfg, proxyHandler, panelHandler, proxyTLS, panelTLS)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	stopReload := watchConfigReload(ctx, store)
 	defer stopReload()
 	flush := keepEndpointState(ctx, state.registry)

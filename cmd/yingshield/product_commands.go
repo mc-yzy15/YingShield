@@ -24,6 +24,7 @@ import (
 func runProductCommand(args []string, stdout io.Writer) error {
 	if len(args) < 2 || args[1] == "-h" || args[1] == "--help" {
 		fmt.Fprintln(stdout, "usage: yingshield model {download|status} [-config PATH]\n       yingshield openapi import [-config PATH] FILE")
+		fmt.Fprintln(stdout, "       yingshield rules {verify|import} [-config PATH] PACK SIG\n       yingshield rules rollback [-config PATH]")
 		return nil
 	}
 	command := args[0] + " " + args[1]
@@ -43,12 +44,14 @@ func runProductCommand(args []string, stdout io.Writer) error {
 		return err
 	}
 	switch command {
+	case "rules verify", "rules import", "rules rollback":
+		return runRulesCommand(cfg, *configPath, args[1], flags.Args(), stdout)
 	case "model download", "model status":
 		if flags.NArg() != 0 {
 			return fmt.Errorf("usage: yingshield %s [-config PATH]", command)
 		}
 		if cfg.AIDefense.ModelTier == config.AIModelSmallLLM {
-			return fmt.Errorf("model tier small-llm has no pinned downloadable bundle")
+			return fmt.Errorf("model tier small-llm is deferred: no download or inference is available")
 		}
 		var status modeldl.BundleStatus
 		if command == "model download" {

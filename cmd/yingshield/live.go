@@ -18,8 +18,10 @@ import (
 )
 
 type handlerGeneration struct {
-	proxy http.Handler
-	panel http.Handler
+	proxy       http.Handler
+	panel       http.Handler
+	health      *proxy.Handler
+	ruleUpdates panel.RuleUpdateStatus
 }
 
 func newLiveHandlers(cfg *config.Config, secret []byte, path string, state *runtimeState, files panel.CertificateProvider) (http.Handler, http.Handler, *certmgr.Manager, *configStore, error) {
@@ -30,21 +32,42 @@ func newLiveHandlers(cfg *config.Config, secret []byte, path string, state *runt
 		store = newConfigStore(path, cfg)
 		panelStore = store
 	}
-	proxyHandler, panelHandler, certs, err := buildGeneration(cfg, secret, state, panelStore, nil, files)
+	var stopHealth context.CancelFunc
+	activate := func(generation *handlerGeneration) {
+		current.Store(generation)
+		if stopHealth != nil {
+			stopHealth()
+		}
+		if state.lifecycle != nil {
+			var probeCtx context.Context
+			probeCtx, stopHealth = context.WithCancel(state.lifecycle)
+			go generation.health.RunHealthChecks(probeCtx)
+		}
+	}
+	generation := &handlerGeneration{}
+	proxyHandler, panelHandler, certs, err := buildGeneration(cfg, secret, state, panelStore, nil, files, generation)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	current.Store(&handlerGeneration{proxy: proxyHandler, panel: panelHandler})
+	generation.proxy, generation.panel = proxyHandler, panelHandler
+	activate(generation)
 	if store != nil {
 		store.prepare = func(previous, next *config.Config) (func(), error) {
 			if err := validateLiveChange(previous, next); err != nil {
 				return nil, err
 			}
-			proxyHandler, panelHandler, _, err := buildGeneration(next, secret, state, panelStore, certs, files)
+			generation := &handlerGeneration{}
+			proxyHandler, panelHandler, _, err := buildGeneration(next, secret, state, panelStore, certs, files, generation)
 			if err != nil {
 				return nil, err
 			}
-			return func() { current.Store(&handlerGeneration{proxy: proxyHandler, panel: panelHandler}) }, nil
+			active := current.Load().ruleUpdates
+			if active.Sequence != 0 && next.Ruleset != config.RulesetOff && oldRuleStream(previous, next) &&
+				(generation.ruleUpdates.Status == "degraded" || generation.ruleUpdates.Sequence != active.Sequence) {
+				return nil, fmt.Errorf("signed rules state changed or failed verification; running rules retained")
+			}
+			generation.proxy, generation.panel = proxyHandler, panelHandler
+			return func() { activate(generation) }, nil
 		}
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -52,6 +75,10 @@ func newLiveHandlers(cfg *config.Config, secret []byte, path string, state *runt
 		}), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			current.Load().panel.ServeHTTP(w, r)
 		}), certs, store, nil
+}
+
+func oldRuleStream(previous, next *config.Config) bool {
+	return previous.RuleUpdates.PublicKey == next.RuleUpdates.PublicKey && previous.RuleUpdates.Stream() == next.RuleUpdates.Stream()
 }
 
 func validateLiveChange(old, next *config.Config) error {

@@ -43,23 +43,27 @@ import (
 	"github.com/mc-yzy15/YingShield/internal/endpoint"
 	"github.com/mc-yzy15/YingShield/internal/events"
 	"github.com/mc-yzy15/YingShield/internal/panel"
+	"github.com/mc-yzy15/YingShield/internal/proxy"
 	"github.com/mc-yzy15/YingShield/internal/rules"
 )
 
 // ---- System status ----
 
 type systemAdapter struct {
-	version     string
-	startedAt   time.Time
-	listen      string
-	panelListen string
-	ruleset     string
-	preset      levelPreset
-	ownRules    int
-	crsRules    int
-	crsVersion  string // empty when the CRS subset is not loaded
-	store       *events.MemoryStore
-	now         func() time.Time // seam for tests; nil means time.Now
+	version        string
+	startedAt      time.Time
+	listen         string
+	panelListen    string
+	ruleset        string
+	preset         levelPreset
+	ownRules       int
+	crsRules       int
+	crsVersion     string // empty when the CRS subset is not loaded
+	store          *events.MemoryStore
+	health         func() []proxy.UpstreamHealth
+	browserSignals bool
+	ruleUpdates    panel.RuleUpdateStatus
+	now            func() time.Time // seam for tests; nil means time.Now
 }
 
 func (a systemAdapter) SystemStatus() panel.SystemStatus {
@@ -85,6 +89,16 @@ func (a systemAdapter) SystemStatus() panel.SystemStatus {
 		RateLimitPerWindow:  a.preset.rateLimit,
 		RateWindowSeconds:   int(a.preset.rateWindow / time.Second),
 		ChallengeDifficulty: a.preset.difficulty,
+		BrowserSignals:      a.browserSignals,
+		RuleUpdates:         a.ruleUpdates,
+	}
+	if status.RuleUpdates.ExpiresAt != nil {
+		status.RuleUpdates.Expired = !now().Before(*status.RuleUpdates.ExpiresAt)
+	}
+	if a.health != nil {
+		for _, upstream := range a.health() {
+			status.Upstreams = append(status.Upstreams, panel.UpstreamStatus(upstream))
+		}
 	}
 	if a.store != nil {
 		stats := a.store.Stats()

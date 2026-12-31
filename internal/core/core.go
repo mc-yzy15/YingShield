@@ -565,11 +565,20 @@ type SiteOptions struct {
 // "~*" or "" (prefix). A location with no upstream/root/return of
 // its own inherits the site's action, which is how header-only or
 // auth-only locations are expressed.
+type UpstreamHealthCheck struct {
+	Path             string `json:"path"`
+	IntervalSeconds  int    `json:"interval_seconds,omitempty"`
+	TimeoutSeconds   int    `json:"timeout_seconds,omitempty"`
+	FailureThreshold int    `json:"failure_threshold,omitempty"`
+	SuccessThreshold int    `json:"success_threshold,omitempty"`
+}
+
 type Location struct {
-	Path      string           `json:"path"`
-	Modifier  string           `json:"modifier,omitempty"`
-	Upstream  string           `json:"upstream,omitempty"`
-	Upstreams []UpstreamServer `json:"upstreams,omitempty"`
+	Path        string               `json:"path"`
+	Modifier    string               `json:"modifier,omitempty"`
+	Upstream    string               `json:"upstream,omitempty"`
+	Upstreams   []UpstreamServer     `json:"upstreams,omitempty"`
+	HealthCheck *UpstreamHealthCheck `json:"health_check,omitempty"`
 	SiteOptions
 }
 
@@ -579,10 +588,11 @@ type Location struct {
 // action — Upstream, Upstreams, Root, Return, or a location that
 // provides one.
 type Site struct {
-	Host      string           `json:"host"`
-	Upstream  string           `json:"upstream,omitempty"` // e.g. http://127.0.0.1:8080
-	Upstreams []UpstreamServer `json:"upstreams,omitempty"`
-	Locations []Location       `json:"locations,omitempty"`
+	Host        string               `json:"host"`
+	Upstream    string               `json:"upstream,omitempty"` // e.g. http://127.0.0.1:8080
+	Upstreams   []UpstreamServer     `json:"upstreams,omitempty"`
+	HealthCheck *UpstreamHealthCheck `json:"health_check,omitempty"`
+	Locations   []Location           `json:"locations,omitempty"`
 	SiteOptions
 }
 

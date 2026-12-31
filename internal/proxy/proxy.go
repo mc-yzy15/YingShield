@@ -30,6 +30,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mc-yzy15/YingShield/internal/challenge"
 	"github.com/mc-yzy15/YingShield/internal/core"
 )
 
@@ -209,6 +210,10 @@ func WithChallengeHandler(handler http.Handler) Option {
 	return func(h *Handler) { h.challenge = handler }
 }
 
+func WithChallengeVerificationLimit(limit InspectFunc) Option {
+	return func(h *Handler) { h.challengeLimit = limit }
+}
+
 // DefaultMaxBodyInspectBytes is how much of a request body is read
 // into core.RequestContext.Body for inspection (64 KiB). The full
 // body is always restored for the upstream, however large.
@@ -314,6 +319,7 @@ type Handler struct {
 	trustedHops       int
 	trustedProxyCIDRs []netip.Prefix // nil: peer not checked
 	challenge         http.Handler
+	challengeLimit    InspectFunc
 	postResponse      PostResponseFunc // nil: no reporting, w unwrapped
 	maxBodyInspect    int64
 
@@ -398,6 +404,10 @@ func (h *Handler) releaseBodyReadSlot(clientIP string) {
 // not http/https with a host, still claims its hostname but answers
 // 502, so misconfiguration is visible instead of silently 404ing.
 func New(zones []core.ZoneConfig, inspect InspectFunc, opts ...Option) http.Handler {
+	return NewHandler(zones, inspect, opts...)
+}
+
+func NewHandler(zones []core.ZoneConfig, inspect InspectFunc, opts ...Option) *Handler {
 	h := &Handler{
 		routes:                     make(map[string]*route),
 		inspect:                    inspect,
@@ -482,7 +492,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		realClientIP = rt.site.eff.realIP.clientIP(r)
 	}
 	rc := h.requestContext(r, host, rt.zone, realClientIP)
-	if h.postResponse != nil {
+	verifying := h.challenge != nil && challenge.IsVerificationRequest(r)
+	if h.postResponse != nil && !verifying {
 		// Wrap and defer immediately: every exit path below —
 		// proxied, blocked, challenged, rate-limited, body-read
 		// failure, bad gateway — then reports exactly once, with
@@ -527,11 +538,26 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			controller: controller,
 			timeout:    idleTimeout,
 		}
-		if h.inspect != nil && h.maxBodyInspect > 0 && !isUpgradeRequest(r) {
+		if verifying || (h.inspect != nil && h.maxBodyInspect > 0 && !isUpgradeRequest(r)) {
 			bodyReader.notAfter = time.Now().Add(h.bodyPrefixTimeout)
 			_ = controller.SetReadDeadline(bodyReader.deadline(time.Now()))
 		}
 		r.Body = bodyReader
+	}
+	if verifying {
+		if h.challengeLimit != nil && h.challengeLimit(r.Context(), rc).Action == core.ActionRateLimit {
+			w.Header().Set("Retry-After", "60")
+			reject(w, "rate limited", http.StatusTooManyRequests)
+			return
+		}
+		if !h.acquireBodyReadSlot(rc.ClientIP) {
+			w.Header().Set("Retry-After", "1")
+			reject(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		defer h.releaseBodyReadSlot(rc.ClientIP)
+		h.serveChallenge(w, r, rc)
+		return
 	}
 
 	if h.inspect != nil {

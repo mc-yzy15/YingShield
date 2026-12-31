@@ -106,30 +106,23 @@ so progress can be checked against the README status table.
   traffic validation and threshold calibration are still needed.
 - 📋 **Persistence.** Panel config is saved to disk, but events, stats
   and runtime defense state are still in memory and reset on restart.
-- 📋 **Signed rule update channel.** Rules are embedded in the
-  source today; there is no update channel yet. The design —
-  signed rule packs, pull-based fetching with no telemetry,
-  atomic activation, rollback, and offline import through the
-  same verification path — is written up in
-  [docs/RULE-UPDATE-CHANNEL.md](docs/RULE-UPDATE-CHANNEL.md) and
-  is not yet implemented. Fast virtual patching for 0-days is the
-  goal once the channel exists.
-- 📋 **Full Public Suffix List decision.** Zone detection uses a
-  built-in suffix subset (308 suffixes, no wildcard or exception rules); unlisted
-  multi-level suffixes fall back to a last-two-labels rule. Whether
-  and when to adopt the full PSL — the research recommends a
-  pinned, vendored data file with an in-tree parser, introduced
-  before a formal release or when a real domain hits an unlisted
-  suffix — is an open decision. See
-  [docs/PSL-RESEARCH.md](docs/PSL-RESEARCH.md).
+- 🚧 **Signed rule update channel.** The offline core verifies, self-tests,
+  imports, canaries and rolls back signed CE packages. Online distribution,
+  key delegation and automated rollback remain future work; see the
+  [rule update design](docs/RULE-UPDATE-CHANNEL.md).
+- 🚧 **Full Public Suffix List.** `psl_file` supports official snapshots,
+  including wildcard, exception and private rules. The built-in subset is
+  unchanged when no file is supplied; shipping a pinned snapshot is pending.
+- ✅ **Browser and upstream signals.** Opt-in browser capability/automation
+  bits affect PoW. Active probes combine with passive failover; results are
+  visible in the panel. Real browser and production traffic validation remains open.
 - 📋 **Real-traffic validation.** Neither the repository corpus nor the
   experiments below validate production traffic. Measure effects on real
   sites and browsers before claiming production readiness.
-- 📋 **Smaller known gaps** — browser-environment (automated
-  browser fingerprint) detection above the proof-of-work
-  challenge; zone subdomain auto-protection (hostnames must
-  currently be listed individually, unlisted hosts get 404);
-  per-item protection switches beyond today's coarse presets.
+- **Zone scope.** Community routes exact configured Host names only;
+  unlisted names get 404, including subdomains. Wildcard routing is commercial.
+- 📋 **Deferred in this batch:** HTTP/3, clustering, threat intelligence,
+  CRS PL tiering and real-traffic validation need external prerequisites or decisions.
 
 ## Later — 更长期目标
 
@@ -145,7 +138,7 @@ scheduled.
   fingerprints) in a privacy-preserving way, consistent with the
   no-telemetry principle: nothing about a protected site or its
   traffic leaves the operator's server.
-- 🔭 **Deeper AI inspection** — beyond the local small classifier,
+- 🔭 **Deeper AI inspection (small-llm deferred)** — beyond the local classifier,
   asynchronous deep inspection of escalated requests, evaluated
   against measured cost and latency before any commitment.
 
@@ -184,8 +177,10 @@ they feed directly into real-traffic validation. See
 本路线图覆盖开源社区版。已完成：149 条 CRS 子集、请求体检查、
 端点学习和校验、post-response 接线、INT8 模型钉版与可选构建、
 面板可写、TLS/ACME、Geo、可信代理、nginx 迁移及代理语义。
-自动下载与多文件校验、事件持久化、签名更新通道、全量 PSL 决策
-（当前 308 条后缀）、真实流量验证仍待完成，项目尚未达到生产就绪。
+本批新增可选浏览器信号、主动探活、离线签名规则灰度/回滚及全量
+PSL 文件加载（未附快照）。社区版未列出的 Host 返回 404；small-llm
+仅为推迟的研究候选。HTTP/3、集群、威胁情报、PL 分级和真实流量
+验证不在本批；项目尚未达到生产就绪。
 
 仓库语料：原创规则 + CRS 直接拦截 51/63（81.0%）。实验室样本：
 1,676 条 SecLists 衍生攻击、522 条含合成请求的合法样本；`medium`

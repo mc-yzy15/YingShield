@@ -33,7 +33,7 @@ works today.
 - **Local AI inspection**: the default build uses a labelled heuristic;
   opt in to ONNX Runtime for CPU inference with manually installed files.
 - **OWASP CRS plus original rules**: a filtered 149-rule CRS subset;
-  signed updates are planned. Start in a test environment and check for
+  signed packages are supported offline. Start in a test environment and check for
   false positives before deploying.
 - **Original proof-of-work human verification**, fully self-hosted,
   so visitor data is never handed to a third-party verification
@@ -161,20 +161,23 @@ Early development (v0.1 skeleton), not production-ready yet.
 | Behavior-chain scoring | 🚧 | Post-response feedback is wired; thresholds are not tuned on real traffic |
 | Rate limiting | ✅ | Token bucket, per-IP and per-IP+path |
 | Human challenge (original PoW) | ✅ | Signed challenges, single-use redemption, replay protection, host-bound cookie |
-| Browser-environment detection | 📋 | Automated-browser fingerprint detection planned, above the PoW |
+| Browser-environment signals | ✅ | Opt-in PoW risk input; four capability/automation bits, no raw fingerprint, not bot attestation |
 | Management panel | ✅ | Token auth; metrics, JSONL export, live coarse settings, certificate requests, and nginx migration previews |
 | Scope limits (1 zone / 10 hostnames) | ✅ | Over-limit creations rejected individually with a warning; existing protection unaffected |
-| Zone subdomain auto-protection | 📋 | Hostnames must currently be listed individually in `sites`; unlisted hosts get 404 |
+| Zone hostname routing | ✅ | Only exact hosts listed in `sites` are protected and forwarded; unlisted hosts get 404, no Community wildcard routing |
 | Coarse switches | ✅ | Protection-level presets, `ruleset` and coarse panel edits; fine-grained rule controls are not available |
 | TLS / ACME | ✅ | HTTP-01 or DNS-01 (manual/webhook); operator-supplied serving certificates and optional panel TLS |
 | TLS policy | ✅ | Every HTTPS site: **TLS 1.3 + X25519MLKEM768 post-quantum hybrid** key exchange and **HSTS** by default; self-signed/expired/hostname-mismatched certificates refused (explicit acknowledgement required to allow self-signed) |
 | nginx migration | ✅ | CLI preview and config generation, plus panel preview. The 990-directive matrix flags workarounds and unsupported directives for manual review; nginx config is unchanged. See [migration guide](docs/NGINX-MIGRATION.md) |
-| nginx semantics | ✅ | Upstream LB (weighted/least_conn/ip_hash/random/hash, backup), locations, `proxy_*` family, gzip, cache, `auth_basic`, allow/deny, `limit_req`/`limit_conn`, static `root`/`try_files`, `return`/`rewrite`, `error_page`; passive failover only (no active health checks) |
+| nginx semantics | ✅ | Upstream load balancing, backup, passive failover and optional active health checks with panel status; locations, `proxy_*`, gzip, cache, auth, limits and static routing |
 | Persistence | 🚧 | Atomic config writes, persistent panel token, and bounded state; process metrics reset on restart |
 | Attack map (Geo) | ✅ | Offline DB-IP Lite by default with an operator-supplied CSV; online lookups are opt-in |
 | Trusted proxies | ✅ | Hop count and CIDR allowlists; forwarding headers are ignored by default |
 | Cloud classifier | 🚧 | Not provisioned in Community builds; config rejects cloud mode unless a Yingguang channel was injected by the vendor |
-| Rule update channel | 📋 | Rules are embedded; signed updates are not implemented |
+| Signed rule updates | 🚧 | Offline Ed25519 verification/import, canary and one-version rollback; off without a key. No online polling |
+| Public Suffix List | 🚧 | Load an official `.dat` file with wildcard/exception support; built-in subset remains the default, no full snapshot bundled |
+| Small LLM | 📋 | Deferred research candidate; no model download or async inference |
+| Out of scope for this batch | 📋 | HTTP/3, clustering, threat intelligence, CRS PL tiers and real-traffic validation |
 
 ## License and credits
 

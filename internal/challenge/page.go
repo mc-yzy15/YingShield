@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 )
@@ -135,22 +135,34 @@ func (c *Challenger) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 //     verifies the proof and, on success, sets the signed,
 //     host-bound verified cookie (204). Failure is 403.
 func (c *Challenger) ChallengePage(w http.ResponseWriter, r *http.Request) {
-	c.challengePage(w, r, c.difficulty())
+	c.challengePage(w, r, c.difficulty(), false)
 }
 
 func (c *Challenger) HandlerForDifficulty(difficulty int) http.Handler {
+	return c.HandlerForPolicy(difficulty, false)
+}
+
+func (c *Challenger) HandlerForPolicy(difficulty int, browserSignals bool) http.Handler {
+	difficulty = clampDifficulty(difficulty)
+	if browserSignals {
+		difficulty = min(difficulty, MaxDifficulty-3)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		c.challengePage(w, r, clampDifficulty(difficulty))
+		c.challengePage(w, r, difficulty, browserSignals)
 	})
 }
 
-func (c *Challenger) challengePage(w http.ResponseWriter, r *http.Request, difficulty int) {
+func IsVerificationRequest(r *http.Request) bool {
+	return r.Method == http.MethodPost && r.URL.Query().Get("__yingshield_verify") == "1"
+}
+
+func (c *Challenger) challengePage(w http.ResponseWriter, r *http.Request, difficulty int, browserSignals bool) {
 	if !validSecret(c.Secret) {
 		http.Error(w, "challenge unavailable", http.StatusInternalServerError)
 		return
 	}
-	if r.Method == http.MethodPost && r.URL.Query().Get("__yingshield_verify") == "1" {
-		c.verifySubmission(w, r)
+	if IsVerificationRequest(r) {
+		c.verifySubmission(w, r, browserSignals)
 		return
 	}
 	challenge, _ := IssueForHost(c.Secret, r.Host, difficulty, c.challengeTTL())
@@ -170,10 +182,14 @@ func (c *Challenger) challengePage(w http.ResponseWriter, r *http.Request, diffi
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.WriteHeader(http.StatusOK)
-	fmt.Fprintf(w, challengePageHTML, challengeJSON, difficulty, cookieNameJSON)
+	signals := "null"
+	if browserSignals {
+		signals = browserSignalsJS
+	}
+	fmt.Fprintf(w, challengePageHTML, challengeJSON, difficulty, cookieNameJSON, signals)
 }
 
-func (c *Challenger) verifySubmission(w http.ResponseWriter, r *http.Request) {
+func (c *Challenger) verifySubmission(w http.ResponseWriter, r *http.Request, browserSignals bool) {
 	reject := func() {
 		w.Header().Set("Cache-Control", "no-store")
 		http.Error(w, "verification failed", http.StatusForbidden)
@@ -181,13 +197,14 @@ func (c *Challenger) verifySubmission(w http.ResponseWriter, r *http.Request) {
 	// Require JSON: a cross-site simple request (text/plain form
 	// post) must not be able to redeem a solution into a cookie
 	// in a victim's browser.
-	if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+	if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != "application/json" {
 		reject()
 		return
 	}
 	var body struct {
 		Challenge string `json:"challenge"`
 		Nonce     string `json:"nonce"`
+		Signals   *int   `json:"signals"`
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	dec.DisallowUnknownFields()
@@ -199,7 +216,16 @@ func (c *Challenger) verifySubmission(w http.ResponseWriter, r *http.Request) {
 		reject()
 		return
 	}
-	if !VerifyForHost(c.Secret, r.Host, body.Challenge, body.Nonce) {
+	extra, nonce := 0, body.Nonce
+	if browserSignals {
+		if body.Signals == nil || *body.Signals < 0 || *body.Signals > 15 || body.Nonce == "" {
+			reject()
+			return
+		}
+		extra = browserWork(*body.Signals)
+		nonce = fmt.Sprintf("%d.%s", *body.Signals, nonce)
+	}
+	if normalizeHost(r.Host) == "" || !verifyWithExtra(c.Secret, normalizeHost(r.Host), body.Challenge, nonce, extra) {
 		reject()
 		return
 	}
@@ -221,11 +247,31 @@ func (c *Challenger) verifySubmission(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+const browserSignalsJS = `(function () {
+  var mask = navigator.webdriver === true ? 8 : 0;
+  if (typeof Promise === "function" && typeof Uint8Array === "function") mask |= 1;
+  try { if (document.createElement("canvas").getContext("2d")) mask |= 2; } catch (_) {}
+  try {
+    if (typeof WebGLRenderingContext !== "undefined" || typeof WebGL2RenderingContext !== "undefined") mask |= 4;
+  } catch (_) {}
+  return mask;
+})()`
+
+func browserWork(mask int) int {
+	extra := 0
+	if mask&8 != 0 {
+		extra += 2
+	}
+	if mask&7 != 7 {
+		extra++
+	}
+	return extra
+}
+
 // challengePageHTML is an original, minimal interstitial. The JS
 // SHA-256 below is written from the FIPS 180-4 spec (the K table
 // and initial hash values are the standard constants) so solving
 // does not depend on WebCrypto availability or per-call overhead.
-// Placeholders: %s challenge JSON, %d difficulty, %s cookie name JSON.
 const challengePageHTML = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -259,6 +305,8 @@ This takes a moment and happens automatically.</p>
 var CHALLENGE = %s;
 var DIFFICULTY = %d;
 var COOKIE_NAME = %s;
+var SIGNALS = %s;
+var WORK = SIGNALS === null ? 0 : ((SIGNALS & 8) ? 2 : 0) + ((SIGNALS & 7) === 7 ? 0 : 1);
 
 // SHA-256 (FIPS 180-4) over an ASCII string, returning lowercase hex.
 function sha256Hex(ascii) {
@@ -336,17 +384,23 @@ function finish(found) {
   var status = document.getElementById("status");
   status.textContent = "Check complete. Continuing...";
   function fallback() {
+    if (SIGNALS !== null) {
+      status.textContent = "Verification could not be submitted. Reload to try again.";
+      return;
+    }
     var secure = window.location.protocol === "https:" ? "; secure" : "";
     document.cookie = COOKIE_NAME + "=p1." + CHALLENGE + "." + found +
       "; path=/; max-age=300; samesite=lax" + secure;
     window.location.reload();
   }
   if (!window.fetch) { fallback(); return; }
+  var payload = {challenge: CHALLENGE, nonce: String(found)};
+  if (SIGNALS !== null) payload.signals = SIGNALS;
   fetch(window.location.pathname + "?__yingshield_verify=1", {
     method: "POST",
     credentials: "same-origin",
     headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({challenge: CHALLENGE, nonce: String(found)})
+    body: JSON.stringify(payload)
   }).then(function (resp) {
     // On HTTP rejection (expired/replayed) a proof cookie would
     // be rejected too; reload for a fresh challenge instead of
@@ -358,8 +412,8 @@ function step() {
   if (Date.now() > deadline) { window.location.reload(); return; }
   var end = nonce + 4000;
   while (nonce < end) {
-    var hex = sha256Hex(CHALLENGE + ":" + nonce);
-    if (leadingZeroBitsHex(hex) >= DIFFICULTY) { finish(nonce); return; }
+    var hex = sha256Hex(CHALLENGE + ":" + (SIGNALS === null ? "" : SIGNALS + ".") + nonce);
+    if (leadingZeroBitsHex(hex) >= DIFFICULTY + WORK) { finish(nonce); return; }
     nonce++;
   }
   setTimeout(step, 0);

@@ -26,6 +26,8 @@ import (
 )
 
 type runtimeState struct {
+	dir           string
+	lifecycle     context.Context
 	registry      *endpoint.Registry
 	events        *events.MemoryStore
 	challenge     *challenge.Challenger
@@ -55,7 +57,7 @@ func resolveStateDir(cfg *config.Config, configPath string) string {
 
 func newRuntimeState(cfg *config.Config, secret []byte, dir string) *runtimeState {
 	difficulty := presetFor(cfg.Level).difficulty
-	state := &runtimeState{startedAt: time.Now(), panelToken: cfg.PanelToken, detector: detect.New(),
+	state := &runtimeState{dir: dir, startedAt: time.Now(), panelToken: cfg.PanelToken, detector: detect.New(),
 		limits: make(map[core.ProtectionLevel]*ratelimit.Limiter), classifiers: make(map[config.AIModelTier]localmodel.Classifier)}
 	if dir == "" {
 		state.registry = endpoint.NewRegistry(endpoint.DefaultConfig())

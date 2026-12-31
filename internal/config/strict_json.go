@@ -29,12 +29,16 @@ var knownJSONKeys = map[string]bool{
 	"listen": true, "panel_listen": true, "level": true,
 	"ruleset": true, "body_inspect_limit_kb": true, "zones": true,
 	"challenge_secret": true, "trust_proxy": true,
+	"challenge_browser_signals": true, "psl_file": true,
+	"rule_updates": true, "public_key": true, "channel": true, "canary_percent": true,
 	"trusted_proxy_hops": true, "panel_token": true,
 	"ai_defense": true,
 	// core.ZoneConfig / core.Site
 	"zone": true, "sites": true, "host": true, "upstream": true,
 	// core.Site / core.Location nginx-semantics extension
 	"upstreams": true, "locations": true, "path": true,
+	"health_check": true, "interval_seconds": true,
+	"failure_threshold": true, "success_threshold": true,
 	"modifier": true, "url": true, "weight": true, "backup": true,
 	"max_fails": true, "fail_timeout_seconds": true,
 	"slow_start_seconds": true, "max_conns": true,

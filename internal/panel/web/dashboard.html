@@ -228,7 +228,7 @@
 <!-- ============ Zone 子域名 ============ -->
 <section class="page" id="page-zone-sites">
 <div class="page-head"><h1>子域名</h1>
-<p class="page-desc">{{if $zone}}{{$zone}} 下受保护的主机名。{{end}}社区版每 Zone 最多 {{.Config.MaxSites}} 个，通配符主机名（*.{{if $zone}}{{$zone}}{{else}}example.com{{end}}）不支持；超限的新增会被单独拒绝，已有子域名保护不受影响。</p></div>
+<p class="page-desc">{{if $zone}}{{$zone}} 下受保护的主机名。{{end}}仅转发逐个列出的 Host；未列出的 Host（包括同 Zone 的子域名）在代理入口返回 404。社区版每 Zone 最多 {{.Config.MaxSites}} 个，不支持通配符；超限的新增会被单独拒绝，已有子域名保护不受影响。</p></div>
 <div class="card">
   <div class="card-head"><h2>主机名列表</h2><span class="card-note">已用 {{len .Config.Sites}} / {{.Config.MaxSites}}{{template "usageBar" .}}</span>
   <span class="card-actions"><button type="button" class="btn-add" data-modal-open="add-site-modal" aria-haspopup="dialog" aria-controls="add-site-modal"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>添加子域名</button></span></div>
@@ -264,6 +264,7 @@
   <dl class="kv-list">
     <div class="kv"><dt>当前预设</dt><dd>{{template "rulesetLabel" .}}</dd></div>
     <div class="kv"><dt>CRS 版本（底座）</dt><dd>{{if .System.CRSVersion}}{{.System.CRSVersion}}{{else}}4.32.0{{end}}</dd></div>
+    <div class="kv"><dt>离线签名规则</dt><dd>{{if .System.RuleUpdates.Enabled}}{{.System.RuleUpdates.Channel}} · {{.System.RuleUpdates.Status}}{{with .System.RuleUpdates.Version}} · {{.}}{{end}}{{if .System.RuleUpdates.Sequence}} · 序号 {{.System.RuleUpdates.Sequence}} · {{.System.RuleUpdates.RuleCount}} 条 · {{.System.RuleUpdates.CanaryPercent}}%{{end}}{{if .System.RuleUpdates.Expired}} · 已过期，保护继续{{end}}{{else}}关闭{{end}}</dd></div>
     <div class="kv"><dt>CRS 筛选子集规则</dt><dd>{{if .System.Configured}}{{num (i64 .System.CRSRuleCount)}} 条{{else}}未接入{{end}}</dd></div>
     <div class="kv"><dt>自有规则</dt><dd>{{if .System.Configured}}{{num (i64 .System.OwnRuleCount)}} 条{{else}}未接入{{end}}</dd></div>
     <div class="kv"><dt>请求体检查上限</dt><dd>{{if .Config.BodyInspectLimitKB}}{{.Config.BodyInspectLimitKB}} KiB{{else}}64 KiB（默认）{{end}}</dd></div>
@@ -347,7 +348,7 @@
     <label>本地模型档位
       <select name="ai_model_tier" {{if not .Config.Configured}}disabled{{end}}>
         <option value="classifier" {{if eq .Config.AIModelTier "classifier"}}selected{{end}}>classifier（默认分类器）</option>
-        <option value="small-llm" {{if eq .Config.AIModelTier "small-llm"}}selected{{end}}>small-llm（小语言模型）</option>
+        <option value="small-llm" {{if eq .Config.AIModelTier "small-llm"}}selected{{end}}>small-llm（已推迟，仅启发式）</option>
       </select></label>
     <label>未知 API 策略（不在端点清单内的 API 形请求）
       <select name="unknown_api_policy" {{if not .Config.Configured}}disabled{{end}}>
@@ -420,6 +421,7 @@
     <div class="kv"><dt>验证方式</dt><dd>原创 PoW（工作量证明）</dd></div>
     <div class="kv"><dt>当前保护等级</dt><dd>{{levelLabel .Level}}</dd></div>
     <div class="kv"><dt>PoW 难度（前导零位数）</dt><dd>{{if .System.ChallengeDifficulty}}{{.System.ChallengeDifficulty}}{{else}}未接入{{end}}</dd></div>
+    <div class="kv"><dt>浏览器环境信号</dt><dd>{{if .System.BrowserSignals}}开启 · 本机校验，额外 0–3 位{{else}}关闭{{end}}</dd></div>
     <div class="kv"><dt>累计挑战处置</dt><dd>{{num .Stats.Challenged}}</dd></div>
   </dl>
 </div>
@@ -551,6 +553,12 @@
     <div class="kv"><dt>规则集</dt><dd>{{template "rulesetLabel" .}}</dd></div>
     <div class="kv"><dt>AI 防御</dt><dd>{{template "aiStateLine" .}}</dd></div>
   </dl>
+</div>
+<div class="card">
+  <div class="card-head"><h2>上游健康状态</h2></div>
+  {{if .System.Upstreams}}<table><thead><tr><th>主机 / 位置</th><th>上游</th><th>主动探活</th><th>被动停用</th><th>可选</th></tr></thead><tbody>
+  {{range .System.Upstreams}}<tr><td>{{.Host}} {{.Location}}</td><td>{{.Origin}}{{if .Backup}}（备用）{{end}}</td><td>{{.ActiveStatus}}</td><td>{{if .PassiveDown}}是{{else}}否{{end}}</td><td>{{if .Available}}是{{else}}否{{end}}</td></tr>{{end}}
+  </tbody></table>{{else}}<p class="note">未配置上游。</p>{{end}}
 </div>
 </section>
 

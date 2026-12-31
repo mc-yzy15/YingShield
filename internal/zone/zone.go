@@ -12,8 +12,8 @@
 // an unlisted suffix into one zone. That grouping can let one
 // Community zone slot cover several unrelated registrable domains
 // under an unlisted public/private suffix, so the table is only a
-// mitigation: closing the hole needs the full PSL (ICANN + private,
-// wildcard and exception rules), adopted after a license check.
+// mitigation when no PSL data file is configured. LoadPSL supports
+// an operator-supplied full list (ICANN and private sections).
 package zone
 
 import (

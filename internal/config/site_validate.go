@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -22,6 +23,22 @@ import (
 
 	"github.com/mc-yzy15/YingShield/internal/core"
 )
+
+func validateHealthCheck(check *core.UpstreamHealthCheck, hasPool bool) error {
+	if check == nil {
+		return nil
+	}
+	path, err := url.ParseRequestURI(check.Path)
+	if !hasPool || err != nil || !strings.HasPrefix(check.Path, "/") || strings.HasPrefix(check.Path, "//") ||
+		strings.ContainsAny(check.Path, "?#\\") || path.RawQuery != "" {
+		return fmt.Errorf("health_check requires a local upstream pool and an absolute origin path without query or fragment")
+	}
+	if check.IntervalSeconds < 0 || check.IntervalSeconds > 3600 || check.TimeoutSeconds < 0 || check.TimeoutSeconds > 30 ||
+		check.FailureThreshold < 0 || check.FailureThreshold > 20 || check.SuccessThreshold < 0 || check.SuccessThreshold > 20 {
+		return fmt.Errorf("health_check interval_seconds, timeout_seconds or thresholds out of range (max 3600, 30 and 20)")
+	}
+	return nil
+}
 
 // Caps that keep a config file from describing an absurd data
 // plane. They are far above any real nginx server block.
@@ -118,6 +135,9 @@ func validateSiteNginx(s core.Site, listenHost string, listenPort int, panelHost
 	if err := ctx.validatePool("upstream", s.Upstream, "upstreams", s.Upstreams); err != nil {
 		return err
 	}
+	if err := validateHealthCheck(s.HealthCheck, s.Upstream != "" || len(s.Upstreams) != 0); err != nil {
+		return fmt.Errorf("config: site %q: %w", s.Host, err)
+	}
 	if err := ctx.validateOptions("site", &s.SiteOptions, s.Root); err != nil {
 		return err
 	}
@@ -152,6 +172,9 @@ func validateSiteNginx(s core.Site, listenHost string, listenPort int, panelHost
 		seenLocations[key] = true
 		if err := ctx.validatePool(where+".upstream", loc.Upstream, where+".upstreams", loc.Upstreams); err != nil {
 			return err
+		}
+		if err := validateHealthCheck(loc.HealthCheck, loc.Upstream != "" || len(loc.Upstreams) != 0); err != nil {
+			return fmt.Errorf("config: site %q %s: %w", s.Host, where, err)
 		}
 		effectiveRoot := loc.Root
 		if effectiveRoot == "" {

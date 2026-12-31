@@ -54,7 +54,7 @@ AI 防御的配置结构已定义在 `internal/config/ai.go`
 | --- | --- | --- | --- |
 | `enabled` | `true` / `false` | `true` | 总开关。关掉后不运行模型、不发云端调用；其余字段仍须通过配置校验 |
 | `mode` | `local` / `cloud` / `off` | `local` | 普通构建的 `cloud` 尚未开通，配置校验报错。没有自定义端点选项，见 6.1 |
-| `model_tier` | `classifier` / `small-llm` | `classifier` | 本地模型档位，资源预估见第 4 节；`cloud` / `off` 时忽略 |
+| `model_tier` | `classifier` / `small-llm` | `classifier` | `small-llm` 已推迟，仅走本地启发式，不下载也不推理；`cloud` / `off` 时忽略 |
 | `endpoint_discovery` | `true` / `false` | `true` | 从真实流量学习 API 端点清单（含未声明的影子 API），用于区分已知端点与未知 API 形态请求。轻量内存清单，不跑模型、不额外下载 |
 | `unknown_api_policy` | `challenge` / `score` / `block` | `challenge` | 未知 API 形态请求的处置：人机验证 / 计分 / 直接拒绝。`score` 不关闭流水线的其它挑战和拦截，见第 9 节 |
 | `cloud_api_key` | 字符串 | 空 | 瀛光 AI 云端模型的 API key，`cloud` 模式必填，见 6.3 |
@@ -98,7 +98,7 @@ AI 防御的配置结构已定义在 `internal/config/ai.go`
 | 路径 | 工件大小 | 内存 / 延迟 | 状态 |
 | --- | --- | --- | --- |
 | `classifier` INT8 ONNX | 181,454,871 字节 | 共享 1.5-CPU VM、单推理线程：峰值进程 RSS 约 320 MB（含 Python/ORT），seq64 约 40 ms、seq190 约 126 ms | 非目标硬件 SLA；Go 进程内存会有差异 |
-| `small-llm` 候选 | 约 300–400 MB（估算） | 约 1 GB（估算） | 异步路径未实现 |
+| `small-llm`（已推迟） | 约 300–400 MB（研究估算） | 约 1 GB（研究估算） | 无下载与异步推理，仅启发式降级 |
 | `cloud` / `off` | 不下载本地模型 | 无本地模型内存 | 云端仍是占位 |
 
 本地和云端共用每分钟 60 次的检查预算策略；冷启动或突发触发时，

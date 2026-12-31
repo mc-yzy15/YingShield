@@ -42,6 +42,9 @@ type poolServer struct {
 	downUntil     time.Time
 	recoveredAt   time.Time
 	active        int
+	probeFailures int
+	probePasses   int
+	probeDown     bool
 }
 
 func (s *poolServer) addr() string { return s.target.Host }
@@ -150,7 +153,7 @@ func (p *upstreamPool) pickFrom(tier []*poolServer, lb, key string, exclude map[
 		if exclude[srv] {
 			continue
 		}
-		if now.Before(srv.downUntil) {
+		if srv.probeDown || now.Before(srv.downUntil) {
 			continue
 		}
 		if !ignoreMaxConns && srv.cfg.MaxConns > 0 && srv.active >= srv.cfg.MaxConns {
@@ -820,6 +823,9 @@ func (t *http10Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
+	dialed := conn
+	stop := context.AfterFunc(req.Context(), func() { _ = dialed.Close() })
+	defer stop()
 	if req.URL.Scheme == "https" {
 		cfg := t.tlsConfig
 		if cfg == nil {

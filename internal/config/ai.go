@@ -108,13 +108,10 @@ type AIDefenseConfig struct {
 	// billed per call, suspicious-request summaries leave this
 	// machine) or "off". Empty means the default.
 	Mode AIMode `json:"mode"`
-	// ModelTier selects the local model size: "classifier"
+	// ModelTier selects the local model tier: "classifier"
 	// (default; measured ~181 MB download, ~320 MB memory, ~40 ms
-	// per inspection at seq 64) or "small-llm" (estimated
-	// ~400 MB download, ~1 GB memory, 0.5-2 seconds per inspection,
-	// asynchronous). Both are capped at 1 CPU core and only run on
-	// unusual requests. Ignored in cloud and off modes. Empty means
-	// the default.
+	// per inspection at seq 64) or "small-llm" (deferred; only the
+	// heuristic runs). Ignored in cloud and off modes.
 	ModelTier AIModelTier `json:"model_tier"`
 	// EndpointDiscovery (default on) learns the API endpoint
 	// inventory from observed traffic so unknown API-shaped
@@ -223,10 +220,7 @@ func (a *AIDefenseConfig) ResourceSummary() string {
 	case AIModeLocal:
 		switch a.ModelTier {
 		case AIModelSmallLLM:
-			return "Estimated resource use (local small-llm): ~400 MB one-time model download, " +
-				"~1 GB memory while loaded, capped at 1 CPU core, ~0.5-2 seconds per inspection " +
-				"run asynchronously off the request path. Only unusual or unknown-API requests " +
-				"are inspected; ordinary traffic never reaches the model, and nothing leaves this machine."
+			return "Local small-llm is deferred: no model download or inference. Only the local heuristic runs."
 		default: // classifier, including an unvalidated empty tier
 			return "Resource use (local classifier, measured 2026-12-31): ~181 MB one-time model download, " +
 				"~320 MB memory while loaded, capped at 1 CPU core, ~40 ms per " +

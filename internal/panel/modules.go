@@ -128,22 +128,47 @@ type EndpointProvider interface {
 // composition and event-store occupancy. Zero/empty fields render
 // as "未接入" rather than as plausible values.
 type SystemStatus struct {
-	Configured          bool      `json:"configured"`
-	Version             string    `json:"version,omitempty"`
-	StartedAt           time.Time `json:"started_at,omitempty"`
-	UptimeSeconds       int64     `json:"uptime_seconds,omitempty"`
-	Listen              string    `json:"listen,omitempty"`
-	PanelListen         string    `json:"panel_listen,omitempty"`
-	Ruleset             string    `json:"ruleset,omitempty"` // filtered / off
-	OwnRuleCount        int       `json:"own_rule_count,omitempty"`
-	CRSRuleCount        int       `json:"crs_rule_count,omitempty"`
-	CRSVersion          string    `json:"crs_version,omitempty"`
-	RateLimitPerWindow  int       `json:"rate_limit_per_window,omitempty"`
-	RateWindowSeconds   int       `json:"rate_window_seconds,omitempty"`
-	ChallengeDifficulty int       `json:"challenge_difficulty,omitempty"`
-	EventCapacity       int       `json:"event_capacity,omitempty"`
-	EventRetained       int       `json:"event_retained,omitempty"`
-	EventDropped        uint64    `json:"event_dropped,omitempty"`
+	Configured          bool             `json:"configured"`
+	Version             string           `json:"version,omitempty"`
+	StartedAt           time.Time        `json:"started_at,omitempty"`
+	UptimeSeconds       int64            `json:"uptime_seconds,omitempty"`
+	Listen              string           `json:"listen,omitempty"`
+	PanelListen         string           `json:"panel_listen,omitempty"`
+	Ruleset             string           `json:"ruleset,omitempty"` // filtered / off
+	OwnRuleCount        int              `json:"own_rule_count,omitempty"`
+	CRSRuleCount        int              `json:"crs_rule_count,omitempty"`
+	CRSVersion          string           `json:"crs_version,omitempty"`
+	RateLimitPerWindow  int              `json:"rate_limit_per_window,omitempty"`
+	RateWindowSeconds   int              `json:"rate_window_seconds,omitempty"`
+	ChallengeDifficulty int              `json:"challenge_difficulty,omitempty"`
+	BrowserSignals      bool             `json:"challenge_browser_signals"`
+	Upstreams           []UpstreamStatus `json:"upstreams,omitempty"`
+	RuleUpdates         RuleUpdateStatus `json:"rule_updates"`
+	EventCapacity       int              `json:"event_capacity,omitempty"`
+	EventRetained       int              `json:"event_retained,omitempty"`
+	EventDropped        uint64           `json:"event_dropped,omitempty"`
+}
+
+type UpstreamStatus struct {
+	Host         string `json:"host"`
+	Location     string `json:"location,omitempty"`
+	Origin       string `json:"origin"`
+	Backup       bool   `json:"backup"`
+	ActiveStatus string `json:"active_status"`
+	PassiveDown  bool   `json:"passive_down"`
+	Available    bool   `json:"available"`
+}
+
+type RuleUpdateStatus struct {
+	Enabled       bool       `json:"enabled"`
+	Channel       string     `json:"channel,omitempty"`
+	Status        string     `json:"status"`
+	Sequence      uint64     `json:"sequence,omitempty"`
+	Version       string     `json:"version,omitempty"`
+	RuleCount     int        `json:"rule_count,omitempty"`
+	CanaryPercent int        `json:"canary_percent"`
+	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+	Expired       bool       `json:"expired"`
 }
 
 // SystemProvider supplies the system status snapshot.

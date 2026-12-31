@@ -123,7 +123,7 @@ func TestAIDefenseResourceSummary(t *testing.T) {
 		{"classifier", DefaultAIDefense(),
 			[]string{"181 MB", "320 MB", "1 CPU core", "40 ms"}},
 		{"small-llm", AIDefenseConfig{Enabled: true, Mode: AIModeLocal, ModelTier: AIModelSmallLLM},
-			[]string{"400 MB", "1 GB", "1 CPU core", "0.5-2 seconds", "asynchronously"}},
+			[]string{"deferred", "no model download or inference", "heuristic"}},
 		{"cloud", AIDefenseConfig{Enabled: true, Mode: AIModeCloud, CloudAPIKey: "k"},
 			[]string{"no local", "billed per call", "leaves this machine"}},
 		{"off", AIDefenseConfig{Enabled: true, Mode: AIModeOff},

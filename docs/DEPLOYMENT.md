@@ -53,7 +53,8 @@ docker build -t yingshield:local .
   JSON 之后有多余内容同样报错。
 - 保护等级及粗粒度策略可从面板立即应用，或修改文件后通过面板重读 / `SIGHUP` 生效；详见[运行操作](OPERATIONS.md)。
 - 社区版限制在校验阶段强制执行：最多 1 个 zone、最多 10 个
-  主机名、不支持通配符主机名。
+  主机名、不支持通配符主机名。只有逐个列在 `sites` 的 Host 会被
+  保护并转发；同 Zone 未列出的子域名在代理入口直接返回 404。
 
 ### 2.1 配置项参考
 
@@ -65,6 +66,9 @@ docker build -t yingshield:local .
 | `ruleset` | string | `filtered` | `filtered`（原创规则 + CRS）或 `off` |
 | `body_inspect_limit_kb` | int | `64` | 请求体检查前缀上限，最大 1024 KiB |
 | `strict_body_inspection` | bool | `false` | 拒绝无法完整检查的请求体（413/415），而不是计分并进入正常裁决 |
+| `challenge_browser_signals` | bool | `false` | 挑战页提交四位环境信号，由服务器加 0–3 位 PoW；不采集指纹原文 |
+| `psl_file` | string | 空 | 可选官方 PSL `.dat` 路径（相对配置目录）；未配置使用内置子集 |
+| `rule_updates` | object | 关闭 | `public_key`（base64 Ed25519 公钥）、`channel`（默认 `stable`）、`canary_percent`（默认 `0`） |
 | `panel_token` | string | 自动生成 | 至少 16 个可见 ASCII 字符，不含空格；默认保存于 `state_dir/panel-token`（见 §4） |
 | `state_dir` | string | `yingshield-state` | 相对路径以配置目录为基准；`-` 禁用持久化，此时必须配置面板令牌 |
 | `trust_proxy` | bool | `false` | 启用全局 `X-Forwarded-For` 信任，见 §3.3 |
@@ -104,6 +108,7 @@ docker build -t yingshield:local .
 | `sites[].upstream` | 单个源站；带 host 的 `http://` 或 `https://` URL，禁止凭据、query 或 fragment |
 | `sites[].upstreams[]` | 源站池；`url`、`weight`、`backup`、`max_fails`、`fail_timeout_seconds`、`slow_start_seconds`、`max_conns` |
 | `sites[].locations[]` | 路径路由；`path`、`modifier`、`upstream`、`upstreams` 及可覆盖的代理选项 |
+| 站点或独立 location 的 `health_check` | 主动探活：`path`，可选 `interval_seconds`、`timeout_seconds`、`failure_threshold`、`success_threshold` |
 | 站点路由与文件 | `upstream_lb`、`upstream_hash_key`、`root`、`index`、`autoindex`、`autoindex_format`、`autoindex_localtime`、`try_files`、`return`、`rewrites`、`error_pages` |
 | 代理与连接 | `proxy`（含转发、重试、TLS 与缓存）、`proxy_set_headers`、`proxy_timeouts`、`client_max_body_bytes`、`client_header_timeout_seconds`、`client_body_timeout_seconds`、`client_header_buffer_bytes`、`client_body_buffer_bytes`、`keepalive_timeout_seconds`、`keepalive_requests` |
 | 响应与内容 | `add_headers`、`add_trailers`、`gzip`、`expires`、`etag`、`charset`、`charset_types`、`types`、`default_type` |
@@ -152,6 +157,24 @@ cookie 在重启后全部失效，用户会被重新挑战。
 | `medium` | 60 | 300 次/分钟 | 18 |
 | `high` | 40 | 180 次/分钟 | 20 |
 | `under_attack` | 20 | 60 次/分钟 | 22 |
+
+### 2.4 浏览器信号与主动探活
+
+- 仅在显示挑战页时收集 `webdriver`、JS 特性、Canvas 2D 上下文和 WebGL API 的布尔存在性；不读像素、不取 GPU 型号，不存储或外发信号。缺少能力加一位 PoW，`webdriver=true` 加两位；启用后必须通过同源 JSON POST 兑换，不接受备用证明 cookie。信号可伪造，不能用作身份或机器人证明；真实设备通过率尚未验证。
+- 在拥有独立 upstream 池的站点或 location 中加入 `"health_check":{"path":"/ready","interval_seconds":10,"timeout_seconds":2,"failure_threshold":2,"success_threshold":1}`。这些数字也是默认值（填 `0` 使用默认）；上限分别为 3600 秒、30 秒及 20 次。继承池的 location 共用站点探活。
+- 使用配置的上游连接安全策略对每个主/备源站发 GET；`path` 从源站根开始，Host 为配置的站点主机名。不随访问者转发请求头、不跟随重定向，仅 2xx 算成功。探活和被动停用独立，任一停用即跳过；池耗尽且无可用备用时返回 502。初始在阈值触发前仍可选。面板「系统状态」显示两类状态。
+
+### 2.5 加载和刷新 PSL
+
+本仓库暂未附官方全量快照。部署方可获取[官方 `public_suffix_list.dat`](https://publicsuffix.org/list/public_suffix_list.dat)，按上游提交或版本钉版，保留文件头及 MPL-2.0 声明，并记录来源和 SHA-256。将数据放在版本化的部署目录（例如 `data/public_suffix_list.dat`），配置 `"psl_file":"data/public_suffix_list.dat"`。加载包括 ICANN 与 PRIVATE 两段，支持 `*.`、`!` 和 IDN；站点 Host 仍须写成 ASCII/Punycode。PSL 通配规则只判定注册域，不是 Host 通配路由。
+
+更新时先在副本检查已有 Zone/站点边界，再原子替换数据文件并重读配置；重读失败保留旧一代。显式配置缺失或格式错误的文件会报错，不会静默退回内置子集；只有未配置路径才使用内置表。随制品再分发快照时应一并保留上游数据许可和来源。见 [PSL 调研](PSL-RESEARCH.md)。
+
+### 2.6 离线签名规则
+
+用受信来源的 Ed25519 公钥启用；`state_dir` 必须持久化。先运行 `yingshield rules verify -config yingshield.json PACK SIG`，再停实例运行 `yingshield rules import -config yingshield.json PACK SIG` 后启动。默认先以 `canary_percent: 0` 暂存，之后按运维观测逐步提高至 `100`（配置重读）。回滚需停实例运行 `yingshield rules rollback -config yingshield.json` 后启动；签名包、上一版、序号高水位随状态目录保留。详见[规则包格式与限制](RULE-UPDATE-CHANNEL.md#当前实现离线核心)。
+
+`small-llm` 已推迟，仅使用启发式降级；不下载、不运行小 LLM。HTTP/3、集群、威胁情报、CRS PL 分级和真实流量验收不在本批。
 
 ## 3. 部署拓扑
 

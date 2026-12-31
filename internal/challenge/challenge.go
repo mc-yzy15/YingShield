@@ -232,6 +232,10 @@ func VerifyForHost(secret []byte, host, challenge, nonce string) bool {
 }
 
 func verify(secret []byte, host, challenge, nonce string) bool {
+	return verifyWithExtra(secret, host, challenge, nonce, 0)
+}
+
+func verifyWithExtra(secret []byte, host, challenge, nonce string, extra int) bool {
 	if !validSecret(secret) || nonce == "" || len(nonce) > 64 {
 		return false
 	}
@@ -243,7 +247,7 @@ func verify(secret []byte, host, challenge, nonce string) bool {
 		return false
 	}
 	sum := sha256.Sum256([]byte(challenge + ":" + nonce))
-	return LeadingZeroBits(sum[:]) >= difficulty
+	return LeadingZeroBits(sum[:]) >= difficulty+extra
 }
 
 // normalizeHost lowercases a host, strips any port and trailing dot.

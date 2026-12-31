@@ -29,7 +29,7 @@ package modeldl
 // (tag "model", 2026-12-31) together with vocab.txt;
 // DefaultClassifier.URL points at that asset and the pinned
 // SHA256 remains the trust root (Download fails closed on any
-// mismatch). OptionalSmallLLM is not pinned at all yet.
+// mismatch). OptionalSmallLLM is a deferred research entry without a pin.
 //
 // All resource figures are estimates (see ResourceEstimate), sized
 // for a 1-CPU-core budget on ordinary server hardware.
@@ -176,23 +176,20 @@ var DefaultClassifierVocab = ModelSpec{
 	FileName:  "vocab.txt",
 }
 
-// OptionalSmallLLM is an optional, heavier second opinion: a
-// Qwen2.5-0.5B-Instruct GGUF build at Q4 quantization. It is NOT the
-// default and must only run asynchronously (sampled/escalated
-// traffic, offline re-checks), never inline on the request path.
+// OptionalSmallLLM is a deferred research candidate, not a supported
+// download or runtime. Any future evaluation of the Q4 GGUF build
+// must be asynchronous, never inline on the request path.
 //
 // Estimates: ~300-400 MB download at Q4, ~1 GB resident memory,
 // capped at 1 CPU core, ~0.5-2 s per inference. All figures are
 // estimates to re-measure before quoting.
 var OptionalSmallLLM = ModelSpec{
 	Name:    "qwen2.5-0.5b-instruct-gguf-q4",
-	Version: "unpinned", // TODO(pin): fixed Hugging Face revision + Q4 file
+	Version: "deferred",
 	URL:     "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF",
-	// TODO(pin): SHA256 of the pinned GGUF artifact. Empty on
-	// purpose; never fabricate a hash.
+	// No pinned artifact or checksum while the candidate is deferred.
 	SHA256: "",
-	// TODO(pin): exact byte size of the pinned artifact. Zero means
-	// unknown; the ~300-400 MB range lives in Resources.
+	// The exact artifact size is unknown.
 	SizeBytes: 0,
 	License:   "Apache-2.0",
 	FileName:  "qwen2.5-0.5b-instruct-q4.gguf",
