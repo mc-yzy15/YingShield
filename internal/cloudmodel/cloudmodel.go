@@ -34,13 +34,14 @@ import (
 	"unicode/utf8"
 )
 
-// vendorEndpoint is the Yingguang AI (瀛光AI) cloud-model channel
-// endpoint. It is a vendor-issued placeholder constant: the real
-// channel address is issued by the vendor (厂商配置下发) and baked
-// in at build/release time. It is deliberately not configurable by
-// users — see the package comment. No real credential lives here;
-// the API key is supplied per-deployment via Config.APIKey.
-const vendorEndpoint = "https://ai.example.invalid/v1/chat/completions"
+var vendorEndpoint string
+
+func ValidateVendorChannel(key string) error {
+	if vendorEndpoint == "" || !strings.HasPrefix(vendorEndpoint, "https://") || validateEndpoint(vendorEndpoint) != nil {
+		return fmt.Errorf("Yingguang cloud mode is not available in this build (no provisioned Yingguang channel); cloud_api_key alone cannot enable it; use local or off")
+	}
+	return validateToken("cloud_api_key", key)
+}
 
 // Limits. The provider runs in the request path of a WAF, so every
 // dimension is bounded: how long it may wait, how much it may read,
@@ -186,6 +187,8 @@ func New(cfg Config) (*Provider, error) {
 			return nil, err
 		}
 		endpoint = cfg.CustomEndpoint
+	} else if err := ValidateVendorChannel(cfg.APIKey); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 
 	return &Provider{

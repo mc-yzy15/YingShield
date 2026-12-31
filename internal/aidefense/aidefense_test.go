@@ -47,45 +47,25 @@ func pinNoLocalModel(t *testing.T) {
 	t.Setenv(envLocalVocabPath, "/nonexistent/yingshield-test/vocab.txt")
 }
 
-// Cloud mode with a valid key constructs the cloud provider
-// (model name supplied): ProviderName and aicheck stats both say
-// cloud, nothing degraded.
-func TestCloudModeServesCloud(t *testing.T) {
+func TestCloudModeFailsWithoutProvisionedChannel(t *testing.T) {
 	pinNoLocalModel(t)
 	cfg := config.DefaultAIDefense()
 	cfg.Mode = config.AIModeCloud
 	cfg.CloudAPIKey = "test-key"
 	m := New(cfg)
-	if m == nil {
-		t.Fatal("cloud module is nil")
-	}
-	if m.ProviderName() != "cloud (Yingguang-provided)" {
-		t.Errorf("ProviderName = %q, want cloud", m.ProviderName())
-	}
-	if got := m.AIStats().Provider; got != "cloud-yingguang" {
-		t.Errorf("stats provider = %q, want cloud-yingguang", got)
+	if m != nil {
+		t.Fatal("unprovisioned cloud mode must not construct a provider or fall back")
 	}
 }
 
-// Cloud mode whose provider cannot be constructed (invalid key)
-// must report degraded everywhere, never claim cloud while the
-// local heuristic serves.
-func TestCloudModeInvalidKeyDegraded(t *testing.T) {
+func TestCloudModeInvalidKeyDoesNotFallBack(t *testing.T) {
 	pinNoLocalModel(t)
 	cfg := config.DefaultAIDefense()
 	cfg.Mode = config.AIModeCloud
 	cfg.CloudAPIKey = "bad key with spaces"
 	m := New(cfg)
-	if m == nil {
-		t.Fatal("cloud module is nil")
-	}
-	for _, name := range []string{m.ProviderName(), m.AIStats().Provider} {
-		if !strings.Contains(name, "degraded") || !strings.Contains(name, "heuristic") {
-			t.Errorf("provider name %q must say degraded + heuristic", name)
-		}
-		if strings.HasPrefix(name, "cloud") {
-			t.Errorf("provider name %q claims cloud while degraded", name)
-		}
+	if m != nil {
+		t.Fatal("cloud mode with an invalid key must not fall back")
 	}
 }
 

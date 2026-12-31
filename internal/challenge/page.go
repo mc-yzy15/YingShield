@@ -80,20 +80,24 @@ func New(secret []byte, difficulty int) *Challenger {
 const MinDifficulty = 8
 
 func (c *Challenger) difficulty() int {
+	return clampDifficulty(c.Difficulty)
+}
+
+func clampDifficulty(difficulty int) int {
 	// One clamped value feeds both Issue and the page's JS.
 	// Previously Difficulty > MaxDifficulty issued a 32-bit
 	// challenge while the page told JS to solve the raw value,
 	// which could never finish.
-	if c.Difficulty == 0 {
+	if difficulty == 0 {
 		return DefaultDifficulty
 	}
-	if c.Difficulty < MinDifficulty {
+	if difficulty < MinDifficulty {
 		return MinDifficulty
 	}
-	if c.Difficulty > MaxDifficulty {
+	if difficulty > MaxDifficulty {
 		return MaxDifficulty
 	}
-	return c.Difficulty
+	return difficulty
 }
 
 func (c *Challenger) challengeTTL() time.Duration {
@@ -131,6 +135,16 @@ func (c *Challenger) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 //     verifies the proof and, on success, sets the signed,
 //     host-bound verified cookie (204). Failure is 403.
 func (c *Challenger) ChallengePage(w http.ResponseWriter, r *http.Request) {
+	c.challengePage(w, r, c.difficulty())
+}
+
+func (c *Challenger) HandlerForDifficulty(difficulty int) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c.challengePage(w, r, clampDifficulty(difficulty))
+	})
+}
+
+func (c *Challenger) challengePage(w http.ResponseWriter, r *http.Request, difficulty int) {
 	if !validSecret(c.Secret) {
 		http.Error(w, "challenge unavailable", http.StatusInternalServerError)
 		return
@@ -139,7 +153,7 @@ func (c *Challenger) ChallengePage(w http.ResponseWriter, r *http.Request) {
 		c.verifySubmission(w, r)
 		return
 	}
-	challenge, _ := IssueForHost(c.Secret, r.Host, c.difficulty(), c.challengeTTL())
+	challenge, _ := IssueForHost(c.Secret, r.Host, difficulty, c.challengeTTL())
 	if challenge == "" {
 		http.Error(w, "challenge unavailable", http.StatusInternalServerError)
 		return
@@ -156,7 +170,7 @@ func (c *Challenger) ChallengePage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.WriteHeader(http.StatusOK)
-	fmt.Fprintf(w, challengePageHTML, challengeJSON, c.difficulty(), cookieNameJSON)
+	fmt.Fprintf(w, challengePageHTML, challengeJSON, difficulty, cookieNameJSON)
 }
 
 func (c *Challenger) verifySubmission(w http.ResponseWriter, r *http.Request) {

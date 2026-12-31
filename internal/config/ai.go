@@ -3,6 +3,8 @@ package config
 import (
 	"fmt"
 	"strings"
+
+	"github.com/mc-yzy15/YingShield/internal/cloudmodel"
 )
 
 // AIMode is the coarse Community Edition choice of where AI inspection
@@ -196,8 +198,10 @@ func (a *AIDefenseConfig) Validate() error {
 	if !a.UnknownAPIPolicy.Valid() {
 		return fmt.Errorf("config: invalid ai unknown_api_policy %q (want challenge, score or block; per-endpoint policies require a commercial edition)", a.UnknownAPIPolicy)
 	}
-	if a.Mode == AIModeCloud && a.CloudAPIKey == "" {
-		return fmt.Errorf("config: ai cloud mode requires cloud_api_key (the key for the cloud model provided by Yingguang AI; a custom cloud endpoint or bring-your-own model is negotiable on Enterprise plans only)")
+	if a.Mode == AIModeCloud {
+		if err := cloudmodel.ValidateVendorChannel(a.CloudAPIKey); err != nil {
+			return fmt.Errorf("config: ai_defense: %w", err)
+		}
 	}
 	return nil
 }

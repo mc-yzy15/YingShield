@@ -53,15 +53,13 @@ AI 防御的配置结构已定义在 `internal/config/ai.go`
 | 字段 | 取值 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `enabled` | `true` / `false` | `true` | 总开关。关掉后不运行模型、不发云端调用；其余字段仍须通过配置校验 |
-| `mode` | `local` / `cloud` / `off` | `local` | 检查在哪跑。没有自定义端点选项，见 6.1 |
+| `mode` | `local` / `cloud` / `off` | `local` | 普通构建的 `cloud` 尚未开通，配置校验报错。没有自定义端点选项，见 6.1 |
 | `model_tier` | `classifier` / `small-llm` | `classifier` | 本地模型档位，资源预估见第 4 节；`cloud` / `off` 时忽略 |
 | `endpoint_discovery` | `true` / `false` | `true` | 从真实流量学习 API 端点清单（含未声明的影子 API），用于区分已知端点与未知 API 形态请求。轻量内存清单，不跑模型、不额外下载 |
 | `unknown_api_policy` | `challenge` / `score` / `block` | `challenge` | 未知 API 形态请求的处置：人机验证 / 计分 / 直接拒绝。`score` 不关闭流水线的其它挑战和拦截，见第 9 节 |
 | `cloud_api_key` | 字符串 | 空 | 瀛光 AI 云端模型的 API key，`cloud` 模式必填，见 6.3 |
 
-> 配置只在启动时读取一次，不支持热加载，任何 AI 配置变更都
-> 需要重启进程（与 [DEPLOYMENT.md](DEPLOYMENT.md) 第 2 节
-> 一致）。未知字段仍会被拒绝启动。
+> 粗粒度 AI 预设可在面板保存生效，或通过 `SIGHUP` 重读；本地模型目录变更仍需重启，详见[运行操作](OPERATIONS.md)。
 
 ## 3. 本地模型：下载目录与权限
 
@@ -152,13 +150,15 @@ AI 防御的配置结构已定义在 `internal/config/ai.go`
 
 ### 6.3 key 的配置与保管
 
+社区发行构建未开通瀛光渠道，即使填写 key 也不能启用云端模式；不会静默改用本地模型。以下仅适用于由瀛光注入正式渠道的构建：
+
 ```json
 {
   "ai_defense": {
     "enabled": true,
     "mode": "cloud",
     "unknown_api_policy": "score",
-    "cloud_api_key": "<瀛光 AI 下发的 key>"
+    "cloud_api_key": "env:YINGGUANG_API_KEY"
   }
 }
 ```
@@ -170,10 +170,7 @@ AI 防御的配置结构已定义在 `internal/config/ai.go`
 - 配置文件含 key 后权限必须收紧：`0600`（或 `0640 root:yingshield`
   与 [DEPLOYMENT.md](DEPLOYMENT.md) 第 5 节一致）。程序启动时会
   对组/其他可读的配置文件打印警告，不要忽略。
-- 不要把 key 写进代码仓库、镜像层或工单截图。轮换 key = 改配置
-  + 重启（无热加载）；怀疑泄露时先在瀛光 AI 侧吊销旧 key，再
-  换新重启。回滚到本地/`off` 模式后，旧 key 应一并吊销，不要
-  留在配置文件里闲置。
+- 不要把 key 写进代码仓库、镜像层或工单截图。轮换见[密钥与轮换](OPERATIONS.md#密钥与轮换)。回滚到本地/`off` 后，撤销闲置的 key。
 - 当前没有可用计费方案；每分钟预算与判定缓存限制的是客户端
   调用量，并非账单承诺。
 
@@ -276,12 +273,12 @@ AI 只能加风险，不能减风险：benign 判定只是记录、零分，永�
 
 ### 阶段 2：挑战（challenge）
 
-- `unknown_api_policy` 改为 `challenge`（默认档），重启生效。
+- `unknown_api_policy` 改为 `challenge`（默认档）并热加载。
 - 盯挑战量与通过率、客服/用户反馈、关键客户端（App、第三方
   回调、监控探针）是否被误挑战。API 客户端通常解不了 PoW
   挑战——若某类合法 API 流量持续被挑战，先确认它是否应进端点
   清单，而不是直接放宽全局策略。
-- 出现误伤风暴时立即退回阶段 1（改回 `score` + 重启），这就是
+- 出现误伤风暴时立即退回阶段 1（改回 `score` 并热加载），这就是
   最快的止血回滚（见第 11 节）。
 
 ### 阶段 3：稳态与（可选）拦截
@@ -316,20 +313,19 @@ AI 防御主体已接线。下表区分可用能力与仍未完成的部分：
 
 ## 11. 回滚
 
-回滚分三档，从轻到重；共同点是改完配置都要重启进程（无热加载），
-且 `challenge_secret` 不变时已验证 cookie 在回滚后继续有效。
+回滚分三档，从轻到重；前两档可热切换，且 `challenge_secret` 不变时已验证 cookie 继续有效。
 
 ### 11.1 只关 AI（最常用）
 
-把配置改成 `ai_defense.enabled=false`（或 `ai_defense.mode="off"`），重启。规则、
+把配置改成 `ai_defense.enabled=false`（或 `ai_defense.mode="off"`）并热加载。规则、
 CRS、行为链、限流、PoW 全部照常，站点无感知。模型文件留在目录
-里无害（不加载就不占内存），确认不再启用后再删。云端模式回滚后
+里可保留；已经载入的本地模型可能缓存至进程重启，确认不再启用后再删。云端模式回滚后
 记得吊销闲置的 `cloud_api_key`（6.3）。
 
 ### 11.2 策略退档（误伤止血）
 
 观察期或收紧后出现误挑战/误拦：先把 `unknown_api_policy` 从
-`block`/`challenge` 退回 `score` 并重启，止血后再分析误报样本。
+`block`/`challenge` 退回 `score` 并热加载，止血后再分析误报样本。
 不要在故障中途同时改保护等级、规则集等其他变量，一次只退一档，
 否则无法定位是哪一档的问题。
 

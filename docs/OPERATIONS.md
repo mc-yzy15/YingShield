@@ -1,0 +1,44 @@
+# 运行操作
+
+## 热加载
+
+通过面板保存保护等级、规则集、AI 粗粒度预设、请求体检查或可信代理设置，保存成功即对新请求生效。也可原子替换 JSON 配置文件，再点面板「设置 → 重读并应用」，或向进程发送 `kill -HUP <pid>`。先重读手工修改的配置，再用面板保存其他改动，避免面板用正在生效的配置覆盖未加载的文件。
+
+校验、配置构建或面板落盘失败时仍运行旧配置；错误在面板或服务日志报告。已开始处理的请求继续使用原来的规则和数据面。裁决记录、进程指标、端点清单和挑战防重放状态不会因热加载清空。切换保护等级后使用该档位独立的限流桶。
+
+监听地址、`state_dir`、面板令牌、挑战密钥、TLS/ACME、告警设置、本地模型目录、涉及 TLS/ACME 的站点变更和影响监听超时/请求头限制的站点变更必须重启；如果与热加载项一起修改，重读会整批拒绝。PEM 文件内容更换也需重启。
+
+## 指标、裁决和告警
+
+- Prometheus：抓取面板地址的 `/metrics`，使用 `authorization.credentials_file` 读取面板令牌（让 Prometheus 的运行用户能够读取其专用凭据副本）。`yingshield_decisions_total{action=…}` 按最终 WAF 裁决累计，进程重启清零；不包含未进入检查管线的请求。`yingshield_decisions_retained` 是当前可导出记录数。
+- JSONL：`GET /api/events.jsonl?limit=500` 下载最近裁决（上限 5000，默认 5000；实际受事件保留上限约束），一行一个 JSON 对象，按记录顺序从旧到新。导出经过面板脱敏，不包含请求体、请求头或原始查询串，仍可能含客户端 IP 等敏感运维信息。不是无损、长期审计日志。
+- 告警：`"alerts":{"threshold":100,"window_seconds":60}` 表示每个固定窗口内 `block`、`challenge`、`rate_limit` 合计达到 100 时记录一次 WARN，递增 `yingshield_alerts_total`。默认 `threshold:0`（关闭），启用后窗口默认 60 秒。
+- 可选 `alerts.webhook_url` 和 `alerts.webhook_token`：向 HTTPS 地址 POST `window_end`、`window_seconds`、`threshold`、`decisions`，可选 Bearer 令牌；没有逐请求数据。不跟随重定向，不在请求路径上推送，不重试，失败递增 `yingshield_alert_webhook_failures_total`。
+
+## 密钥与轮换
+
+`challenge_secret`、`panel_token`、`ai_defense.cloud_api_key`、`geo.api_key`、`acme.eab_key_id`、`acme.eab_hmac_key` 和两个 webhook 的 `webhook_token` / `webhook_url` 支持 `env:VAR` 或 `file:/absolute/path`。缺失、空白、不可读或超过 64 KiB 会报错；文件支持末尾一个换行。不展开嵌套引用。面板落盘保留引用，不写入解析后的密钥。
+
+建议用服务账户可读的 `0600` 文件，先把新值写到同目录临时文件，再原子替换。支持热加载的 `geo.api_key`（以及已开通构建的 `cloud_api_key`）可用 `SIGHUP` 重读；面板、挑战、ACME、告警凭据需重启。环境变量来自正在运行的进程，变更 service/容器环境必须重启。先验证新凭据，再撤销旧凭据；怀疑泄露时优先撤销并尽快切换。更换 `challenge_secret` 会使此前的挑战与验证 cookie 失效。
+
+省略 `panel_token` 时自动生成 `state_dir/panel-token`，权限严格为 `0600`，后续启动复用且不会在日志里输出其内容。浏览器用 `admin` 和该令牌登录。轮换时停服务，删除自动生成的令牌再启动，或改成显式的 `file:`/`env:` 引用；同步更新监控凭据。`state_dir: "-"` 必须显式配置令牌。
+
+## 自带证书与 DNS-01
+
+```json
+{
+  "tls_listen": ":443",
+  "tls_files": {"cert_file": "/etc/yingshield/fullchain.pem", "key_file": "/etc/yingshield/key.pem"},
+  "panel_tls": {"hostname": "panel.example.com", "cert_file": "panel-fullchain.pem", "key_file": "panel-key.pem"}
+}
+```
+
+`tls_files` 与 ACME 二选一。证书须覆盖所有受保护主机；面板证书须覆盖 `panel_tls.hostname`。PEM 路径可以相对配置目录。默认拒绝不受信、自签、过期和主机名不匹配的证书；自签例外沿用 `tls.allow_self_signed` 与确认文案，仍校验有效期和主机名。保持 TLS 1.3、PQ 混合密钥交换优先和 HSTS 默认策略。配置 `panel_tls` 后，面板只在 `panel_listen` 提供 HTTPS，不另开明文端口。
+
+使用 ACME 时可设 `"challenge":"dns-01","dns":{"provider":"manual","timeout_seconds":600}`。在服务日志看到 TXT 名称和值后添加记录；进程轮询系统解析器，看到精确的值才通知 CA。收到清理日志后只移除该值。续期也需要同样的操作。
+
+自动方式设置 `"dns":{"provider":"webhook","webhook_url":"https://dns.example.com/records","webhook_token":"env:DNS_WEBHOOK_TOKEN"}`。YingShield 向同一 HTTPS 地址发送 `{"action":"present","name":"_acme-challenge.example.com.","type":"TXT","value":"…"}`，结束后发送 `action: "cleanup"`。可选 Bearer 认证；接收端须让 `present` 在记录可被 CA 查询后才返回 2xx，并让两个操作幂等，只清理匹配值。`timeout_seconds` 默认 600，最大 3600；失败以退避重试，存量证书继续服务至过期。DNS-01 不启用 HTTP-01 或 TLS-ALPN-01，不支持通配符，首次签发完成前 TLS 握手不会成功。先用 staging 验证流程；正式 CA 建议使用独立缓存目录。
+
+## 构建与披露
+
+`make build VERSION=1.2.3` 注入版本，`yingshield --version` 输出实际版本。普通构建未配置瀛光渠道，`cloud` 校验直接报错；仅厂商发行构建可通过 `-X github.com/mc-yzy15/YingShield/internal/cloudmodel.vendorEndpoint=<provisioned-HTTPS-endpoint>` 注入渠道，不接受部署端自定义地址。披露政策见 [SECURITY.md](../SECURITY.md)，发布维护者须保持 `security.txt` 的 `Expires` 有效并确认 GitHub 私密报告入口已启用。

@@ -108,23 +108,19 @@ type Config struct {
 	// no-op, so an operator cannot believe client IPs are being
 	// taken from X-Forwarded-For when they are not.
 	TrustedProxyHops int `json:"trusted_proxy_hops"`
-	// PanelToken, when set, requires bearer-token auth on the panel.
-	// Required when panel_listen is not loopback (Validate refuses to
-	// start otherwise); when set it must be at least 16 characters.
+	// PanelToken authenticates the panel. When omitted, startup creates
+	// a persistent token in state_dir.
 	PanelToken string `json:"panel_token"`
 	// AIDefense is the coarse AI-defense preset. Estimated local
 	// classifier cost: ~181 MB download, ~320 MB memory, 1 CPU
 	// core cap, tens of ms per triggered request (estimates, not
 	// measurements). See AIDefenseConfig.ResourceSummary.
 	AIDefense AIDefenseConfig `json:"ai_defense"`
-	// TLSListen, when set, serves the proxy over HTTPS on this
-	// address using ACME-managed certificates (SNI-selected per
-	// protected hostname). It requires acme.enabled; without ACME
-	// there is no certificate source and Validate refuses it
-	// rather than serving a self-signed surprise. The plain-HTTP
-	// Listen address keeps serving (and answers HTTP-01
-	// challenges).
-	TLSListen string `json:"tls_listen"`
+	// TLSListen serves HTTPS with ACME or an operator-provided certificate.
+	TLSListen string           `json:"tls_listen"`
+	TLSFiles  CertificateFiles `json:"tls_files,omitempty"`
+	PanelTLS  CertificateFiles `json:"panel_tls,omitempty"`
+	Alerts    AlertConfig      `json:"alerts,omitempty"`
 	// ACME is the certificate-automation preset (Let's Encrypt /
 	// ZeroSSL). Off by default; see ACMEConfig.
 	ACME ACMEConfig `json:"acme"`
@@ -152,7 +148,8 @@ type Config struct {
 	// Warnings lists Community-limit rejections applied by Load:
 	// over-limit creations are rejected individually, existing
 	// entries keep working.
-	Warnings []string `json:"-"`
+	Warnings         []string `json:"-"`
+	secretReferences map[string]string
 }
 
 // Defaults returns the default configuration: proxy on :8080, panel on
@@ -223,6 +220,9 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("config: parse %s: trailing data after JSON value", path)
 		}
 		return nil, fmt.Errorf("config: parse %s: %w", path, err)
+	}
+	if err := cfg.resolveSecrets(); err != nil {
+		return nil, err
 	}
 	cfg.normalize()
 	cfg.applyCommunityLimits()
@@ -340,8 +340,14 @@ func (c *Config) normalize() {
 	if c.TrustProxy && c.TrustedProxyHops == 0 {
 		c.TrustedProxyHops = DefaultTrustedProxyHops
 	}
+	if c.Zones == nil {
+		c.Zones = []core.ZoneConfig{}
+	}
 	for i := range c.Zones {
 		c.Zones[i].Zone = canonicalName(c.Zones[i].Zone)
+		if c.Zones[i].Sites == nil {
+			c.Zones[i].Sites = []core.Site{}
+		}
 		for j := range c.Zones[i].Sites {
 			c.Zones[i].Sites[j].Host = canonicalName(c.Zones[i].Sites[j].Host)
 			c.Zones[i].Sites[j].Upstream = strings.TrimSpace(c.Zones[i].Sites[j].Upstream)
@@ -392,6 +398,9 @@ func (c *Config) Validate() error {
 	if err := c.TLS.Validate(); err != nil {
 		return err
 	}
+	if err := c.Alerts.validate(); err != nil {
+		return err
+	}
 	if len(c.TrustedProxyCIDRs) > 0 && !c.TrustProxy {
 		return fmt.Errorf("config: trusted_proxy_cidrs is set but trust_proxy is false, so it would be silently ignored (set trust_proxy to true, or remove trusted_proxy_cidrs)")
 	}
@@ -399,8 +408,17 @@ func (c *Config) Validate() error {
 		return err
 	}
 	c.TLSListen = strings.TrimSpace(c.TLSListen)
-	if c.TLSListen != "" && !c.ACME.Enabled {
-		return fmt.Errorf("config: tls_listen %q requires acme.enabled (ACME is the certificate source; without it YingShield has no certificate to serve)", c.TLSListen)
+	if err := c.TLSFiles.validate("tls_files", c.TLSListen); err != nil {
+		return err
+	}
+	if err := c.PanelTLS.validate("panel_tls", c.PanelListen); err != nil {
+		return err
+	}
+	if c.TLSListen != "" && !c.ACME.Enabled && !c.TLSFiles.Enabled() {
+		return fmt.Errorf("config: tls_listen requires acme.enabled or tls_files")
+	}
+	if c.TLSFiles.Enabled() && c.ACME.Enabled {
+		return fmt.Errorf("config: tls_files and acme.enabled are mutually exclusive")
 	}
 	listenHost, listenPort, err := parseListen("listen", c.Listen)
 	if err != nil {
@@ -427,20 +445,11 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("config: tls_listen %q overlaps panel_listen %q", c.TLSListen, c.PanelListen)
 		}
 	}
-	// The panel discloses operational data, so exposing it beyond
-	// loopback without a token is refused outright instead of warned
-	// about: a forged "Host: localhost" header must never be the only
-	// thing between the network and the panel. A token that is set
-	// must be strong enough not to be guessed online, and free of
-	// surrounding whitespace (HTTP header trimming would make such a
-	// token unpresentable and lock the operator out).
-	if c.PanelToken != "" &&
-		(len(strings.TrimSpace(c.PanelToken)) < 16 ||
-			c.PanelToken != strings.TrimSpace(c.PanelToken)) {
-		return fmt.Errorf("config: panel_token must be at least 16 non-whitespace characters without leading/trailing whitespace")
+	if c.PanelToken != "" && (len(c.PanelToken) < 16 || !validBearer(c.PanelToken)) {
+		return fmt.Errorf("config: panel_token must be at least 16 visible ASCII characters without spaces")
 	}
-	if c.PanelToken == "" && !isLoopbackListenHost(panelHost) {
-		return fmt.Errorf("config: panel_token is required when panel_listen %q is not loopback (set a panel_token of at least 16 characters, or bind the panel to a loopback address such as 127.0.0.1)", c.PanelListen)
+	if c.PanelToken == "" && c.StateDir == "-" {
+		return fmt.Errorf("config: panel_token is required when state_dir disables persistence")
 	}
 	switch c.Level {
 	case core.LevelLow, core.LevelMedium, core.LevelHigh, core.LevelUnderAttack:

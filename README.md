@@ -42,7 +42,7 @@ works today.
 - **Go reverse proxy**: Host routing, behavior scoring, rate limits, native
   ACME HTTPS, trusted-proxy support, and nginx configuration migration.
 - **Management panel**: events, AI and endpoint views, attack map, certificate
-  management, and coarse config edits that take effect on restart.
+  management, live config presets, authenticated Prometheus metrics, and JSONL export.
 - **Scope**: protects 1 zone (a registrable domain and its
   subdomains) with up to 10 hostnames under it. Over-limit
   creations (new zone / new site / wildcard) are rejected
@@ -89,7 +89,8 @@ Write a config file `yingshield.json` (see
 - The management panel listens on `panel_listen` (default
   `127.0.0.1:8081`); open `http://127.0.0.1:8081/` for stats and
   recent events, `/credits` is the open-source credits page. Set
-  `panel_token` before moving `panel_listen` off loopback
+  a token explicitly or retrieve the generated `state_dir/panel-token`.
+  Sign in as `admin` with the token as password; keep the panel on loopback or use `panel_tls`.
 - Without `-config` and with no `yingshield.json` in the current
   directory, YingShield starts with default config (no protected
   sites); explicitly naming a nonexistent config file is an error
@@ -119,6 +120,7 @@ rejected.
 
 See the [complete configuration reference](docs/DEPLOYMENT.md#21-配置项参考)
 for all fields, including TLS, trusted proxies, Geo, AI, and nginx-style site options.
+See the [operations guide](docs/OPERATIONS.md) for reload, secret rotation, alerts, and DNS-01.
 
 ## Documentation
 
@@ -160,18 +162,18 @@ Early development (v0.1 skeleton), not production-ready yet.
 | Rate limiting | ✅ | Token bucket, per-IP and per-IP+path |
 | Human challenge (original PoW) | ✅ | Signed challenges, single-use redemption, replay protection, host-bound cookie |
 | Browser-environment detection | 📋 | Automated-browser fingerprint detection planned, above the PoW |
-| Management panel | ✅ | Bearer auth; stats, events, credits, AI, endpoints, Geo and certificates. Supports coarse config writes (restart to apply), certificate requests and nginx migration previews |
+| Management panel | ✅ | Token auth; metrics, JSONL export, live coarse settings, certificate requests, and nginx migration previews |
 | Scope limits (1 zone / 10 hostnames) | ✅ | Over-limit creations rejected individually with a warning; existing protection unaffected |
 | Zone subdomain auto-protection | 📋 | Hostnames must currently be listed individually in `sites`; unlisted hosts get 404 |
 | Coarse switches | ✅ | Protection-level presets, `ruleset` and coarse panel edits; fine-grained rule controls are not available |
-| TLS / ACME | ✅ | ACME issuance/renewal via Let's Encrypt or ZeroSSL (HTTP-01, explicit terms acceptance, allowlisted hostnames); HTTPS on `tls_listen`. DNS-01 and operator-supplied serving certificates are not supported |
+| TLS / ACME | ✅ | HTTP-01 or DNS-01 (manual/webhook); operator-supplied serving certificates and optional panel TLS |
 | TLS policy | ✅ | Every HTTPS site: **TLS 1.3 + X25519MLKEM768 post-quantum hybrid** key exchange and **HSTS** by default; self-signed/expired/hostname-mismatched certificates refused (explicit acknowledgement required to allow self-signed) |
 | nginx migration | ✅ | CLI preview and config generation, plus panel preview. The 990-directive matrix flags workarounds and unsupported directives for manual review; nginx config is unchanged. See [migration guide](docs/NGINX-MIGRATION.md) |
 | nginx semantics | ✅ | Upstream LB (weighted/least_conn/ip_hash/random/hash, backup), locations, `proxy_*` family, gzip, cache, `auth_basic`, allow/deny, `limit_req`/`limit_conn`, static `root`/`try_files`, `return`/`rewrite`, `error_page`; passive failover only (no active health checks) |
-| Persistence | 🚧 | Panel config writes are atomic; restart to apply. Events, stats and runtime defense state reset on restart |
+| Persistence | 🚧 | Atomic config writes, persistent panel token, and bounded state; process metrics reset on restart |
 | Attack map (Geo) | ✅ | Offline DB-IP Lite by default with an operator-supplied CSV; online lookups are opt-in |
 | Trusted proxies | ✅ | Hop count and CIDR allowlists; forwarding headers are ignored by default |
-| Cloud classifier | 🚧 | Client wired; endpoint is a placeholder and credentials are not issued |
+| Cloud classifier | 🚧 | Not provisioned in Community builds; config rejects cloud mode unless a Yingguang channel was injected by the vendor |
 | Rule update channel | 📋 | Rules are embedded; signed updates are not implemented |
 
 ## License and credits

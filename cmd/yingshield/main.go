@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -30,13 +31,11 @@ import (
 	"github.com/mc-yzy15/YingShield/internal/config"
 	"github.com/mc-yzy15/YingShield/internal/core"
 	"github.com/mc-yzy15/YingShield/internal/crsdata"
-	"github.com/mc-yzy15/YingShield/internal/detect"
 	"github.com/mc-yzy15/YingShield/internal/events"
 	"github.com/mc-yzy15/YingShield/internal/nginxmig"
 	"github.com/mc-yzy15/YingShield/internal/panel"
 	"github.com/mc-yzy15/YingShield/internal/pipeline"
 	"github.com/mc-yzy15/YingShield/internal/proxy"
-	"github.com/mc-yzy15/YingShield/internal/ratelimit"
 	"github.com/mc-yzy15/YingShield/internal/rules"
 	"github.com/mc-yzy15/YingShield/internal/statefile"
 )
@@ -89,7 +88,7 @@ func (a panelAdapter) Events(limit int) []panel.Event {
 	for i := len(evts) - 1; i >= 0; i-- { // newest first for the panel
 		e := evts[i]
 		out = append(out, panel.Event{
-			Time: e.Time, Host: e.Host, ClientIP: e.IP, Method: e.Method,
+			Time: e.Time, RequestID: e.RequestID, Zone: e.Zone, Host: e.Host, ClientIP: e.IP, Method: e.Method,
 			Path: e.Path, Action: e.Action.String(), Module: e.Module,
 			RuleID: e.Rule, Reason: e.Reason, Score: e.Score,
 		})
@@ -157,9 +156,7 @@ func (a aiStatusAdapter) AIStatus() panel.AIStatus {
 	// real ONNX classifier only when the yingshield_ort build,
 	// model and vocab are all present, and otherwise the labelled
 	// heuristic fallback (localmodel.NewOrHeuristic bakes the
-	// reason into the provider name); a cloud config that fails
-	// to construct falls back to the same local path under a
-	// "degraded:" label. Either way the panel must say degraded,
+	// reason into the provider name). The panel must say degraded,
 	// never "running" a model that is not there. The provider
 	// name is the reason — it already states what serves and why.
 	if strings.Contains(stats.Provider, "heuristic") ||
@@ -235,18 +232,12 @@ func assembleModules(ownRules, detector, limiter, crs, ai core.Module) []core.Mo
 	return modules
 }
 
-// buildHandlers wires config into the proxy data plane and panel.
-// configPath is where panel configuration changes are persisted
-// (atomically, restart required); empty leaves the panel read-only
-// rather than pretending a change was saved. It returns an error
-// when a configured protection layer cannot be built (currently:
-// the embedded CRS subset fails to load), so startup fails closed
-// instead of serving degraded.
 func buildHandlers(cfg *config.Config, secret []byte, configPath string) (proxyHandler, panelHandler http.Handler, certs *certmgr.Manager, err error) {
-	return buildHandlersWithState(cfg, secret, configPath, newRuntimeState(cfg, secret, ""))
+	proxyHandler, panelHandler, certs, _, err = newLiveHandlers(cfg, secret, configPath, newRuntimeState(cfg, secret, ""), nil)
+	return
 }
 
-func buildHandlersWithState(cfg *config.Config, secret []byte, configPath string, state *runtimeState) (proxyHandler, panelHandler http.Handler, certs *certmgr.Manager, err error) {
+func buildGeneration(cfg *config.Config, secret []byte, state *runtimeState, configDeps panel.ConfigStore, certs *certmgr.Manager, certificates panel.CertificateProvider) (http.Handler, http.Handler, *certmgr.Manager, error) {
 	preset := presetFor(cfg.Level)
 	store, challenger := state.events, state.challenge
 
@@ -263,8 +254,8 @@ func buildHandlersWithState(cfg *config.Config, secret []byte, configPath string
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	limiter := ratelimit.New(preset.rateLimit, preset.rateWindow)
-	ai, err := aidefense.NewChecked(cfg.AIDefense, state.registry)
+	limiter := state.limiter(cfg.Level)
+	ai, err := state.aiModule(cfg.AIDefense)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -274,7 +265,7 @@ func buildHandlersWithState(cfg *config.Config, secret []byte, configPath string
 		slog.Info("AI defense enabled", "provider", ai.ProviderName(),
 			"resources", cfg.AIDefense.ResourceSummary())
 	}
-	modules := assembleModules(ownRules, detect.New(), limiter, crsModule, aiModule)
+	modules := assembleModules(ownRules, state.detector, limiter, crsModule, aiModule)
 	pipe := pipeline.New(modules...).WithOptions(pipeline.WithScoreThreshold(preset.scoreThreshold))
 	exceptions := ruleExceptionsByID(cfg.RuleExceptions)
 
@@ -284,16 +275,16 @@ func buildHandlersWithState(cfg *config.Config, secret []byte, configPath string
 			challenge.CheckCookie(secret, rc.Host, cookie) {
 			rc.Verified = true
 			decision := inspectVerified(ctx, rc, ownRules, limiter, crsModule, aiModule)
-			store.Record(rc, decision)
+			state.observability.record(rc, decision)
 			return decision
 		}
 		decision := pipe.Inspect(ctx, rc)
-		store.Record(rc, decision)
+		state.observability.record(rc, decision)
 		return decision
 	}
 
 	proxyOpts := []proxy.Option{
-		proxy.WithChallengeHandler(challenger),
+		proxy.WithChallengeHandler(challenger.HandlerForDifficulty(preset.difficulty)),
 		proxy.WithMaxBodyInspectBytes(int64(cfg.BodyInspectLimitBytes())),
 	}
 	if ai != nil {
@@ -322,7 +313,7 @@ func buildHandlersWithState(cfg *config.Config, secret []byte, configPath string
 		proxyOpts = append(proxyOpts, proxy.WithStrictBodyInspection(true))
 	}
 	proxyOpts = append(proxyOpts, proxy.WithUpstreamDialGuard(ownListenerDialGuard(cfg)))
-	proxyHandler = cfg.TLS.Policy().Middleware(proxy.New(cfg.Zones, inspect, proxyOpts...))
+	proxyHandler := cfg.TLS.Policy().Middleware(proxy.New(cfg.Zones, inspect, proxyOpts...))
 	for _, warning := range cfg.TLS.Warnings() {
 		slog.Warn("tls policy weakened by configuration", "detail", warning)
 	}
@@ -334,25 +325,20 @@ func buildHandlersWithState(cfg *config.Config, secret []byte, configPath string
 	// renewal loop. A construction failure (cache dir, EAB key)
 	// fails startup closed rather than silently serving without
 	// the certificates the operator configured.
-	var certificates panel.CertificateProvider
 	if cfg.ACME.Enabled {
-		var hosts []string
-		for _, z := range cfg.Zones {
-			for _, site := range z.Sites {
-				hosts = append(hosts, site.Host)
+		if certs == nil {
+			certs, err = certmgr.New(cfg.ACME, protectedHosts(cfg))
+			if err != nil {
+				return nil, nil, nil, err
 			}
-		}
-		certs, err = certmgr.New(cfg.ACME, hosts)
-		if err != nil {
-			return nil, nil, nil, err
+			slog.Info("ACME enabled", "ca", cfg.ACME.CA, "challenge", cfg.ACME.Challenge,
+				"hosts", certs.Hosts(), "cache_dir", cfg.ACME.CacheDir)
+			if cfg.TLSListen == "" {
+				slog.Warn("ACME issues certificates, but tls_listen is not configured")
+			}
 		}
 		proxyHandler = certs.HTTPHandler(proxyHandler)
 		certificates = certAdapter{manager: certs}
-		slog.Info("ACME enabled", "ca", cfg.ACME.CA, "challenge", cfg.ACME.Challenge,
-			"hosts", certs.Hosts(), "cache_dir", cfg.ACME.CacheDir)
-		if cfg.TLSListen == "" {
-			slog.Warn("acme enabled but tls_listen is empty: certificates will be issued and shown in the panel, but YingShield is not serving HTTPS itself")
-		}
 	}
 
 	geoProvider, err := buildGeo(cfg, store)
@@ -370,15 +356,12 @@ func buildHandlersWithState(cfg *config.Config, secret []byte, configPath string
 	if ruleset == "" {
 		ruleset = string(config.RulesetFiltered)
 	}
-	// Config changes persist to the file the config was loaded
-	// from. Without a path (tests, embedded use) the store stays
-	// nil and the panel is honestly read-only.
-	var configDeps panel.ConfigStore
-	if configPath != "" {
-		configDeps = newConfigStore(configPath, cfg)
+	var reload func() (panel.ConfigApplyResult, error)
+	if store, ok := configDeps.(*configStore); ok {
+		reload = store.ReloadConfig
 	}
-	panelHandler = panel.New(panel.Deps{
-		Stats: adapter, Events: adapter,
+	panelHandler := panel.New(panel.Deps{
+		Stats: adapter, Events: adapter, Metrics: state.observability,
 		// Always wired (module may be nil when AI is off) so the
 		// panel shows off/running/degraded, never "not wired".
 		AI:            aiStatusAdapter{cfg: cfg.AIDefense, module: ai},
@@ -387,7 +370,7 @@ func buildHandlersWithState(cfg *config.Config, secret []byte, configPath string
 		Models:        newPanelModels(cfg.AIDefense),
 		System: systemAdapter{
 			version:     version,
-			startedAt:   time.Now(),
+			startedAt:   state.startedAt,
 			listen:      cfg.Listen,
 			panelListen: cfg.PanelListen,
 			ruleset:     ruleset,
@@ -397,7 +380,8 @@ func buildHandlersWithState(cfg *config.Config, secret []byte, configPath string
 			crsVersion:  crsVersion,
 			store:       store,
 		},
-		Config: configDeps,
+		Config:       configDeps,
+		ReloadConfig: reload,
 		MigrationPreview: func(path string) (any, error) {
 			return nginxmig.ParseFileWithOptions(path, nginxmig.ParseOptions{ConfineToRoot: true, AllowSelfSigned: cfg.TLS.AllowSelfSigned})
 		},
@@ -411,7 +395,7 @@ func buildHandlersWithState(cfg *config.Config, secret []byte, configPath string
 		// store is wired, so the panel derives labelled hourly
 		// buckets from the recent-events sample.
 		Zone:  zone,
-		Level: cfg.Level, Version: version, AuthToken: cfg.PanelToken,
+		Level: cfg.Level, Version: version, AuthToken: state.panelToken,
 	})
 	return proxyHandler, panelHandler, certs, nil
 }
@@ -485,7 +469,7 @@ func cookieFromHeaders(h http.Header) *http.Cookie {
 // A nil panel server means the panel is disabled (empty
 // panel_listen); it must never fall through to http.Server's
 // default ":http" on all interfaces.
-func newServers(cfg *config.Config, proxyHandler, panelHandler http.Handler, certs *certmgr.Manager) (proxySrv, tlsSrv, panelSrv *http.Server) {
+func newServers(cfg *config.Config, proxyHandler, panelHandler http.Handler, proxyTLS, panelTLS *tls.Config) (proxySrv, tlsSrv, panelSrv *http.Server) {
 	settings := proxy.HTTPServerSettings(cfg.Zones)
 	proxySrv = &http.Server{
 		Addr:              cfg.Listen,
@@ -503,15 +487,11 @@ func newServers(cfg *config.Config, proxyHandler, panelHandler http.Handler, cer
 	if settings.IdleTimeout > 0 {
 		proxySrv.IdleTimeout = settings.IdleTimeout
 	}
-	// The HTTPS listener serves the same proxy handler with
-	// ACME-managed, SNI-selected certificates. Config validation
-	// already required acme.enabled for tls_listen; certs is nil
-	// only in tests that do not exercise TLS.
-	if cfg.TLSListen != "" && certs != nil {
+	if cfg.TLSListen != "" && proxyTLS != nil {
 		tlsSrv = &http.Server{
 			Addr:              cfg.TLSListen,
 			Handler:           proxyHandler,
-			TLSConfig:         proxy.TLSConfigForZones(cfg.Zones, cfg.TLS.Policy().ServerTLSConfig(certs.TLSConfig())),
+			TLSConfig:         proxy.TLSConfigForZones(cfg.Zones, proxyTLS),
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       60 * time.Second,
 			MaxHeaderBytes:    256 << 10,
@@ -523,6 +503,7 @@ func newServers(cfg *config.Config, proxyHandler, panelHandler http.Handler, cer
 	panelSrv = &http.Server{
 		Addr:              cfg.PanelListen,
 		Handler:           panelHandler,
+		TLSConfig:         panelTLS,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -576,11 +557,11 @@ func serveServers(ctx context.Context, stop context.CancelFunc, servers ...*http
 	errCh := make(chan error, len(boundServers))
 	for _, b := range boundServers {
 		go func(b bound) {
-			ln := b.ln
 			if b.srv.TLSConfig != nil {
-				ln = tls.NewListener(ln, b.srv.TLSConfig)
+				errCh <- b.srv.ServeTLS(b.ln, "", "")
+				return
 			}
-			errCh <- b.srv.Serve(ln)
+			errCh <- b.srv.Serve(b.ln)
 		}(b)
 	}
 
@@ -612,7 +593,8 @@ func loadConfig(path string, explicit bool) (*config.Config, error) {
 	if err != nil {
 		if !explicit && errors.Is(err, os.ErrNotExist) {
 			slog.Warn("no config file, using defaults with no protected zone", "path", path)
-			return config.Defaults(), nil
+			cfg = config.Defaults()
+			return cfg, cfg.Validate()
 		}
 		return nil, err
 	}
@@ -670,10 +652,7 @@ func run(args []string, stdout io.Writer) error {
 	}
 	if cfg.PanelListen == "" {
 		slog.Info("panel disabled (panel_listen is empty)")
-	} else if !isLoopbackListen(cfg.PanelListen) {
-		// config.Validate has already refused a non-loopback panel
-		// without a panel_token, so token auth is the gate here;
-		// still call the exposure out.
+	} else if !isLoopbackListen(cfg.PanelListen) && !cfg.PanelTLS.Enabled() {
 		slog.Warn("panel is bound beyond loopback over plain HTTP: the panel_token will travel unencrypted; put the panel behind TLS or an SSH tunnel, or bind it to loopback", "addr", cfg.PanelListen)
 	}
 
@@ -693,15 +672,39 @@ func run(args []string, stdout io.Writer) error {
 		slog.Warn("challenge_secret is short; use at least 32 random characters — it signs verified cookies", "length", len(secret))
 	}
 	state := newRuntimeState(cfg, secret, dir)
-	proxyHandler, panelHandler, certs, err := buildHandlersWithState(cfg, secret, *configPath, state)
+	state.panelToken, err = panelToken(cfg, dir)
 	if err != nil {
 		return err
 	}
-	proxySrv, tlsSrv, panelSrv := newServers(cfg, proxyHandler, panelHandler, certs)
+	base := filepath.Dir(*configPath)
+	policy := cfg.TLS.Policy()
+	proxyTLS, leaf, err := loadFileTLS(cfg.TLSFiles, protectedHosts(cfg), policy, base)
+	if err != nil {
+		return fmt.Errorf("tls_files: %w", err)
+	}
+	panelTLS, _, err := loadFileTLS(cfg.PanelTLS, []string{cfg.PanelTLS.Hostname}, policy, base)
+	if err != nil {
+		return fmt.Errorf("panel_tls: %w", err)
+	}
+	var fileCerts panel.CertificateProvider
+	if leaf != nil {
+		fileCerts = fileCertificate{leaf: leaf}
+	}
+	proxyHandler, panelHandler, certs, store, err := newLiveHandlers(cfg, secret, *configPath, state, fileCerts)
+	if err != nil {
+		return err
+	}
+	if certs != nil {
+		proxyTLS = policy.ServerTLSConfig(certs.TLSConfig())
+	}
+	proxySrv, tlsSrv, panelSrv := newServers(cfg, proxyHandler, panelHandler, proxyTLS, panelTLS)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	stopReload := watchConfigReload(ctx, store)
+	defer stopReload()
 	flush := keepEndpointState(ctx, state.registry)
+	go state.observability.runAlerts(ctx, cfg.Alerts)
 
 	if certs != nil {
 		// Issuance/renewal loop: immediate pass, then hourly;
@@ -724,7 +727,7 @@ func warnConfigPermissions(path string) {
 		return // missing default config already warned about
 	}
 	if perm := info.Mode().Perm(); perm&0o077 != 0 {
-		slog.Warn("config file is group/world-accessible; chmod 600 it if it contains challenge_secret", "path", path, "perm", perm.String())
+		slog.Warn("config file is group/world-accessible; use chmod 600 if it contains inline secrets", "path", path, "perm", perm.String())
 	}
 }
 

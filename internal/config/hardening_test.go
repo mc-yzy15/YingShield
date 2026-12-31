@@ -92,11 +92,7 @@ func TestPanelListenRequiredAndOverlap(t *testing.T) {
 	}
 }
 
-// A non-loopback panel without a token must refuse to start: the
-// panel discloses client IPs, probed paths and block reasons, and a
-// forged "Host: localhost" header is not access control. Loopback
-// panels may run tokenless; a token that is set must be >= 16 chars.
-func TestPanelTokenRequiredOffLoopback(t *testing.T) {
+func TestPanelTokenRequiresPersistenceOrExplicitToken(t *testing.T) {
 	for _, listen := range []string{"127.0.0.1:8081", "127.0.0.2:8081", "[::1]:8081", "localhost:8081", "panel.localhost:8081"} {
 		cfg := Defaults()
 		cfg.PanelListen = listen
@@ -107,9 +103,13 @@ func TestPanelTokenRequiredOffLoopback(t *testing.T) {
 	for _, listen := range []string{"0.0.0.0:8081", "[::]:8081", ":8081", "192.168.1.10:8081", "203.0.113.10:8081", "panel.internal:8081"} {
 		cfg := Defaults()
 		cfg.PanelListen = listen
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("non-loopback panel with automatic token should validate: %v", err)
+		}
+		cfg.StateDir = "-"
 		err := cfg.Validate()
 		if err == nil {
-			t.Errorf("non-loopback panel %q without token must be rejected", listen)
+			t.Errorf("panel %q without token or persistence must be rejected", listen)
 		} else if !strings.Contains(err.Error(), "panel_token") {
 			t.Errorf("non-loopback panel %q error should name panel_token: %v", listen, err)
 		}

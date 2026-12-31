@@ -66,16 +66,18 @@ type Stats struct {
 
 // Event is one recorded request decision, for the recent-events list.
 type Event struct {
-	Time     time.Time `json:"time"`
-	Host     string    `json:"host"`
-	ClientIP string    `json:"client_ip"`
-	Method   string    `json:"method"`
-	Path     string    `json:"path"`
-	Action   string    `json:"action"`
-	Module   string    `json:"module,omitempty"`
-	RuleID   string    `json:"rule_id,omitempty"`
-	Reason   string    `json:"reason,omitempty"`
-	Score    int       `json:"score,omitempty"`
+	Time      time.Time `json:"time"`
+	RequestID string    `json:"request_id,omitempty"`
+	Zone      string    `json:"zone,omitempty"`
+	Host      string    `json:"host"`
+	ClientIP  string    `json:"client_ip"`
+	Method    string    `json:"method"`
+	Path      string    `json:"path"`
+	Action    string    `json:"action"`
+	Module    string    `json:"module,omitempty"`
+	RuleID    string    `json:"rule_id,omitempty"`
+	Reason    string    `json:"reason,omitempty"`
+	Score     int       `json:"score,omitempty"`
 	// StatusCode is the upstream response status when recorded;
 	// zero means not recorded (the response-status distribution
 	// is then honestly absent rather than synthesized).
@@ -146,8 +148,9 @@ type AIStatusProvider interface {
 // may be nil; the panel then serves zero values instead of failing,
 // which keeps first-boot (no traffic yet) and tests simple.
 type Deps struct {
-	Stats  StatsProvider
-	Events EventLister
+	Stats   StatsProvider
+	Events  EventLister
+	Metrics http.Handler
 	// AI supplies AI-defense status. Nil is shown explicitly as
 	// "not wired" rather than as a healthy zero: the operator must
 	// be able to tell "AI off / not integrated" from "AI running".
@@ -178,7 +181,8 @@ type Deps struct {
 	// panel read-only: configuration forms are disabled and
 	// POST /api/config refuses, rather than pretending a change
 	// took effect.
-	Config ConfigStore
+	Config       ConfigStore
+	ReloadConfig func() (ConfigApplyResult, error)
 	// Zone is the protected registrable domain, shown on the dashboard.
 	Zone string
 	// Level is the current coarse protection level.
@@ -233,8 +237,15 @@ func New(deps Deps) http.Handler {
 	mux.HandleFunc("GET /{$}", h.dashboard)
 	mux.HandleFunc("GET /api/stats", h.apiStats)
 	mux.HandleFunc("GET /api/events", h.apiEvents)
+	mux.HandleFunc("GET /api/events.jsonl", h.exportEvents)
+	if deps.Metrics != nil {
+		mux.Handle("GET /metrics", deps.Metrics)
+	}
 	mux.HandleFunc("GET /api/config", h.apiConfig)
 	mux.HandleFunc("POST /api/config", h.apiConfigApply)
+	if deps.ReloadConfig != nil {
+		mux.HandleFunc("POST /api/config/reload", h.apiConfigReload)
+	}
 	mux.HandleFunc("GET /api/endpoints", h.apiEndpoints)
 	mux.HandleFunc("POST /api/endpoints/import", h.apiOpenAPIImport)
 	mux.HandleFunc("GET /api/model/status", h.apiModelStatus)
@@ -249,6 +260,7 @@ func New(deps Deps) http.Handler {
 		mux.HandleFunc("GET /static/vendor/"+name, staticAsset(vendorContentType(name), body))
 	}
 	mux.HandleFunc("GET /healthz", h.healthz)
+	mux.HandleFunc("GET /.well-known/security.txt", staticAsset("text/plain; charset=utf-8", securityText))
 	return securityHeaders(h.guard(mux))
 }
 
@@ -283,7 +295,7 @@ func securityHeaders(next http.Handler) http.Handler {
 // liveness, so local monitoring keeps working.
 func (h *handler) guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/healthz" {
+		if r.URL.Path == "/healthz" || r.URL.Path == "/.well-known/security.txt" {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -300,6 +312,9 @@ func (h *handler) guard(next http.Handler) http.Handler {
 		}
 		if h.deps.AuthToken != "" && !h.tokenOK(r) {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="yingshield-panel"`)
+			if !strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/metrics" {
+				w.Header().Add("WWW-Authenticate", `Basic realm="yingshield-panel"`)
+			}
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
@@ -372,6 +387,8 @@ func (h *handler) tokenOK(r *http.Request) bool {
 	if presented == "" {
 		if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
 			presented = strings.TrimPrefix(auth, "Bearer ")
+		} else if username, password, ok := r.BasicAuth(); ok && username == "admin" {
+			presented = password
 		}
 	}
 	if presented == "" {
@@ -457,6 +474,8 @@ func (h *handler) events(limit int) []Event {
 // /reset/<token> or a reason quoting a matched value must not turn
 // the panel into a credential display case for whoever can read it.
 func sanitizeEvent(e Event) Event {
+	e.RequestID = cleanField(e.RequestID, 128)
+	e.Zone = cleanField(e.Zone, 255)
 	e.Host = cleanField(e.Host, 255)
 	e.ClientIP = cleanField(e.ClientIP, 64)
 	e.Method = cleanField(e.Method, 16)
@@ -816,6 +835,7 @@ type pageData struct {
 	CSRFToken       string
 	ModelManagement bool
 	OpenAPIImport   bool
+	CanReloadConfig bool
 	// SampleData marks preview renders with sample data so they
 	// can never be mistaken for live traffic. Always false in
 	// production rendering.
@@ -863,6 +883,7 @@ func (h *handler) data() pageData {
 		CSRFToken:       h.csrfToken,
 		ModelManagement: h.deps.Models != nil,
 		OpenAPIImport:   h.deps.ImportOpenAPI != nil,
+		CanReloadConfig: h.deps.ReloadConfig != nil,
 	}
 }
 

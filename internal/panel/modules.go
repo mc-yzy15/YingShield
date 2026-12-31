@@ -302,7 +302,8 @@ type ConfigSnapshot struct {
 	EndpointDiscovery bool   `json:"endpoint_discovery"`
 	UnknownAPIPolicy  string `json:"unknown_api_policy"`
 	// BodyInspectLimitKB bounds inspected request-body size.
-	BodyInspectLimitKB int `json:"body_inspect_limit_kb"`
+	BodyInspectLimitKB   int  `json:"body_inspect_limit_kb"`
+	StrictBodyInspection bool `json:"strict_body_inspection"`
 	// TrustProxy / TrustedProxyHops: X-Forwarded-For handling.
 	// GeoProvider is the attack-map data source preset:
 	// offline / off / ipinfo / freeipapi / dkly. The API key
@@ -321,18 +322,19 @@ type ConfigSnapshot struct {
 // Only the fields Community Edition exposes exist here; anything
 // else in a request body is rejected as an unknown field.
 type ConfigPatch struct {
-	Level              *string     `json:"level,omitempty"`
-	Ruleset            *string     `json:"ruleset,omitempty"`
-	Zone               *string     `json:"zone,omitempty"`
-	Sites              *[]SiteView `json:"sites,omitempty"`
-	AIEnabled          *bool       `json:"ai_enabled,omitempty"`
-	AIMode             *string     `json:"ai_mode,omitempty"`
-	AIModelTier        *string     `json:"ai_model_tier,omitempty"`
-	EndpointDiscovery  *bool       `json:"endpoint_discovery,omitempty"`
-	UnknownAPIPolicy   *string     `json:"unknown_api_policy,omitempty"`
-	BodyInspectLimitKB *int        `json:"body_inspect_limit_kb,omitempty"`
-	TrustProxy         *bool       `json:"trust_proxy,omitempty"`
-	TrustedProxyHops   *int        `json:"trusted_proxy_hops,omitempty"`
+	Level                *string     `json:"level,omitempty"`
+	Ruleset              *string     `json:"ruleset,omitempty"`
+	Zone                 *string     `json:"zone,omitempty"`
+	Sites                *[]SiteView `json:"sites,omitempty"`
+	AIEnabled            *bool       `json:"ai_enabled,omitempty"`
+	AIMode               *string     `json:"ai_mode,omitempty"`
+	AIModelTier          *string     `json:"ai_model_tier,omitempty"`
+	EndpointDiscovery    *bool       `json:"endpoint_discovery,omitempty"`
+	UnknownAPIPolicy     *string     `json:"unknown_api_policy,omitempty"`
+	BodyInspectLimitKB   *int        `json:"body_inspect_limit_kb,omitempty"`
+	StrictBodyInspection *bool       `json:"strict_body_inspection,omitempty"`
+	TrustProxy           *bool       `json:"trust_proxy,omitempty"`
+	TrustedProxyHops     *int        `json:"trusted_proxy_hops,omitempty"`
 }
 
 // ConfigApplyResult reports the outcome of an applied patch.

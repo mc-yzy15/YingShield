@@ -154,7 +154,7 @@ func TestVerifiedCookieStillSubjectToRulesAndRateLimit(t *testing.T) {
 
 func TestNewServersTimeoutsAndPanelDisable(t *testing.T) {
 	cfg := config.Defaults()
-	proxySrv, _, panelSrv := newServers(cfg, http.NotFoundHandler(), http.NotFoundHandler(), nil)
+	proxySrv, _, panelSrv := newServers(cfg, http.NotFoundHandler(), http.NotFoundHandler(), nil, nil)
 	if proxySrv.ReadHeaderTimeout == 0 || proxySrv.IdleTimeout == 0 || proxySrv.MaxHeaderBytes == 0 {
 		t.Fatalf("proxy slowloris defences missing: %+v", proxySrv)
 	}
@@ -162,7 +162,7 @@ func TestNewServersTimeoutsAndPanelDisable(t *testing.T) {
 		t.Fatalf("panel timeouts missing: %+v", panelSrv)
 	}
 	cfg.PanelListen = ""
-	if _, _, panelSrv := newServers(cfg, http.NotFoundHandler(), http.NotFoundHandler(), nil); panelSrv != nil {
+	if _, _, panelSrv := newServers(cfg, http.NotFoundHandler(), http.NotFoundHandler(), nil, nil); panelSrv != nil {
 		t.Fatal("empty panel_listen must disable the panel, not bind :http")
 	}
 }

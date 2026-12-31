@@ -96,55 +96,12 @@ func TestAIStatusAdapterCountersFromModule(t *testing.T) {
 	}
 }
 
-// Cloud mode with a valid key serves the cloud provider and is
-// not degraded; cloud mode whose provider cannot be constructed
-// falls back locally and the adapter must report that as degraded
-// rather than parroting the configured cloud mode as healthy.
-func TestAIStatusAdapterCloudFallbackDegraded(t *testing.T) {
-	t.Setenv("YINGSHIELD_LOCAL_MODEL_PATH", "/nonexistent/yingshield-test/model.onnx")
-	t.Setenv("YINGSHIELD_LOCAL_MODEL_VOCAB_PATH", "/nonexistent/yingshield-test/vocab.txt")
-	cfg := config.DefaultAIDefense()
-	cfg.Mode = config.AIModeCloud
-	cfg.CloudAPIKey = "test-key"
-	module := aidefense.New(cfg)
-	if module == nil {
-		t.Fatal("cloud AI defense module is nil")
-	}
-	status := aiStatusAdapter{cfg: cfg, module: module}.AIStatus()
-	if status.Mode != "cloud" || !status.Enabled {
-		t.Fatalf("cloud status = %+v, want enabled/cloud", status)
-	}
-	if status.Model == "" || status.ModelPinned {
-		t.Fatalf("cloud model = %q pinned=%v, want named, unpinned", status.Model, status.ModelPinned)
-	}
-	// Whatever provider actually serves must be reflected honestly:
-	// heuristic/degraded serving <=> degraded with a reason. With
-	// a valid key the cloud provider constructs, so this is the
-	// healthy cloud path.
-	provider := module.AIStats().Provider
-	degradedServing := strings.Contains(provider, "heuristic") ||
-		strings.Contains(provider, "degraded")
-	if status.Degraded != degradedServing {
-		t.Fatalf("degraded=%v but serving provider=%q", status.Degraded, provider)
-	}
-	if provider != "cloud-yingguang" || status.Degraded {
-		t.Fatalf("valid cloud key: provider=%q degraded=%v, want cloud-yingguang/false",
-			provider, status.Degraded)
-	}
-
-	// Invalid key: construction fails, local heuristic serves,
-	// and the status must say degraded with the reason — never
-	// cloud-healthy.
-	cfg.CloudAPIKey = "bad key with spaces"
-	module = aidefense.New(cfg)
-	status = aiStatusAdapter{cfg: cfg, module: module}.AIStatus()
-	if !status.Degraded || !strings.Contains(status.DegradedReason, "degraded") ||
-		!strings.Contains(status.DegradedReason, "heuristic") {
-		t.Fatalf("invalid cloud key: degraded=%v reason=%q, want degraded heuristic disclosed",
-			status.Degraded, status.DegradedReason)
-	}
-	if strings.HasPrefix(status.Provider, "cloud") {
-		t.Fatalf("invalid cloud key: provider %q claims cloud", status.Provider)
+func TestCloudUnavailableRefusesToBuildHandlers(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.AIDefense.Mode = config.AIModeCloud
+	cfg.AIDefense.CloudAPIKey = "test-key"
+	if _, _, _, err := buildHandlers(cfg, []byte("test-secret-at-least-16-chars"), ""); err == nil || !strings.Contains(err.Error(), "not available in this build") {
+		t.Fatalf("expected the handler build to fail explicitly: %v", err)
 	}
 }
 

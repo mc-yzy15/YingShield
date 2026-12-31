@@ -30,7 +30,7 @@ func TestACMEValidate(t *testing.T) {
 			a.EABKeyID = "kid"
 			a.EABHMACKey = "a2V5"
 		}, "does not use External Account Binding"},
-		{"dns-01 reserved", func(a *ACMEConfig) { a.Challenge = ACMEChallengeDNS01 }, "dns-01 is not wired yet"},
+		{"dns-01 without provider", func(a *ACMEConfig) { a.Challenge = ACMEChallengeDNS01 }, "requires acme.dns.provider"},
 		{"unknown challenge", func(a *ACMEConfig) { a.Challenge = "tls-alpn-01" }, "invalid acme.challenge"},
 		{"renew too small", func(a *ACMEConfig) { a.RenewBeforeDays = -1 }, "out of range"},
 		{"renew too large", func(a *ACMEConfig) { a.RenewBeforeDays = 61 }, "out of range"},

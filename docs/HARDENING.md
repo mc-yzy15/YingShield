@@ -7,8 +7,8 @@
 ## 1. 现状快照
 
 当前包含反向代理、原创规则和 CRS 子集、PoW、可信代理、原生 TLS、
-面板鉴权与配置写入，以及 AI 端点学习和检查。配置写入需重启才
-生效；事件和防护运行态仍保存在单进程内存。交付范围见
+面板鉴权与配置热加载，以及 AI 端点学习和检查。粗粒度设置可在线生效；
+部分运行状态有界持久化。交付范围见
 [README](../README-ZH.md#状态v01)，实验口径见 [路线图](../ROADMAP.md)。
 
 ## 2. 缺口登记
@@ -17,7 +17,7 @@
 
 | # | 缺口 | 状态（未发布主线） | 证据与残余 |
 | --- | --- | --- | --- |
-| H-01 | TLS / ACME | ✅ 完成 | `93c86c2`、`9d6b6bf`、`d301afa`：HTTP-01、LE/ZeroSSL、HTTPS、TLS 策略和证书页；DNS-01 和直接加载自带服务端证书不支持 |
+| H-01 | TLS / ACME | ✅ 完成 | HTTP-01、DNS-01（手工/webhook）、LE/ZeroSSL、TLS 策略、证书页及自带证书 |
 | H-02 | 面板鉴权 | ✅ 完成 | `internal/config/config.go`、`cmd/yingshield/main.go`、`internal/panel/panel.go`：非回环无令牌拒绝启动；无令牌时对端与 Host 双检。令牌需手动设置；面板自身为 HTTP |
 | H-03 | 可信代理 | ✅ 完成 | `cmd/yingshield/main.go`、`internal/proxy/review_e_test.go`：开关、跳数、CIDR 已接线；无 CIDR 会警告 |
 | H-04 | 持久化 | 🚧 部分（未关闭） | `internal/panel/api.go` 仅保存配置；`internal/events`、`detect`、`ratelimit`、`challenge`、`endpoint` 的事件、统计、行为链、限流、防重放与学习状态重启清空 |
@@ -30,12 +30,12 @@
 | --- | --- | --- | --- |
 | H-07 | PoW 浏览器环境检测 | 📋 未完成 | `internal/challenge` 只证明工作量；[挑战设计](CHALLENGE-DESIGN.md) 中环境检测与真实设备调优仍为规划 |
 | H-08 | 规则更新通道与例外 | 📋 未完成 | `internal/rules` 和 `internal/crsdata` 内置规则，子集已增至 149；[更新通道](RULE-UPDATE-CHANNEL.md) 和逐规则例外未落地 |
-| H-09 | 可观测性 | 🚧 部分 | `internal/core/core.go` 的 `access_log` 与 `internal/panel` 的事件、AI、Geo 等已落地；无指标端点、告警或结构化裁决导出 |
+| H-09 | 可观测性 | ✅ 基础 | 面板鉴权内的 Prometheus、JSONL 裁决导出、阈值告警和可选 webhook |
 | H-10 | 上游拓扑 | 🚧 基本完成 | `ad02945`、`internal/proxy/upstream.go`：上游池、负载均衡、backup、被动故障转移及 TLS 选项；无主动健康检查 |
 | H-11 | 超时与连接治理 | ✅ 完成 | `cmd/yingshield/main.go` 和 `internal/proxy`：监听与上游超时、请求体与写空闲时限、`limit_conn` |
-| H-12 | 面板配置与热加载 | 🚧 部分 | `POST /api/config` 原子保存粗粒度配置、校验新增项，只在重启后生效；无热加载 |
-| H-13 | 密钥管理 | 📋 未完成 | `internal/config` 的 challenge、面板、云端、Geo、ACME 凭据均按 JSON 配置；无 env/file 引用及轮换流程 |
-| H-14 | 正式发布工程 | 🚧 部分 | `.github/workflows/release.yml` 有发布构建与校验和，[部署](DEPLOYMENT.md) 有升级回滚说明；尚无正式版本、正式披露渠道或 `security.txt` |
+| H-12 | 面板配置与热加载 | ✅ 基础 | 面板原子保存粗粒度变更；面板重读与 SIGHUP 失败保留旧配置 |
+| H-13 | 密钥管理 | ✅ 基础 | env/file 引用、持久化面板令牌和[轮换指引](OPERATIONS.md) |
+| H-14 | 正式发布工程 | ✅ 基础 | 发布构建验证 `--version`、校验和、`security.txt` 和[披露政策](../SECURITY.md) |
 
 ### P2：规模化与卖点
 
@@ -65,8 +65,7 @@
   慢速分布式探测会稀释信号，运行状态重启清空。
 - 保护等级是粗粒度预设，没有逐规则窄例外。已配置主机名之外
   不会自动保护子域；内置 PSL 子集的区域边界有限（H-17）。
-- 面板可添加主机、逐项拒绝超限新增并保存合规配置；实际路由仍
-  须重启才变化，不是热加载。
+- 面板可在监听策略不变且未启用站点 TLS/ACME 时热更新路由，并拒绝超限新增。
 - OpenAPI 无用户导入入口；INT8 模型下载、多文件编排与启动校验
   未接线。本地与云端共用 60 次/分钟预算策略，突发场景需验证挑战量。
 

@@ -51,7 +51,7 @@ docker build -t yingshield:local .
   显式用 `-config` 指定的文件不存在则直接报错退出。
 - 未知字段会被拒绝（拼写错误会启动失败，而不是被静默忽略），
   JSON 之后有多余内容同样报错。
-- 配置只在启动时读取一次，**不支持热加载**；改完配置需要重启进程。
+- 保护等级及粗粒度策略可从面板立即应用，或修改文件后通过面板重读 / `SIGHUP` 生效；详见[运行操作](OPERATIONS.md)。
 - 社区版限制在校验阶段强制执行：最多 1 个 zone、最多 10 个
   主机名、不支持通配符主机名。
 
@@ -65,7 +65,8 @@ docker build -t yingshield:local .
 | `ruleset` | string | `filtered` | `filtered`（原创规则 + CRS）或 `off` |
 | `body_inspect_limit_kb` | int | `64` | 请求体检查前缀上限，最大 1024 KiB |
 | `strict_body_inspection` | bool | `false` | 拒绝无法完整检查的请求体（413/415），而不是计分并进入正常裁决 |
-| `panel_token` | string | 空 | 面板鉴权令牌；至少 16 个字符，无首尾空白；非回环监听必填（见 §4） |
+| `panel_token` | string | 自动生成 | 至少 16 个可见 ASCII 字符，不含空格；默认保存于 `state_dir/panel-token`（见 §4） |
+| `state_dir` | string | `yingshield-state` | 相对路径以配置目录为基准；`-` 禁用持久化，此时必须配置面板令牌 |
 | `trust_proxy` | bool | `false` | 启用全局 `X-Forwarded-For` 信任，见 §3.3 |
 | `trusted_proxy_hops` | int | 启用时 `1` | 可信代理追加的跳数，1–10；`0` 表示使用默认值 |
 | `trusted_proxy_cidrs` | string[] | 空 | 限制有权提供转发头的直连代理 IP 网段（IPv4/IPv6）；建议必填 |
@@ -73,17 +74,19 @@ docker build -t yingshield:local .
 | `tls.disable_hsts` | bool | `false` | 禁用 HSTS 注入 |
 | `tls.hsts_max_age_seconds` | int | `31536000` | HSTS 缓存秒数；`0` 使用默认值 |
 | `tls.hsts_include_subdomains` | bool | `true` | 是否包含 `includeSubDomains` |
-| `tls.allow_self_signed` | bool | `false` | 显式允许上游自签证书；并非提供自签服务端证书的入口 |
+| `tls.allow_self_signed` | bool | `false` | 显式允许自带的自签服务端证书；仍校验域名与有效期 |
 | `tls.allow_self_signed_ack` | string | 空 | 放行自签证书时必须精确填写 `I understand self-signed certificates are insecure` |
 | `zones` | array | 无 | 最多 1 个 zone，见下 |
 | `challenge_secret` | string | 空 | 人机验证 cookie 的签名密钥；设置时至少 16 个字符 |
-| `tls_listen` | string | 空 | HTTPS 监听地址，证书由 ACME 管理；设置时必须同时启用 `acme` |
+| `tls_listen` | string | 空 | HTTPS 监听；必须选择 `acme.enabled` 或 `tls_files` |
+| `tls_files` / `panel_tls` | object | 空 | 自带证书和私钥文件；`panel_tls` 还要求 `hostname`（[示例](OPERATIONS.md)） |
+| `alerts` | object | 关闭 | 对每个固定窗口的阻断、挑战、限流裁决数告警；可选 HTTPS webhook |
 | `acme.enabled` | bool | `false` | 启用 ACME 自动申请/续期证书 |
 | `acme.ca` | string | `letsencrypt` | `letsencrypt` / `letsencrypt-staging`（测试）/ `zerossl` |
 | `acme.email` | string | 空 | ACME 账户邮箱（CA 到期通知）；启用时必填 |
 | `acme.accept_terms` | bool | `false` | 你本人同意所选 CA 服务条款的显式记录；启用时必须为 `true`，程序不会替你同意 |
 | `acme.cache_dir` | string | `yingshield-certs` | 证书/私钥/账户密钥存储目录（0700，文件 0600） |
-| `acme.challenge` | string | `http-01` | 域名验证方式；`dns-01` 已预留接口、尚未接线，配置会被拒绝 |
+| `acme.challenge` | string | `http-01` | `dns-01` 必须显式选择 `acme.dns.provider` 为 `manual` 或 `webhook`；不降级 |
 | `acme.eab_key_id` / `acme.eab_hmac_key` | string | 空 | ZeroSSL 必填的 External Account Binding 凭据（HMAC 密钥为机密，只存配置文件） |
 | `acme.renew_before_days` | int | `30` | 到期前多少天开始续期（1–60） |
 | `geo.provider` | string | `offline` | 攻击地图地理数据源：`offline`（默认，本地数据库）/ `off` / `ipinfo` / `freeipapi` / `dkly`（后三者为在线可选渠道，启用即把攻击来源 IP 发送至该服务） |
@@ -154,7 +157,7 @@ cookie 在重启后全部失效，用户会被重新挑战。
 
 ### 3.1 直接暴露（仅适合测试）
 
-未启用 ACME 时 YingShield 只提供 HTTP。把 `listen` 直接暴露到
+未启用 ACME 或 `tls_files` 时 YingShield 只提供 HTTP。把 `listen` 直接暴露到
 公网意味着明文传输，不要这样承载真实业务。
 
 启用 ACME（见 `examples/acme-https.json`）后，YingShield 可自行
@@ -203,11 +206,11 @@ cookie 在重启后全部失效，用户会被重新挑战。
 
 ## 4. 管理面板鉴权与路由
 
-非回环 `panel_listen` 无 `panel_token` 会拒绝启动。设置令牌后，
-除 `/healthz` 外均须发送 `Authorization: Bearer <token>` 或
-`X-YingShield-Panel-Token`。未设令牌时仅接受回环连接及允许的
-Host；不能靠改 Host 头获得远程访问。面板自身只提供 HTTP，
-非回环监听会警告令牌明文传输。保留默认 `127.0.0.1:8081`，
+未配置 `panel_token` 时，启动生成并持久化令牌。浏览器使用用户名
+`admin`、令牌作为密码；程序可发送 `Authorization: Bearer <token>` 或
+`X-YingShield-Panel-Token`。只有 `/healthz` 和 `/.well-known/security.txt`
+不需令牌。面板默认 HTTP，配置 `panel_tls` 可启用 HTTPS，非回环 HTTP
+会警告令牌明文传输。建议保留默认 `127.0.0.1:8081`，
 通过 `ssh -L 8081:127.0.0.1:8081 <server>` 访问，或用受限的 HTTPS
 管理代理/VPN；经代理访问也应设置令牌，不直接向公网开放面板。
 
@@ -216,8 +219,11 @@ Host；不能靠改 Host 头获得远程访问。面板自身只提供 HTTP，
 | `GET /` | 仪表盘：统计、事件、AI、端点、Geo、证书及配置视图 |
 | `GET /api/stats` | 统计、AI 状态及 Geo 数据 |
 | `GET /api/events?limit=N` | 最近事件 |
+| `GET /api/events.jsonl?limit=N` | 导出最近的脱敏裁决，按时间从旧到新 |
+| `GET /metrics` | Prometheus 指标，须通过面板鉴权 |
 | `GET /api/config` | 脱敏配置视图 |
-| `POST /api/config` | 粗粒度配置编辑（面板附 CSRF 令牌），原子落盘，需重启生效 |
+| `POST /api/config` | 粗粒度配置编辑（CSRF 保护）；原子落盘后立即应用 |
+| `POST /api/config/reload` | 从磁盘重读（CSRF 保护）；失败保留旧配置 |
 | `GET /api/endpoints` | 学习到的端点清单 |
 | `GET /api/certificates` | ACME 证书状态 |
 | `POST /api/certificates/obtain` | 为已配置主机名申请证书，需要启用 ACME |
@@ -225,6 +231,7 @@ Host；不能靠改 Host 头获得远程访问。面板自身只提供 HTTP，
 | `GET /credits` | 开源致谢 |
 | `GET /static/panel.css`、`GET /static/panel.js`、`GET /static/vendor/<name>` | 内嵌面板资源 |
 | `GET /healthz` | 面板存活探针，无需令牌 |
+| `GET /.well-known/security.txt` | 公开漏洞披露信息 |
 
 使用下文 systemd 示例时，配置路径是只读的，面板不能落盘编辑；
 如需启用写入，仅给服务账户专用配置目录的写权限（原子替换需要

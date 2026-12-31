@@ -328,7 +328,7 @@
   <div class="card-head"><h2>模式说明</h2></div>
   <dl class="kv-list">
     <div class="kv"><dt>本地模型（默认）</dt><dd>模型下载到本机、CPU 推理、限 1 核。资源为估算：分类器约 439 MB 下载、约 700 MB 内存；小 LLM 约 400 MB 下载、约 1 GB 内存。请求数据不离开本机。</dd></div>
-    <div class="kv"><dt>云端模型</dt><dd>仅使用瀛光 AI 提供的模型渠道，按次计费；不支持填写第三方模型服务。密钥在配置文件中设置，面板不显示也不接收。</dd></div>
+    <div class="kv"><dt>云端模型</dt><dd>仅在启用瀛光渠道的构建中可用；普通社区版构建未开通。面板不接收或显示密钥。</dd></div>
     <div class="kv"><dt>自带模型</dt><dd>社区版与标准付费版不提供；企业客户可洽谈自带模型。</dd></div>
   </dl>
 </div>
@@ -435,7 +435,7 @@
 <!-- ============ 日志 ============ -->
 <section class="page" id="page-logs">
 <div class="page-head"><h1>日志</h1>
-<p class="page-desc">在最近 200 条事件内检索。长期保留与导出为付费版功能。</p></div>
+<p class="page-desc">在最近 200 条事件内检索，或<a href="/api/events.jsonl">导出已保留的裁决（JSONL）</a>。</p></div>
 <div class="card">
 <form id="log-search" class="form search">
   <label>关键词<input name="q" placeholder="路径、IP、规则、原因…"></label>
@@ -530,6 +530,7 @@
         <option value="high" {{if eq .Config.Level "high"}}selected{{end}}>高 high</option>
         <option value="under_attack" {{if eq .Config.Level "under_attack"}}selected{{end}}>攻击中 under_attack（最严格）</option>
       </select></label>
+    <label class="check"><input type="checkbox" name="strict_body_inspection" {{if .Config.StrictBodyInspection}}checked{{end}} {{if not .Config.Configured}}disabled{{end}}> 拒绝无法完整检查的请求体</label>
     <div class="form-actions"><button type="submit" class="btn-primary" {{if not .Config.Configured}}disabled{{end}}>保存</button><span class="form-msg" role="status"></span></div>
   </form>
 </div>
@@ -557,6 +558,11 @@
 <section class="page" id="page-settings">
 <div class="page-head"><h1>设置</h1>
 <p class="page-desc">实例级粗粒度设置。密钥类配置（挑战密钥、面板令牌、云端 API 密钥）只在配置文件中维护，面板不显示也不接收。</p></div>
+{{if .CanReloadConfig}}<div class="card">
+  <div class="card-head"><h2>重读配置</h2></div>
+  <p class="note">从磁盘重读配置。不能热切换的变更会报错，当前配置继续生效。</p>
+  <div class="form-actions"><button type="button" class="btn-primary" data-reload-config>重读并应用</button><span class="form-msg" role="status" id="config-reload-message"></span></div>
+</div>{{end}}
 <div class="card">
   <div class="card-head"><h2>代理与真实 IP</h2></div>
   {{if not .Config.Configured}}<p class="note">配置存储未接线，面板为只读；以下为当前生效值（若已知）。</p>{{end}}
@@ -569,7 +575,7 @@
 </div>
 <div class="card" id="paid">
   <div class="card-head"><h2>付费版</h2></div>
-  <p class="note">社区版包含完整的粗粒度保护（1 Zone / {{.Config.MaxSites}} 子域名）。付费版在此基础上提供多 Zone、更多子域名与通配符主机名、完整规则集与逐条调优、精细设置、逐子域名限流、日志长期保留与导出、多实例管理，以及稳定构建与支持服务。社区版功能不受影响，也不会弹窗打扰。</p>
+  <p class="note">社区版包含粗粒度保护（1 Zone / {{.Config.MaxSites}} 子域名）。付费版在此基础上提供多 Zone、更多子域名与通配符主机名、完整规则集与逐条调优、精细设置、逐子域名限流、日志长期保留、多实例管理，以及稳定构建与支持服务。</p>
 </div>
 </section>
 </main>

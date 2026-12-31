@@ -100,6 +100,9 @@ var knownJSONKeys = map[string]bool{
 	"enabled": true, "mode": true, "model_tier": true,
 	"endpoint_discovery": true, "unknown_api_policy": true,
 	"cloud_api_key": true,
+	"tls_files":     true, "panel_tls": true, "cert_file": true, "key_file": true, "hostname": true,
+	"alerts": true, "threshold": true, "window_seconds": true, "webhook_url": true, "webhook_token": true,
+	"dns": true, "provider": true, "timeout_seconds": true,
 }
 
 // scanStrictJSON walks the raw config once at token level and rejects

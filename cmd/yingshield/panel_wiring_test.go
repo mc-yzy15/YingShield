@@ -328,6 +328,9 @@ func TestPanelProvidersWiredEndToEnd(t *testing.T) {
 	path := filepath.Join(dir, "yingshield.json")
 	cfg := testStoreConfig()
 	cfg.PanelToken = "" // loopback panel in this test
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
 	_, panelHandler, _, err := buildHandlers(cfg, []byte("test-secret-at-least-16-chars"), path)
 	if err != nil {
 		t.Fatal(err)
@@ -410,7 +413,7 @@ func TestPanelProvidersWiredEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
-	if !result.RestartRequired || result.Config.Level != "under_attack" {
+	if result.RestartRequired || result.Config.Level != "under_attack" {
 		t.Fatalf("apply result = %+v", result)
 	}
 	loaded, err := config.Load(path)

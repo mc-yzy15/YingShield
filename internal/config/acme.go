@@ -58,12 +58,7 @@ const (
 	// address must therefore be reachable from the internet on
 	// port 80 (directly or via port forwarding).
 	ACMEChallengeHTTP01 ACMEChallenge = "http-01"
-	// ACMEChallengeDNS01 is reserved: the DNS-01 provider
-	// interface exists in internal/certmgr but no DNS provider is
-	// wired yet, so Validate rejects it instead of silently
-	// falling back to HTTP-01. Wildcard certificates (a commercial
-	// feature in Community Edition) would also need DNS-01.
-	ACMEChallengeDNS01 ACMEChallenge = "dns-01"
+	ACMEChallengeDNS01  ACMEChallenge = "dns-01"
 )
 
 // Renewal window bounds, in days before expiry.
@@ -100,9 +95,9 @@ type ACMEConfig struct {
 	// CacheDir stores certificates, private keys and the account
 	// key (0700 dir, 0600 files). Empty means DefaultACMECacheDir.
 	CacheDir string `json:"cache_dir"`
-	// Challenge is http-01 (default). dns-01 is reserved and
-	// currently rejected by Validate.
+	// Challenge is http-01 (default) or dns-01.
 	Challenge ACMEChallenge `json:"challenge"`
+	DNS       ACMEDNSConfig `json:"dns,omitempty"`
 	// EABKeyID / EABHMACKey are the External Account Binding
 	// credentials ZeroSSL requires. The HMAC key is a secret and
 	// is never rendered in the panel or logs. Setting them for a
@@ -112,6 +107,13 @@ type ACMEConfig struct {
 	// RenewBeforeDays starts renewal this many days before expiry.
 	// Zero means the default (30); range 1-60.
 	RenewBeforeDays int `json:"renew_before_days"`
+}
+
+type ACMEDNSConfig struct {
+	Provider       string `json:"provider,omitempty"`
+	WebhookURL     string `json:"webhook_url,omitempty"`
+	WebhookToken   string `json:"webhook_token,omitempty"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
 }
 
 // normalize fills defaults for omitted fields. It never flips
@@ -148,10 +150,33 @@ func (a *ACMEConfig) Validate() error {
 	}
 	switch a.Challenge {
 	case ACMEChallengeHTTP01:
+		if a.DNS != (ACMEDNSConfig{}) {
+			return fmt.Errorf("config: acme.dns requires acme.challenge dns-01")
+		}
 	case ACMEChallengeDNS01:
-		return fmt.Errorf("config: acme.challenge dns-01 is not wired yet (no DNS provider integration); use http-01")
+		switch a.DNS.Provider {
+		case "manual":
+			if a.DNS.WebhookURL != "" || a.DNS.WebhookToken != "" {
+				return fmt.Errorf("config: acme.dns manual provider does not use a webhook")
+			}
+		case "webhook":
+			if a.DNS.WebhookURL == "" {
+				return fmt.Errorf("config: acme.dns webhook provider requires webhook_url")
+			}
+			if err := validateWebhook("acme.dns", a.DNS.WebhookURL, a.DNS.WebhookToken); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("config: acme.challenge dns-01 requires acme.dns.provider manual or webhook; no fallback")
+		}
+		if a.DNS.TimeoutSeconds == 0 {
+			a.DNS.TimeoutSeconds = 600
+		}
+		if a.DNS.TimeoutSeconds < 1 || a.DNS.TimeoutSeconds > 3600 {
+			return fmt.Errorf("config: acme.dns.timeout_seconds must be between 1 and 3600")
+		}
 	default:
-		return fmt.Errorf("config: invalid acme.challenge %q (want http-01)", a.Challenge)
+		return fmt.Errorf("config: invalid acme.challenge %q (want http-01 or dns-01)", a.Challenge)
 	}
 	if a.RenewBeforeDays < MinACMERenewBeforeDays || a.RenewBeforeDays > MaxACMERenewBeforeDays {
 		return fmt.Errorf("config: acme.renew_before_days %d out of range (want %d-%d)",

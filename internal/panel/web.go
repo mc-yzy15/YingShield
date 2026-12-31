@@ -26,6 +26,9 @@ var panelCSS []byte
 //go:embed web/panel.js
 var panelJS []byte
 
+//go:embed web/security.txt
+var securityText []byte
+
 // Vendored attack-map libraries and basemap, served same-origin so
 // the panel works fully offline (no CDN, no map tiles) under the
 // existing script-src 'self' CSP. Licenses: d3-geo, d3-array and

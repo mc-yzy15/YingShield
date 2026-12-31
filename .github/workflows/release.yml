@@ -89,6 +89,7 @@ jobs:
             -ldflags="-s -w -X main.version=${version}" \
             -o dist/package/yingshield \
             ./cmd/yingshield
+          test "$(dist/package/yingshield --version)" = "yingshield ${version}"
 
           # Ship the license texts with the binary: YingShield's
           # own AGPL-3.0 LICENSE, the Apache-2.0 full text covering
@@ -98,8 +99,9 @@ jobs:
           cp LICENSE dist/package/LICENSE
           cp third_party/crs/LICENSE dist/package/Apache-2.0.txt
           cp THIRD_PARTY_NOTICES.md dist/package/THIRD_PARTY_NOTICES.md
+          cp SECURITY.md internal/panel/web/security.txt dist/package/
           tar -czf "dist/${artifact}.tar.gz" -C dist/package \
-            yingshield LICENSE Apache-2.0.txt THIRD_PARTY_NOTICES.md
+            yingshield LICENSE Apache-2.0.txt THIRD_PARTY_NOTICES.md SECURITY.md security.txt
           (cd dist && sha256sum "${artifact}.tar.gz" > "${artifact}.tar.gz.sha256")
 
           ls -l dist

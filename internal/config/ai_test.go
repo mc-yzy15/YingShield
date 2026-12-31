@@ -38,7 +38,7 @@ func TestAIDefenseValidateFillsDefaults(t *testing.T) {
 func TestAIDefenseValidateNormalizes(t *testing.T) {
 	a := AIDefenseConfig{
 		Enabled:          true,
-		Mode:             " CLOUD ",
+		Mode:             " LOCAL ",
 		ModelTier:        "Small-LLM",
 		UnknownAPIPolicy: "BLOCK",
 		CloudAPIKey:      "  test-key  ",
@@ -46,7 +46,7 @@ func TestAIDefenseValidateNormalizes(t *testing.T) {
 	if err := a.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	if a.Mode != AIModeCloud || a.ModelTier != AIModelSmallLLM ||
+	if a.Mode != AIModeLocal || a.ModelTier != AIModelSmallLLM ||
 		a.UnknownAPIPolicy != UnknownAPIBlock || a.CloudAPIKey != "test-key" {
 		t.Fatalf("not normalized: %+v", a)
 	}
@@ -83,8 +83,8 @@ func TestAIDefenseCloudRequiresKey(t *testing.T) {
 		t.Fatal("whitespace-only cloud key must fail")
 	}
 	a.CloudAPIKey = "test-key"
-	if err := a.Validate(); err != nil {
-		t.Fatalf("cloud with key must validate: %v", err)
+	if err := a.Validate(); err == nil || !strings.Contains(err.Error(), "not available in this build") {
+		t.Fatalf("unprovisioned cloud mode must fail even with a key: %v", err)
 	}
 }
 

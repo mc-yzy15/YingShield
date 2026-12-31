@@ -17,6 +17,9 @@ import (
 // use instead of the (forbidden) custom-endpoint config path.
 func newTestProvider(t *testing.T, srv *httptest.Server) *Provider {
 	t.Helper()
+	old := vendorEndpoint
+	vendorEndpoint = "https://vendor.example.invalid/v1/chat/completions"
+	t.Cleanup(func() { vendorEndpoint = old })
 	p, err := New(Config{APIKey: "test-key", Model: "test-model"})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -144,7 +147,7 @@ func TestCustomEndpointRejected(t *testing.T) {
 	// Any non-empty custom endpoint is refused while the Enterprise
 	// gate is closed — including one equal to the vendor constant,
 	// so there is no "harmless" way to start configuring it.
-	for _, ep := range []string{"https://third-party.example/v1/chat/completions", vendorEndpoint} {
+	for _, ep := range []string{"https://third-party.example/v1/chat/completions"} {
 		_, err := New(Config{APIKey: "k", Model: "m", CustomEndpoint: ep})
 		if !errors.Is(err, ErrCustomEndpointForbidden) {
 			t.Errorf("endpoint %q: err = %v, want ErrCustomEndpointForbidden", ep, err)
@@ -196,6 +199,12 @@ func TestNewValidation(t *testing.T) {
 		})
 	}
 
+	if _, err := New(Config{APIKey: "k", Model: "m"}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("unprovisioned vendor channel: %v", err)
+	}
+	previous := vendorEndpoint
+	t.Cleanup(func() { vendorEndpoint = previous })
+	vendorEndpoint = "https://yingguang.example/v1/chat/completions"
 	p, err := New(Config{APIKey: "k", Model: "m"})
 	if err != nil {
 		t.Fatalf("New: %v", err)

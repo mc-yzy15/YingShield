@@ -116,6 +116,28 @@ func (h *handler) apiCertificateObtain(w http.ResponseWriter, r *http.Request) {
 
 const maxConfigPatchBytes = 64 << 10
 
+func (h *handler) exportEvents(w http.ResponseWriter, r *http.Request) {
+	const maxExportEvents = 5000
+	limit := maxExportEvents
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 || parsed > maxExportEvents {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "limit must be between 1 and 5000"})
+			return
+		}
+		limit = parsed
+	}
+	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="yingshield-decisions.jsonl"`)
+	encoder := json.NewEncoder(w)
+	records := h.events(limit)
+	for index := len(records) - 1; index >= 0; index-- {
+		if err := encoder.Encode(records[index]); err != nil {
+			return
+		}
+	}
+}
+
 func (h *handler) apiConfigApply(w http.ResponseWriter, r *http.Request) {
 	if h.deps.Config == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
@@ -123,16 +145,8 @@ func (h *handler) apiConfigApply(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if h.csrfToken == "" || !h.csrfOK(r) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "missing or invalid CSRF token"})
+	if !h.allowConfigWrite(w, r) {
 		return
-	}
-	if origin := r.Header.Get("Origin"); origin != "" {
-		u, err := url.Parse(origin)
-		if err != nil || !strings.EqualFold(u.Host, r.Host) {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "origin not allowed"})
-			return
-		}
 	}
 	if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
 		writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "content type must be application/json"})
@@ -150,11 +164,42 @@ func (h *handler) apiConfigApply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid configuration patch: " + err.Error()})
 		return
 	}
+	if _, err := dec.Token(); err != io.EOF {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unexpected data after configuration patch"})
+		return
+	}
 	if err := validatePatch(&patch); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	result, err := h.deps.Config.ApplyConfig(patch)
+	writeConfigResult(w, result, err)
+}
+
+func (h *handler) apiConfigReload(w http.ResponseWriter, r *http.Request) {
+	if !h.allowConfigWrite(w, r) {
+		return
+	}
+	result, err := h.deps.ReloadConfig()
+	writeConfigResult(w, result, err)
+}
+
+func (h *handler) allowConfigWrite(w http.ResponseWriter, r *http.Request) bool {
+	if h.csrfToken == "" || !h.csrfOK(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "missing or invalid CSRF token"})
+		return false
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !strings.EqualFold(u.Host, r.Host) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "origin not allowed"})
+			return false
+		}
+	}
+	return true
+}
+
+func writeConfigResult(w http.ResponseWriter, result ConfigApplyResult, err error) {
 	if err != nil {
 		// The store's error is operator-facing (config validation
 		// wording); clean it like any other displayed field.

@@ -195,42 +195,18 @@ func (a certAdapter) ObtainCertificate(host string) error {
 
 // ---- Coarse configuration store ----
 
-// configStore is the panel.ConfigStore implementation. It owns a
-// private copy of the config: ApplyConfig merges a patch into that
-// copy (so consecutive panel edits accumulate on the pending,
-// restart-required state), validates the merged result with
-// config.Validate, and persists it atomically to path. The running
-// pipeline keeps using the config it was built with until restart.
-//
-// Secrets (challenge_secret, panel_token, ai cloud_api_key) are
-// preserved through the merge and written back to the same file —
-// dropping them would break the next start — but they are never
-// part of the snapshot the panel renders, and the file is written
-// 0600 because it may carry them.
 type configStore struct {
-	mu   sync.Mutex
-	path string
-	cfg  *config.Config
+	mu      sync.Mutex
+	path    string
+	cfg     *config.Config
+	prepare func(current, next *config.Config) (commit func(), err error)
 }
 
 func newConfigStore(path string, cfg *config.Config) *configStore {
-	return &configStore{path: path, cfg: cloneConfig(cfg)}
-}
-
-func cloneConfig(cfg *config.Config) *config.Config {
 	if cfg == nil {
-		return config.Defaults()
+		cfg = config.Defaults()
 	}
-	out := *cfg
-	out.Warnings = append([]string(nil), cfg.Warnings...)
-	out.Zones = make([]core.ZoneConfig, len(cfg.Zones))
-	for i, z := range cfg.Zones {
-		out.Zones[i] = core.ZoneConfig{
-			Zone:  z.Zone,
-			Sites: append([]core.Site(nil), z.Sites...),
-		}
-	}
-	return &out
+	return &configStore{path: path, cfg: cfg}
 }
 
 func (s *configStore) Config() panel.ConfigSnapshot {
@@ -244,21 +220,22 @@ func (s *configStore) Config() panel.ConfigSnapshot {
 // unvalidated zero field never displays as a plausible preset.
 func snapshotConfig(cfg *config.Config) panel.ConfigSnapshot {
 	snap := panel.ConfigSnapshot{
-		Configured:         true,
-		Level:              string(cfg.Level),
-		Ruleset:            string(cfg.Ruleset),
-		Sites:              []panel.SiteView{},
-		MaxSites:           config.MaxSites,
-		AIEnabled:          cfg.AIDefense.Enabled,
-		AIMode:             string(cfg.AIDefense.Mode),
-		AIModelTier:        string(cfg.AIDefense.ModelTier),
-		EndpointDiscovery:  cfg.AIDefense.EndpointDiscovery,
-		UnknownAPIPolicy:   string(cfg.AIDefense.UnknownAPIPolicy),
-		BodyInspectLimitKB: cfg.BodyInspectLimitBytes() / 1024,
-		GeoProvider:        geoProviderName(cfg),
-		TrustProxy:         cfg.TrustProxy,
-		TrustedProxyHops:   cfg.TrustedProxyHops,
-		Warnings:           append([]string(nil), cfg.Warnings...),
+		Configured:           true,
+		Level:                string(cfg.Level),
+		Ruleset:              string(cfg.Ruleset),
+		Sites:                []panel.SiteView{},
+		MaxSites:             config.MaxSites,
+		AIEnabled:            cfg.AIDefense.Enabled,
+		AIMode:               string(cfg.AIDefense.Mode),
+		AIModelTier:          string(cfg.AIDefense.ModelTier),
+		EndpointDiscovery:    cfg.AIDefense.EndpointDiscovery,
+		UnknownAPIPolicy:     string(cfg.AIDefense.UnknownAPIPolicy),
+		BodyInspectLimitKB:   cfg.BodyInspectLimitBytes() / 1024,
+		StrictBodyInspection: cfg.StrictBodyInspection,
+		GeoProvider:          geoProviderName(cfg),
+		TrustProxy:           cfg.TrustProxy,
+		TrustedProxyHops:     cfg.TrustedProxyHops,
+		Warnings:             append([]string(nil), cfg.Warnings...),
 	}
 	if snap.Level == "" {
 		snap.Level = string(core.LevelMedium)
@@ -293,34 +270,67 @@ func (s *configStore) ApplyConfig(patch panel.ConfigPatch) (panel.ConfigApplyRes
 	if strings.TrimSpace(s.path) == "" {
 		return panel.ConfigApplyResult{}, fmt.Errorf("no config file path is configured; the panel is read-only")
 	}
-	merged := cloneConfig(s.cfg)
+	merged := *s.cfg
+	zones, err := json.Marshal(merged.Zones)
+	if err != nil {
+		return panel.ConfigApplyResult{}, fmt.Errorf("cannot copy configured zones")
+	}
+	merged.Zones = nil
+	if err := json.Unmarshal(zones, &merged.Zones); err != nil {
+		return panel.ConfigApplyResult{}, fmt.Errorf("cannot copy configured zones")
+	}
 	// Load-time warnings described entries dropped from the old
 	// file; the written file contains only the merged config, so
 	// they do not carry over.
 	merged.Warnings = nil
-	if err := mergePatch(merged, patch); err != nil {
+	if err := mergePatch(&merged, patch); err != nil {
 		return panel.ConfigApplyResult{}, err
 	}
-	// Validate is the enforcing authority: Community Edition
-	// limits (one zone, ten hostnames, no wildcards), enum presets,
-	// listen/panel overlap, panel-token rules and the AI preset
-	// (cloud mode needs the Yingguang cloud_api_key already in the
-	// file, since the panel never accepts secrets). An over-limit
-	// or invalid patch is rejected whole; the file and the pending
-	// config stay exactly as they were, so existing protection is
-	// never dropped to make room.
 	if err := merged.Validate(); err != nil {
 		return panel.ConfigApplyResult{}, err
 	}
-	if err := writeConfigAtomic(s.path, merged); err != nil {
+	commit, err := s.prepareConfig(&merged)
+	if err != nil {
 		return panel.ConfigApplyResult{}, err
 	}
-	s.cfg = merged
-	return panel.ConfigApplyResult{
-		RestartRequired: true,
-		Message:         "configuration saved; restart YingShield for the change to take effect",
-		Config:          snapshotConfig(merged),
-	}, nil
+	if err := writeConfigAtomic(s.path, &merged); err != nil {
+		return panel.ConfigApplyResult{}, err
+	}
+	s.cfg = &merged
+	if commit == nil {
+		return panel.ConfigApplyResult{RestartRequired: true, Message: "configuration saved; restart YingShield", Config: snapshotConfig(s.cfg)}, nil
+	}
+	commit()
+	return panel.ConfigApplyResult{Config: snapshotConfig(s.cfg)}, nil
+}
+
+func (s *configStore) prepareConfig(next *config.Config) (func(), error) {
+	if s.prepare == nil {
+		return nil, nil
+	}
+	return s.prepare(s.cfg, next)
+}
+
+func (s *configStore) ReloadConfig() (panel.ConfigApplyResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.prepare == nil {
+		return panel.ConfigApplyResult{}, fmt.Errorf("live reload is not available")
+	}
+	next, err := config.Load(s.path)
+	if err != nil {
+		return panel.ConfigApplyResult{}, err
+	}
+	if len(next.Warnings) != 0 {
+		return panel.ConfigApplyResult{}, fmt.Errorf("config reload rejected: %s", next.Warnings[0])
+	}
+	commit, err := s.prepare(s.cfg, next)
+	if err != nil {
+		return panel.ConfigApplyResult{}, err
+	}
+	s.cfg = next
+	commit()
+	return panel.ConfigApplyResult{Config: snapshotConfig(next)}, nil
 }
 
 // mergePatch applies the coarse panel patch to cfg in place. Only
@@ -355,6 +365,9 @@ func mergePatch(cfg *config.Config, patch panel.ConfigPatch) error {
 	}
 	if patch.BodyInspectLimitKB != nil {
 		cfg.BodyInspectLimitKB = *patch.BodyInspectLimitKB
+	}
+	if patch.StrictBodyInspection != nil {
+		cfg.StrictBodyInspection = *patch.StrictBodyInspection
 	}
 	if patch.TrustProxy != nil && !*patch.TrustProxy {
 		// Turning trust off is the operator's explicit intent; a
@@ -393,9 +406,17 @@ func mergeZoneSites(cfg *config.Config, patch panel.ConfigPatch) error {
 	}
 	var sites []core.Site
 	if patch.Sites != nil {
+		existing := make(map[string]core.Site)
+		if len(cfg.Zones) > 0 {
+			for _, site := range cfg.Zones[0].Sites {
+				existing[site.Host] = site
+			}
+		}
 		sites = make([]core.Site, 0, len(*patch.Sites))
 		for _, s := range *patch.Sites {
-			sites = append(sites, core.Site{Host: s.Host, Upstream: s.Upstream})
+			site := existing[strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s.Host)), ".")]
+			site.Host, site.Upstream = s.Host, s.Upstream
+			sites = append(sites, site)
 		}
 	} else if len(cfg.Zones) > 0 {
 		sites = cfg.Zones[0].Sites
@@ -422,7 +443,7 @@ func mergeZoneSites(cfg *config.Config, patch panel.ConfigPatch) error {
 // explicit (the merged config is normalized by Validate); unknown
 // fields cannot exist because config.Load rejects them.
 func writeConfigAtomic(path string, cfg *config.Config) error {
-	data, err := json.MarshalIndent(cfg, "", "  ")
+	data, err := json.MarshalIndent(cfg.ForStorage(), "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode config: %w", err)
 	}

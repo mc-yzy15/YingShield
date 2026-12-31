@@ -147,6 +147,7 @@ type Manager struct {
 	cfg   config.ACMEConfig
 	hosts []string // allowlisted protected hostnames, sorted
 	inner *autocert.Manager
+	dns   *dnsIssuer
 
 	// obtainFn is the issuance seam: production asks autocert for
 	// the host's certificate (issuing or renewing as needed);
@@ -162,6 +163,10 @@ type Manager struct {
 // protected hostnames. It creates the cache directory (0700) so a
 // permissions problem fails at startup, not at first issuance.
 func New(cfg config.ACMEConfig, hosts []string) (*Manager, error) {
+	return NewWithDNSProvider(cfg, hosts, nil)
+}
+
+func NewWithDNSProvider(cfg config.ACMEConfig, hosts []string, provider DNSProvider) (*Manager, error) {
 	if !cfg.Enabled {
 		return nil, fmt.Errorf("certmgr: acme is not enabled")
 	}
@@ -201,6 +206,30 @@ func New(cfg config.ACMEConfig, hosts []string) (*Manager, error) {
 	}
 	for _, h := range allowed {
 		m.states[h] = &HostStatus{Host: h, State: StateIdle}
+	}
+	if cfg.Challenge == config.ACMEChallengeDNS01 {
+		if cfg.CA == config.ACMEZeroSSL {
+			if _, err := decodeEABKey(cfg.EABHMACKey); err != nil {
+				return nil, err
+			}
+		}
+		m.dns = newDNSIssuer(cfg, provider)
+		for _, host := range allowed {
+			data, err := m.dns.cache.Get(context.Background(), m.dns.certName(host))
+			if err != nil {
+				continue
+			}
+			pair, err := dnsKeyPair(data, data)
+			if err == nil && validateDNSLeaf(pair, host) == nil {
+				m.dns.certs.Store(host, pair)
+			}
+		}
+		m.obtainFn = m.dns.obtain
+		m.refreshStatesFromCache()
+		return m, nil
+	}
+	if provider != nil {
+		return nil, fmt.Errorf("certmgr: DNS provider requires dns-01")
 	}
 
 	inner := &autocert.Manager{
@@ -262,6 +291,9 @@ func (m *Manager) Hosts() []string {
 // else a plain 404, never proxied), everything else falls through
 // to next (the WAF pipeline).
 func (m *Manager) HTTPHandler(next http.Handler) http.Handler {
+	if m.dns != nil {
+		return next
+	}
 	return m.inner.HTTPHandler(next)
 }
 
@@ -282,6 +314,9 @@ func (m *Manager) HTTPHandler(next http.Handler) http.Handler {
 // available and unaffected; do not lower MinVersion to
 // accommodate a validator.
 func (m *Manager) TLSConfig() *tls.Config {
+	if m.dns != nil {
+		return tlspolicy.DefaultPolicy().ServerTLSConfig(&tls.Config{GetCertificate: m.dnsCertificate})
+	}
 	return tlspolicy.DefaultPolicy().ServerTLSConfig(&tls.Config{
 		GetCertificate: m.inner.GetCertificate,
 		NextProtos:     []string{"h2", "http/1.1", "acme-tls/1"},
@@ -342,7 +377,11 @@ func (m *Manager) ObtainAsync(host string) error {
 	}
 	m.mu.Unlock()
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		timeout := 5 * time.Minute
+		if m.dns != nil {
+			timeout = time.Duration(m.cfg.DNS.TimeoutSeconds) * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		if err := m.Obtain(ctx, host); err != nil {
 			slog.Warn("acme issuance failed", "host", host, "err", err)
@@ -384,6 +423,12 @@ func (m *Manager) obtainViaAutocert(ctx context.Context, host string) error {
 // needsObtain reports whether host has no stored certificate or is
 // inside the renewal window, based on the cache inventory.
 func (m *Manager) needsObtain(host string, now time.Time) bool {
+	if m.dns != nil {
+		if cached, ok := m.dns.certs.Load(host); ok {
+			return !now.Before(cached.(*tls.Certificate).Leaf.NotAfter.Add(-time.Duration(m.cfg.RenewBeforeDays) * 24 * time.Hour))
+		}
+		return true
+	}
 	cert := m.cachedCert(host)
 	if cert == nil {
 		return true
@@ -481,7 +526,11 @@ func (m *Manager) Inventory() []CertInfo {
 // nil when none is stored or it does not parse. autocert names
 // cache entries by domain (ECDSA) or domain+"+rsa".
 func (m *Manager) cachedCert(host string) *CertInfo {
-	for _, name := range []string{host, host + "+rsa"} {
+	names := []string{host, host + "+rsa"}
+	if m.dns != nil {
+		names = []string{m.dns.certName(host)}
+	}
+	for _, name := range names {
 		data, err := os.ReadFile(filepath.Join(m.cfg.CacheDir, name))
 		if err != nil {
 			continue

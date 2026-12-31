@@ -53,7 +53,7 @@ type Module struct {
 
 // cloudModelName is the vendor-issued model name on the
 // Yingguang-provided cloud channel. Like cloudmodel's endpoint
-// constant it is baked in by the vendor, not user-configurable:
+// channel it is baked in by the vendor, not user-configurable:
 // Community Edition has no custom-model field, and a config naming
 // one is rejected as an unknown field. Replace together with the
 // endpoint when the real channel is issued.
@@ -69,7 +69,7 @@ const (
 // actually run (yingshield_ort build, model + vocab present,
 // shared library loadable), otherwise the labelled heuristic
 // fallback whose Name carries the degradation reason.
-func localClassifier(cfg config.AIDefenseConfig) (localmodel.Classifier, error) {
+func NewLocalClassifier(cfg config.AIDefenseConfig) (localmodel.Classifier, error) {
 	if cfg.ModelTier == config.AIModelSmallLLM {
 		return localmodel.NewOrHeuristic("", localmodel.Options{}), nil
 	}
@@ -93,6 +93,10 @@ func New(cfg config.AIDefenseConfig) *Module {
 }
 
 func NewChecked(cfg config.AIDefenseConfig, registry *endpoint.Registry) (*Module, error) {
+	return NewWithLocalClassifier(cfg, registry, NewLocalClassifier)
+}
+
+func NewWithLocalClassifier(cfg config.AIDefenseConfig, registry *endpoint.Registry, localFactory func(config.AIDefenseConfig) (localmodel.Classifier, error)) (*Module, error) {
 	if !cfg.Enabled || cfg.Mode == config.AIModeOff {
 		return nil, nil
 	}
@@ -111,30 +115,12 @@ func NewChecked(cfg config.AIDefenseConfig, registry *endpoint.Registry) (*Modul
 			Model:  cloudModelName,
 		})
 		if err != nil {
-			// Degraded, and labelled as such in every surface
-			// (ProviderName, aicheck stats, panel): cloud was
-			// configured but is not what serves inspections.
-			local, err := localClassifier(cfg)
-			if err != nil {
-				return nil, err
-			}
-			// aicheck truncates provider names to 64 runes in
-			// stats, so the adapter name is a short label with
-			// both markers up front; ProviderName keeps the
-			// full detail for logs and the panel.
-			serving := local.Name()
-			if strings.Contains(serving, "heuristic") {
-				serving = "local-heuristic-fallback"
-			}
-			provider = &localAdapter{p: local,
-				name: "degraded: cloud unavailable; serving " + serving}
-			m.provider = "degraded: cloud model unavailable (invalid cloud config); serving " + local.Name()
-		} else {
-			provider = &cloudAdapter{p: cp}
-			m.provider = "cloud (Yingguang-provided)"
+			return nil, err
 		}
+		provider = &cloudAdapter{p: cp}
+		m.provider = "cloud (Yingguang-provided)"
 	default:
-		local, err := localClassifier(cfg)
+		local, err := localFactory(cfg)
 		if err != nil {
 			return nil, err
 		}

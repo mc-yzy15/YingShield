@@ -245,7 +245,7 @@ function initPanel() {
     });
   }
 
-  async function applyConfig(patch, msgEl, onSuccess) {
+  async function applyConfig(patch, msgEl, onSuccess, path = "/api/config") {
     const show = (text, isError) => {
       if (!msgEl) return;
       msgEl.textContent = text;
@@ -253,7 +253,7 @@ function initPanel() {
     };
     show("保存中…");
     try {
-      const resp = await fetch("/api/config", {
+      const resp = await fetch(path, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -276,6 +276,15 @@ function initPanel() {
       show("保存失败：" + err.message, true);
       return null;
     }
+  }
+
+  const reloadConfig = document.querySelector("[data-reload-config]");
+  if (reloadConfig) {
+    reloadConfig.addEventListener("click", async () => {
+      reloadConfig.disabled = true;
+      const result = await applyConfig({}, document.getElementById("config-reload-message"), null, "/api/config/reload");
+      if (!result) reloadConfig.disabled = false;
+    });
   }
 
   // Certificate issuance: POST one configured hostname; the server
