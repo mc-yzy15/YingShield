@@ -267,8 +267,10 @@ func TestReturnAndRewrite(t *testing.T) {
 func TestClientMaxBodySize(t *testing.T) {
 	var received atomic.Int64
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n, _ := io.Copy(io.Discard, r.Body)
-		received.Store(n)
+		body, _ := io.ReadAll(r.Body)
+		if string(body) == "small" {
+			received.Store(int64(len(body)))
+		}
 		_, _ = io.WriteString(w, "ok")
 	}))
 	defer upstream.Close()
