@@ -66,7 +66,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"net/url"
 	"path"
 	"sort"
 	"strconv"
@@ -75,6 +74,7 @@ import (
 	"time"
 
 	"github.com/mc-yzy15/YingShield/internal/args"
+	"github.com/mc-yzy15/YingShield/internal/classify"
 	"github.com/mc-yzy15/YingShield/internal/core"
 )
 
@@ -1321,37 +1321,6 @@ func validateSegment(seg string) error {
 	}
 }
 
-// cleanConcretePath strips any query/fragment and cleans redundant
-// slashes and dot segments from a concrete request path.
-func cleanConcretePath(p string) string {
-	if i := strings.IndexAny(p, "?#"); i >= 0 {
-		p = p[:i]
-	}
-	if p == "" {
-		return "/"
-	}
-	if p[0] != '/' {
-		p = "/" + p
-	}
-	return path.Clean(p)
-}
-
-// splitPath splits a cleaned absolute path into percent-decoded
-// segments. "/" yields no segments.
-func splitPath(p string) []string {
-	p = strings.Trim(p, "/")
-	if p == "" {
-		return nil
-	}
-	raw := strings.Split(p, "/")
-	for i, s := range raw {
-		if u, err := url.PathUnescape(s); err == nil {
-			raw[i] = u
-		}
-	}
-	return raw
-}
-
 // NormalizePath turns a concrete request path into a template by
 // replacing identifier-looking segments with "{id}":
 //
@@ -1600,17 +1569,10 @@ func widenType(a, b string) string {
 	return "string"
 }
 
-// mediaTypeOf returns the request's bare media type (lower-case,
-// parameters stripped), or "".
+// mediaTypeOf is the endpoint adapter over classify's shared media
+// type helper.
 func mediaTypeOf(rc *core.RequestContext) string {
-	ct := rc.ContentType
-	if ct == "" && rc.Headers != nil {
-		ct = rc.Headers.Get("Content-Type")
-	}
-	if i := strings.IndexByte(ct, ';'); i >= 0 {
-		ct = ct[:i]
-	}
-	return strings.ToLower(strings.TrimSpace(ct))
+	return classify.MediaTypeOf(rc)
 }
 
 func noteContentType(schema *Schema, rc *core.RequestContext) {

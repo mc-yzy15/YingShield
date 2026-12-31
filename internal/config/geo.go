@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net/netip"
+	"reflect"
 	"strings"
 )
 
@@ -48,38 +49,34 @@ const (
 // GeoConfig is the coarse attack-map geolocation preset.
 type GeoConfig struct {
 	// Provider is offline (default), off, ipinfo, freeipapi or dkly.
-	Provider GeoProviderName `json:"provider"`
+	Provider GeoProviderName `json:"provider" config:"normalize=trim,lower;default=offline;fill;oneof=offline,off,ipinfo,freeipapi,dkly;panel=geo_provider"`
 	// DatabasePath is the local DB-IP Lite country CSV (optionally
 	// gzipped) used by the offline provider. Empty means no
 	// database is loaded yet: the panel honestly reports the map
 	// as not wired instead of guessing locations.
-	DatabasePath string `json:"database_path"`
+	DatabasePath string `json:"database_path" config:"normalize=trim"`
 	// APIKey is the operator's own API key/token. Required for
 	// the ipinfo and dkly providers, rejected for the others so a
 	// key sitting in
 	// the file can never silently start sending IPs online.
-	APIKey string `json:"api_key"`
+	APIKey string `json:"api_key" config:"secret"`
 	// ServerIP optionally pins the server egress IP whose location
 	// is the green map dot. Offline mode cannot discover the
 	// public egress address by itself (a NATed interface address
 	// would geolocate wrong), so without this the green dot is
 	// honestly absent. In dkly mode, when empty, the egress
 	// location is resolved through the provider's origin lookup.
-	ServerIP string `json:"server_ip"`
+	ServerIP string `json:"server_ip" config:"normalize=trim"`
 }
 
 // normalize fills the provider default. It never switches the
 // provider to an online one.
 func (g *GeoConfig) normalize() {
-	g.Provider = GeoProviderName(strings.ToLower(strings.TrimSpace(string(g.Provider))))
-	if g.Provider == "" {
-		g.Provider = GeoProviderOffline
-	}
-	g.DatabasePath = strings.TrimSpace(g.DatabasePath)
-	g.ServerIP = strings.TrimSpace(g.ServerIP)
-	// APIKey is deliberately not trimmed: surrounding whitespace
-	// would make the header value unpresentable, and Validate
-	// rejects it instead of silently fixing a secret.
+	// APIKey is deliberately not trimmed (the schema tag has no
+	// normalize op for it): surrounding whitespace would make the
+	// header value unpresentable, and Validate rejects it instead
+	// of silently fixing a secret.
+	schemaNormalizeFields(reflect.ValueOf(g), schemaNodeForType(reflect.TypeOf(GeoConfig{})), false)
 }
 
 // Validate checks the geo preset. It normalizes first, so direct
@@ -88,11 +85,8 @@ func (g *GeoConfig) Validate() error {
 	if g == nil {
 		return fmt.Errorf("config: geo is nil")
 	}
-	g.normalize()
-	switch g.Provider {
-	case GeoProviderOffline, GeoProviderOff, GeoProviderIPinfo, GeoProviderFreeIPAPI, GeoProviderDKLY:
-	default:
-		return fmt.Errorf("config: geo.provider %q is invalid (want offline, off, ipinfo, freeipapi or dkly)", g.Provider)
+	if err := schemaNormalizeAndValidate(reflect.ValueOf(g), schemaNodeForType(reflect.TypeOf(GeoConfig{})), "geo"); err != nil {
+		return err
 	}
 	if g.Provider == GeoProviderIPinfo || g.Provider == GeoProviderDKLY {
 		if g.APIKey == "" {

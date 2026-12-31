@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"unicode"
@@ -48,7 +49,7 @@ const (
 
 // Valid reports whether p is a known ruleset preset.
 func (p RulesetPreset) Valid() bool {
-	return p == RulesetFiltered || p == RulesetOff
+	return schemaAllows("ruleset", string(p))
 }
 
 func (p RulesetPreset) String() string { return string(p) }
@@ -77,19 +78,19 @@ type Config struct {
 	StateDir       string          `json:"state_dir,omitempty"`
 	RuleExceptions []RuleException `json:"rule_exceptions,omitempty"`
 	// Listen is the proxy listen address, e.g. ":8080".
-	Listen string `json:"listen"`
+	Listen string `json:"listen" config:"normalize=trim;default=:8080"`
 	// PanelListen is the management panel listen address. It defaults
 	// to loopback only; exposing it is an explicit operator choice.
-	PanelListen string `json:"panel_listen"`
+	PanelListen string `json:"panel_listen" config:"normalize=trim;default=127.0.0.1:8081"`
 	// Level is the coarse protection level.
-	Level core.ProtectionLevel `json:"level"`
+	Level core.ProtectionLevel `json:"level" config:"normalize=trim,lower;default=medium;oneof=low,medium,high,under_attack;panel=level"`
 	// Ruleset is the coarse ruleset preset: "filtered" (default) or
 	// "off". Empty means the default.
-	Ruleset RulesetPreset `json:"ruleset"`
+	Ruleset RulesetPreset `json:"ruleset" config:"normalize=trim,lower;default=filtered;fill;oneof=filtered,off;hint=fine-grained rule tuning requires a commercial edition;panel=ruleset"`
 	// BodyInspectLimitKB bounds how much of a request body is
 	// inspected, in kibibytes. Zero means the default (64); the
 	// maximum is MaxBodyInspectLimitKB.
-	BodyInspectLimitKB int `json:"body_inspect_limit_kb"`
+	BodyInspectLimitKB int `json:"body_inspect_limit_kb" config:"default=64;fill;min=1;max=1024;clamp;panel=body_inspect_limit_kb"`
 	// Zones holds at most one zone in Community Edition.
 	Zones []core.ZoneConfig `json:"zones"`
 	// ChallengeSecret signs human-verification cookies. When empty the
@@ -98,27 +99,27 @@ type Config struct {
 	// placeholder from the documentation/examples (Validate rejects
 	// those: copying one verbatim would sign cookies with a key
 	// anyone can read in the public repository).
-	ChallengeSecret string `json:"challenge_secret"`
+	ChallengeSecret string `json:"challenge_secret" config:"secret"`
 	// TrustProxy honours X-Forwarded-For for client IP. Enable only
 	// when YingShield sits behind a trusted proxy/CDN that appends it.
-	TrustProxy bool `json:"trust_proxy"`
+	TrustProxy bool `json:"trust_proxy" config:"panel=trust_proxy"`
 	// TrustedProxyHops is how many trusted proxies append to
 	// X-Forwarded-For. Zero means the default (1) when TrustProxy is
 	// on; the range is 0-MaxTrustedProxyHops, and setting it while
 	// TrustProxy is off is an error rather than a silently ignored
 	// no-op, so an operator cannot believe client IPs are being
 	// taken from X-Forwarded-For when they are not.
-	TrustedProxyHops int `json:"trusted_proxy_hops"`
+	TrustedProxyHops int `json:"trusted_proxy_hops" config:"min=0;max=10;panel=trusted_proxy_hops"`
 	// PanelToken authenticates the panel. When omitted, startup creates
 	// a persistent token in state_dir.
-	PanelToken string `json:"panel_token"`
+	PanelToken string `json:"panel_token" config:"secret"`
 	// AIDefense is the coarse AI-defense preset. Estimated local
 	// classifier cost: ~181 MB download, ~320 MB memory, 1 CPU
 	// core cap, tens of ms per triggered request (estimates, not
 	// measurements). See AIDefenseConfig.ResourceSummary.
 	AIDefense AIDefenseConfig `json:"ai_defense"`
 	// TLSListen serves HTTPS with ACME or an operator-provided certificate.
-	TLSListen string           `json:"tls_listen"`
+	TLSListen string           `json:"tls_listen" config:"normalize=trim"`
 	TLSFiles  CertificateFiles `json:"tls_files,omitempty"`
 	PanelTLS  CertificateFiles `json:"panel_tls,omitempty"`
 	Alerts    AlertConfig      `json:"alerts,omitempty"`
@@ -145,7 +146,7 @@ type Config struct {
 	// forwarding them. Default off so large legitimate uploads
 	// keep working; opaque bodies still score enough to trigger
 	// a human challenge.
-	StrictBodyInspection    bool             `json:"strict_body_inspection,omitempty"`
+	StrictBodyInspection    bool             `json:"strict_body_inspection,omitempty" config:"panel=strict_body_inspection"`
 	ChallengeBrowserSignals bool             `json:"challenge_browser_signals,omitempty"`
 	PSLFile                 string           `json:"psl_file,omitempty"`
 	RuleUpdates             RuleUpdateConfig `json:"rule_updates,omitempty"`
@@ -162,14 +163,9 @@ type Config struct {
 // loopback :8081, medium protection, filtered ruleset, 64 KiB body
 // inspection limit, no zones yet.
 func Defaults() *Config {
-	return &Config{
-		Listen:             ":8080",
-		PanelListen:        "127.0.0.1:8081",
-		Level:              core.LevelMedium,
-		Ruleset:            RulesetFiltered,
-		BodyInspectLimitKB: DefaultBodyInspectLimitKB,
-		AIDefense:          DefaultAIDefense(),
-	}
+	var cfg Config
+	schemaDefaults(reflect.ValueOf(&cfg).Elem(), configSchema)
+	return &cfg
 }
 
 // BodyInspectLimitBytes returns the body inspection limit in bytes.
@@ -333,16 +329,7 @@ func (c *Config) applyCommunityLimits() {
 // normalize trims whitespace and lowercases names that are
 // case-insensitive, so validation and later lookups see one form.
 func (c *Config) normalize() {
-	c.Listen = strings.TrimSpace(c.Listen)
-	c.PanelListen = strings.TrimSpace(c.PanelListen)
-	c.Level = core.ProtectionLevel(strings.ToLower(strings.TrimSpace(string(c.Level))))
-	c.Ruleset = RulesetPreset(strings.ToLower(strings.TrimSpace(string(c.Ruleset))))
-	if c.Ruleset == "" {
-		c.Ruleset = RulesetFiltered
-	}
-	if c.BodyInspectLimitKB == 0 {
-		c.BodyInspectLimitKB = DefaultBodyInspectLimitKB
-	}
+	schemaNormalizeFields(reflect.ValueOf(c).Elem(), configSchema, false)
 	// The trusted-proxy default lives here, not in callers: with
 	// trust_proxy on and no explicit hop count, exactly one proxy
 	// (the one directly in front) is trusted.
@@ -397,6 +384,9 @@ func (c *Config) Validate() error {
 			return err
 		}
 	}
+	if err := schemaValidateFields(reflect.ValueOf(c).Elem(), configSchema, ""); err != nil {
+		return err
+	}
 	if err := c.RuleUpdates.validate(c.StateDir); err != nil {
 		return err
 	}
@@ -424,7 +414,6 @@ func (c *Config) Validate() error {
 	if _, err := c.TrustedProxyPrefixes(); err != nil {
 		return err
 	}
-	c.TLSListen = strings.TrimSpace(c.TLSListen)
 	if err := c.TLSFiles.validate("tls_files", c.TLSListen); err != nil {
 		return err
 	}
@@ -468,24 +457,8 @@ func (c *Config) Validate() error {
 	if c.PanelToken == "" && c.StateDir == "-" {
 		return fmt.Errorf("config: panel_token is required when state_dir disables persistence")
 	}
-	switch c.Level {
-	case core.LevelLow, core.LevelMedium, core.LevelHigh, core.LevelUnderAttack:
-	default:
-		return fmt.Errorf("config: invalid level %q (want low, medium, high or under_attack)", c.Level)
-	}
-	if !c.Ruleset.Valid() {
-		return fmt.Errorf("config: invalid ruleset %q (want filtered or off; fine-grained rule tuning requires a commercial edition)", c.Ruleset)
-	}
-	if c.BodyInspectLimitKB < 0 || c.BodyInspectLimitKB > MaxBodyInspectLimitKB {
-		return fmt.Errorf("config: body_inspect_limit_kb %d out of range (want 1-%d, or 0 for the %d KiB default)",
-			c.BodyInspectLimitKB, MaxBodyInspectLimitKB, DefaultBodyInspectLimitKB)
-	}
 	if err := validateChallengeSecret(c.ChallengeSecret); err != nil {
 		return err
-	}
-	if c.TrustedProxyHops < 0 || c.TrustedProxyHops > MaxTrustedProxyHops {
-		return fmt.Errorf("config: trusted_proxy_hops %d out of range (want 0-%d; a hop count beyond the real proxy chain lets clients forge their apparent IP via X-Forwarded-For)",
-			c.TrustedProxyHops, MaxTrustedProxyHops)
 	}
 	if c.TrustedProxyHops > 0 && !c.TrustProxy {
 		return fmt.Errorf("config: trusted_proxy_hops is set (%d) but trust_proxy is false, so it would be silently ignored (set trust_proxy to true if YingShield sits behind %d trusted proxies, or remove trusted_proxy_hops)",

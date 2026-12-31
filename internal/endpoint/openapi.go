@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/mc-yzy15/YingShield/internal/classify"
 )
 
 // maxOpenAPIBytes caps an imported document; endpoint inventories
@@ -412,7 +414,7 @@ func (doc *oaDocument) requestBodyParams(rb *oaReqBody) ([]Param, []string) {
 	sort.Strings(ctypes)
 	preferred := ctypes[0]
 	for _, ct := range ctypes {
-		if isJSONMediaType(strings.ToLower(ct)) {
+		if classify.IsJSONMediaType(strings.ToLower(ct)) {
 			preferred = ct
 			break
 		}

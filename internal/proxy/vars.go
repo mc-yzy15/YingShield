@@ -1,10 +1,9 @@
 package proxy
 
-// nginx $variable expansion. One varContext is built per request
-// and mutated as dispatch progresses (rewritten URI, upstream
-// result, final status), so templates expanded late — add_header,
-// add_trailer, access log — see the final values, exactly like
-// nginx evaluates them at log/header time.
+// nginx $variable expansion. One requestOutcome is owned by
+// siteHandler.serve per request and mutated as dispatch progresses
+// (rewritten URI, upstream result, final status); varContext is the
+// read-only view over request, route and outcome used by expansion.
 
 import (
 	"net"
@@ -16,15 +15,15 @@ import (
 	"github.com/mc-yzy15/YingShield/internal/core"
 )
 
-type varContext struct {
-	req            *http.Request // sanitised inbound request
-	rc             *core.RequestContext
-	siteHost       string
+// requestOutcome is the mutable scratchpad and outcome report for
+// one request. siteHandler.serve owns it, passes it to the phases
+// that write it, and finalises status/bodyBytes after the response
+// pipeline finishes. A read-only consumer sees it through varContext.
+type requestOutcome struct {
 	uri            string // current (possibly rewritten) path
 	root           string
 	status         int
 	bodyBytes      int64
-	started        time.Time
 	upstreamAddr   string
 	upstreamStatus int
 	cacheStatus    string // HIT, MISS, BYPASS, EXPIRED, STALE, UPDATING, REVALIDATED, -
@@ -35,8 +34,21 @@ type varContext struct {
 	origMethod     string
 	headConvert    bool
 	cacheRefresh   bool
-	cache          *responseCache
 	internalDepth  int
+}
+
+// varContext is the read-only $variable view over one request, its
+// route and the outcome owned by serve. It has no setters: phases
+// that change routing or the response report write to the
+// requestOutcome directly. Templates expanded late — add_header,
+// add_trailer, access log — see the final values, exactly like
+// nginx evaluates them at log/header time.
+type varContext struct {
+	req      *http.Request // sanitised inbound request
+	rc       *core.RequestContext
+	siteHost string
+	started  time.Time
+	out      *requestOutcome
 }
 
 func (v *varContext) scheme() string {
@@ -76,7 +88,7 @@ func (v *varContext) get(name string) string {
 		}
 		return ""
 	case "remote_user":
-		return v.remoteUser
+		return v.out.remoteUser
 	case "proxy_add_x_forwarded_for":
 		// nginx semantics: the client's X-Forwarded-For as sent,
 		// with the observed client address appended. rc.Headers
@@ -94,10 +106,10 @@ func (v *varContext) get(name string) string {
 	case "request_uri":
 		return requestURIOf(r)
 	case "uri":
-		return v.uri
+		return v.out.uri
 	case "request_method":
-		if v.origMethod != "" {
-			return v.origMethod
+		if v.out.origMethod != "" {
+			return v.out.origMethod
 		}
 		return r.Method
 	case "request":
@@ -114,36 +126,36 @@ func (v *varContext) get(name string) string {
 		}
 		return strconv.FormatInt(r.ContentLength, 10)
 	case "document_root":
-		return v.root
+		return v.out.root
 	case "request_filename":
-		if v.root == "" {
+		if v.out.root == "" {
 			return ""
 		}
-		return strings.TrimSuffix(v.root, "/") + v.uri
+		return strings.TrimSuffix(v.out.root, "/") + v.out.uri
 	case "upstream_addr":
-		return v.upstreamAddr
+		return v.out.upstreamAddr
 	case "upstream_status":
-		if v.upstreamStatus == 0 {
+		if v.out.upstreamStatus == 0 {
 			return ""
 		}
-		return strconv.Itoa(v.upstreamStatus)
+		return strconv.Itoa(v.out.upstreamStatus)
 	case "upstream_cache_status":
-		if v.cacheStatus == "" {
+		if v.out.cacheStatus == "" {
 			return "-"
 		}
-		return v.cacheStatus
+		return v.out.cacheStatus
 	case "upstream_response_time":
-		if v.upstreamTime == 0 {
+		if v.out.upstreamTime == 0 {
 			return ""
 		}
-		return strconv.FormatFloat(v.upstreamTime.Seconds(), 'f', 3, 64)
+		return strconv.FormatFloat(v.out.upstreamTime.Seconds(), 'f', 3, 64)
 	case "status":
-		if v.status == 0 {
+		if v.out.status == 0 {
 			return ""
 		}
-		return strconv.Itoa(v.status)
+		return strconv.Itoa(v.out.status)
 	case "body_bytes_sent", "bytes_sent":
-		return strconv.FormatInt(v.bodyBytes, 10)
+		return strconv.FormatInt(v.out.bodyBytes, 10)
 	case "request_time":
 		return strconv.FormatFloat(time.Since(v.started).Seconds(), 'f', 3, 64)
 	case "msec":
@@ -163,10 +175,10 @@ func (v *varContext) get(name string) string {
 		}
 		return ""
 	case "gzip_ratio":
-		if v.gzipRatio == "" {
+		if v.out.gzipRatio == "" {
 			return "-"
 		}
-		return v.gzipRatio
+		return v.out.gzipRatio
 	case "connection":
 		return ""
 	case "request_id":

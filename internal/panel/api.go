@@ -4,12 +4,13 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+
+	"github.com/mc-yzy15/YingShield/internal/config"
 )
 
 // JSON API handlers beyond stats/events: coarse configuration read
@@ -54,8 +55,8 @@ func (h *handler) apiCertificates(w http.ResponseWriter, r *http.Request) {
 // manager's allowlist re-checks this independently). Issuance runs
 // asynchronously; progress and failures show in the snapshot.
 func (h *handler) apiCertificateObtain(w http.ResponseWriter, r *http.Request) {
-	manager, ok := h.deps.Certificates.(CertificateManager)
-	if !ok || manager == nil {
+	obtainer, ok := h.deps.Inventory.(CertificateObtainer)
+	if !ok || obtainer == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 			"error": "certificate issuance is not wired (enable acme in the config file)",
 		})
@@ -104,7 +105,7 @@ func (h *handler) apiCertificateObtain(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if err := manager.ObtainCertificate(host); err != nil {
+	if err := obtainer.ObtainCertificate(host); err != nil {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": cleanRedacted(err.Error(), 512)})
 		return
 	}
@@ -168,7 +169,7 @@ func (h *handler) apiConfigApply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unexpected data after configuration patch"})
 		return
 	}
-	if err := validatePatch(&patch); err != nil {
+	if err := config.ValidatePatch(&patch); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -180,7 +181,12 @@ func (h *handler) apiConfigReload(w http.ResponseWriter, r *http.Request) {
 	if !h.allowConfigWrite(w, r) {
 		return
 	}
-	result, err := h.deps.ReloadConfig()
+	reloader, ok := h.deps.Config.(ConfigReloader)
+	if !ok {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "live reload is not available"})
+		return
+	}
+	result, err := reloader.ReloadConfig()
 	writeConfigResult(w, result, err)
 }
 
@@ -219,76 +225,6 @@ func (h *handler) csrfOK(r *http.Request) bool {
 	want := sha256.Sum256([]byte(h.csrfToken))
 	got := sha256.Sum256([]byte(presented))
 	return subtle.ConstantTimeCompare(want[:], got[:]) == 1
-}
-
-// validatePatch allowlists the coarse Community Edition presets.
-// Fine-grained values are not merely hidden in the UI; they cannot
-// be expressed in a patch at all.
-func validatePatch(p *ConfigPatch) error {
-	oneOf := func(name string, v *string, allowed ...string) error {
-		if v == nil {
-			return nil
-		}
-		*v = strings.ToLower(strings.TrimSpace(*v))
-		for _, a := range allowed {
-			if *v == a {
-				return nil
-			}
-		}
-		return fmt.Errorf("invalid %s %q (want one of %s)", name, *v, strings.Join(allowed, ", "))
-	}
-	if err := oneOf("level", p.Level, "low", "medium", "high", "under_attack"); err != nil {
-		return err
-	}
-	if err := oneOf("ruleset", p.Ruleset, "filtered", "off"); err != nil {
-		return err
-	}
-	if err := oneOf("ai_mode", p.AIMode, "off", "local", "cloud"); err != nil {
-		return err
-	}
-	if err := oneOf("ai_model_tier", p.AIModelTier, "classifier", "small-llm"); err != nil {
-		return err
-	}
-	if err := oneOf("unknown_api_policy", p.UnknownAPIPolicy, "challenge", "score", "block"); err != nil {
-		return err
-	}
-	if p.Zone != nil {
-		*p.Zone = strings.ToLower(strings.TrimSpace(*p.Zone))
-		if strings.Contains(*p.Zone, "*") {
-			return fmt.Errorf("wildcard zone requires a commercial edition")
-		}
-		if len(*p.Zone) > 255 {
-			return fmt.Errorf("zone name too long")
-		}
-	}
-	if p.Sites != nil {
-		if len(*p.Sites) > MaxSites {
-			// Over-limit creation is rejected as a whole patch;
-			// the existing sites keep working untouched.
-			return fmt.Errorf("community edition allows at most %d hostnames; the new site was not added and existing sites are unchanged (more hostnames require a commercial edition)", MaxSites)
-		}
-		for i, s := range *p.Sites {
-			host := strings.ToLower(strings.TrimSpace(s.Host))
-			upstream := strings.TrimSpace(s.Upstream)
-			if strings.Contains(host, "*") {
-				return fmt.Errorf("wildcard site %q requires a commercial edition", host)
-			}
-			if host == "" || len(host) > 255 {
-				return fmt.Errorf("site %d: invalid host", i+1)
-			}
-			if upstream == "" || len(upstream) > 512 {
-				return fmt.Errorf("site %d: invalid upstream", i+1)
-			}
-			(*p.Sites)[i] = SiteView{Host: host, Upstream: upstream}
-		}
-	}
-	if p.BodyInspectLimitKB != nil && (*p.BodyInspectLimitKB < 1 || *p.BodyInspectLimitKB > 1024) {
-		return fmt.Errorf("body_inspect_limit_kb out of range (want 1-1024)")
-	}
-	if p.TrustedProxyHops != nil && (*p.TrustedProxyHops < 0 || *p.TrustedProxyHops > 10) {
-		return fmt.Errorf("trusted_proxy_hops out of range (want 0-10)")
-	}
-	return nil
 }
 
 // filterEvents applies the log-search filters over the fetched

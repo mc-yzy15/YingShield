@@ -27,14 +27,11 @@ import (
 
 	"github.com/mc-yzy15/YingShield/internal/aidefense"
 	"github.com/mc-yzy15/YingShield/internal/certmgr"
-	"github.com/mc-yzy15/YingShield/internal/challenge"
 	"github.com/mc-yzy15/YingShield/internal/config"
 	"github.com/mc-yzy15/YingShield/internal/core"
 	"github.com/mc-yzy15/YingShield/internal/crsdata"
 	"github.com/mc-yzy15/YingShield/internal/events"
-	"github.com/mc-yzy15/YingShield/internal/nginxmig"
 	"github.com/mc-yzy15/YingShield/internal/panel"
-	"github.com/mc-yzy15/YingShield/internal/pipeline"
 	"github.com/mc-yzy15/YingShield/internal/proxy"
 	"github.com/mc-yzy15/YingShield/internal/rules"
 	"github.com/mc-yzy15/YingShield/internal/statefile"
@@ -97,13 +94,13 @@ func (a panelAdapter) Events(limit int) []panel.Event {
 }
 
 // aiStatusAdapter bridges the AI-defense module plus its config
-// preset to panel.AIStatusProvider. It is always wired, even when
-// AI defense is off (module nil), so the panel reports an explicit
+// preset into the panel's runtime snapshot. It is always wired,
+// even when AI inspection is off, so the panel reports an explicit
 // "off" instead of "not wired". Safe for concurrent use: cfg is an
 // immutable copy and the module's stats/registry reads are locked.
 type aiStatusAdapter struct {
 	cfg    config.AIDefenseConfig
-	module *aidefense.Module // nil when AI defense is disabled/off
+	module *aidefense.Module // nil only when module construction failed
 }
 
 func (a aiStatusAdapter) AIStatus() panel.AIStatus {
@@ -118,7 +115,7 @@ func (a aiStatusAdapter) AIStatus() panel.AIStatus {
 		UnknownAPIPolicy: string(a.cfg.UnknownAPIPolicy),
 		ResourceSummary:  a.cfg.ResourceSummary(),
 	}
-	if a.module == nil {
+	if a.module == nil || !a.cfg.Active() {
 		return status // off: no provider, model or counters to report
 	}
 	stats := a.module.AIStats()
@@ -235,188 +232,6 @@ func assembleModules(ownRules, detector, limiter, crs, ai core.Module) []core.Mo
 func buildHandlers(cfg *config.Config, secret []byte, configPath string) (proxyHandler, panelHandler http.Handler, certs *certmgr.Manager, err error) {
 	proxyHandler, panelHandler, certs, _, err = newLiveHandlers(cfg, secret, configPath, newRuntimeState(cfg, secret, ""), nil)
 	return
-}
-
-func buildGeneration(cfg *config.Config, secret []byte, state *runtimeState, configDeps panel.ConfigStore, certs *certmgr.Manager, certificates panel.CertificateProvider, generation *handlerGeneration) (http.Handler, http.Handler, *certmgr.Manager, error) {
-	preset := presetFor(cfg.Level)
-	store, challenger := state.events, state.challenge
-
-	// Shared module instances: verified and unverified traffic draw
-	// from the same rate-limit buckets, so solving a challenge does
-	// not double a client's quota.
-	ownRules, crsModule, err := loadRuleModules(cfg, func() (core.Module, int, error) {
-		engine, err := crsdata.Engine(10)
-		if err != nil {
-			return nil, 0, err
-		}
-		return engine, engine.Rules(), nil
-	})
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	crsModule, ruleStatus, signedBaseline := runtimeRules(cfg, state.dir, crsModule)
-	generation.ruleUpdates = ruleStatus
-	limiter := state.limiter(cfg.Level)
-	ai, err := state.aiModule(cfg.AIDefense)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	var aiModule core.Module
-	if ai != nil {
-		aiModule = ai
-		slog.Info("AI defense enabled", "provider", ai.ProviderName(),
-			"resources", cfg.AIDefense.ResourceSummary())
-	}
-	modules := assembleModules(ownRules, state.detector, limiter, crsModule, aiModule)
-	pipe := pipeline.New(modules...).WithOptions(pipeline.WithScoreThreshold(preset.scoreThreshold))
-	exceptions := ruleExceptionsByID(cfg.RuleExceptions)
-
-	inspect := func(ctx context.Context, rc *core.RequestContext) core.Decision {
-		applyRuleExceptions(rc, exceptions)
-		policy := pipeline.PolicyStandard
-		if cookie := cookieFromHeaders(rc.Headers); cookie != nil &&
-			(!cfg.ChallengeBrowserSignals || !challenge.IsProofCookie(cookie)) &&
-			challenge.CheckCookie(secret, rc.Host, cookie) {
-			rc.Verified = true
-			policy = pipeline.PolicyVerified
-		}
-		decision := pipe.InspectWithPolicy(ctx, rc, policy)
-		state.observability.record(rc, decision)
-		return decision
-	}
-
-	proxyOpts := []proxy.Option{
-		proxy.WithChallengeHandler(challenger.HandlerForPolicy(preset.difficulty, cfg.ChallengeBrowserSignals)),
-		proxy.WithChallengeVerificationLimit(limiter.Inspect),
-		proxy.WithMaxBodyInspectBytes(int64(cfg.BodyInspectLimitBytes())),
-	}
-	if ai != nil {
-		// Post-response feedback: pentest chain scoring plus
-		// status-aware endpoint learning (ObserveWithStatus).
-		// Only wired when AI defense is on; when it is off there
-		// is no tracker and the proxy leaves the ResponseWriter
-		// unwrapped. PostResponse is nil-safe regardless.
-		proxyOpts = append(proxyOpts, proxy.WithPostResponse(ai.PostResponse))
-	}
-	if cfg.TrustProxy {
-		hops := cfg.TrustedProxyHops
-		if hops <= 0 {
-			hops = 1
-		}
-		proxyOpts = append(proxyOpts, proxy.WithTrustedProxyHops(hops))
-		if prefixes, err := cfg.TrustedProxyPrefixes(); err == nil && len(prefixes) > 0 {
-			proxyOpts = append(proxyOpts, proxy.WithTrustedProxyCIDRs(prefixes))
-		} else if err != nil {
-			return nil, nil, nil, err
-		} else {
-			slog.Warn("trust_proxy is on without trusted_proxy_cidrs: any peer that can reach the listen port can assert X-Forwarded-For; set trusted_proxy_cidrs to your proxy/CDN ranges")
-		}
-	}
-	if cfg.StrictBodyInspection {
-		proxyOpts = append(proxyOpts, proxy.WithStrictBodyInspection(true))
-	}
-	proxyOpts = append(proxyOpts, proxy.WithUpstreamDialGuard(ownListenerDialGuard(cfg)))
-	generation.health = proxy.NewHandler(cfg.Zones, inspect, proxyOpts...)
-	proxyHandler := cfg.TLS.Policy().Middleware(generation.health)
-	for _, warning := range cfg.TLS.Warnings() {
-		slog.Warn("tls policy weakened by configuration", "detail", warning)
-	}
-
-	// ACME certificate automation, when enabled: the manager's
-	// HTTP-01 handler sits in front of the proxy pipeline (only a
-	// live challenge token path is intercepted), its inventory
-	// feeds the panel certificate module, and run() drives its
-	// renewal loop. A construction failure (cache dir, EAB key)
-	// fails startup closed rather than silently serving without
-	// the certificates the operator configured.
-	if cfg.ACME.Enabled {
-		if certs == nil {
-			certs, err = certmgr.New(cfg.ACME, protectedHosts(cfg))
-			if err != nil {
-				return nil, nil, nil, err
-			}
-			slog.Info("ACME enabled", "ca", cfg.ACME.CA, "challenge", cfg.ACME.Challenge,
-				"hosts", certs.Hosts(), "cache_dir", cfg.ACME.CacheDir)
-			if cfg.TLSListen == "" {
-				slog.Warn("ACME issues certificates, but tls_listen is not configured")
-			}
-		}
-		proxyHandler = certs.HTTPHandler(proxyHandler)
-		certificates = certAdapter{manager: certs}
-	}
-
-	geoProvider, err := buildGeo(cfg, store)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	zone := ""
-	if len(cfg.Zones) > 0 {
-		zone = cfg.Zones[0].Zone
-	}
-	adapter := panelAdapter{store: store}
-	ownCount, crsCount, crsVersion := ruleCounts(ownRules, crsModule)
-	if signedBaseline != nil {
-		crsCount, crsVersion = signedBaseline.RuleCount, signedBaseline.CRSVersion
-	}
-	ruleset := string(cfg.Ruleset)
-	if ruleset == "" {
-		ruleset = string(config.RulesetFiltered)
-	}
-	var reload func() (panel.ConfigApplyResult, error)
-	if store, ok := configDeps.(*configStore); ok {
-		reload = store.ReloadConfig
-	}
-	panelHandler := panel.New(panel.Deps{
-		Stats: adapter, Events: adapter, Metrics: state.observability,
-		// Always wired (module may be nil when AI is off) so the
-		// panel shows off/running/degraded, never "not wired".
-		AI:            aiStatusAdapter{cfg: cfg.AIDefense, module: ai},
-		Endpoints:     endpointAdapter{registry: state.registry},
-		ImportOpenAPI: state.registry.ImportOpenAPI,
-		Models:        newPanelModels(cfg.AIDefense),
-		System: systemAdapter{
-			version:        version,
-			startedAt:      state.startedAt,
-			listen:         cfg.Listen,
-			panelListen:    cfg.PanelListen,
-			ruleset:        ruleset,
-			preset:         preset,
-			ownRules:       ownCount,
-			crsRules:       crsCount,
-			crsVersion:     crsVersion,
-			store:          store,
-			health:         generation.health.UpstreamHealth,
-			browserSignals: cfg.ChallengeBrowserSignals,
-			ruleUpdates:    ruleStatus,
-		},
-		Config:       configDeps,
-		ReloadConfig: reload,
-		MigrationPreview: func(path string) (any, error) {
-			return nginxmig.ParseFileWithOptions(path, nginxmig.ParseOptions{ConfineToRoot: true, AllowSelfSigned: cfg.TLS.AllowSelfSigned})
-		},
-		Certificates: certificates,
-		// Geo is offline by default (operator-supplied DB-IP
-		// Lite CSV); nil when off or no database is configured,
-		// and the panel says so. Online providers exist only as
-		// explicit operator opt-ins (see geo_wiring.go).
-		Geo: geoProvider,
-		// Series stays nil on purpose: no persistent time-series
-		// store is wired, so the panel derives labelled hourly
-		// buckets from the recent-events sample.
-		Zone:  zone,
-		Level: cfg.Level, Version: version, AuthToken: state.panelToken,
-	})
-	return proxyHandler, panelHandler, certs, nil
-}
-
-func cookieFromHeaders(h http.Header) *http.Cookie {
-	req := &http.Request{Header: h}
-	cookie, err := req.Cookie(challenge.CookieName)
-	if err != nil {
-		return nil
-	}
-	return cookie
 }
 
 // newServers builds the proxy and panel servers with slowloris
@@ -646,7 +461,7 @@ func run(args []string, stdout io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("panel_tls: %w", err)
 	}
-	var fileCerts panel.CertificateProvider
+	var fileCerts certificateSource
 	if leaf != nil {
 		fileCerts = fileCertificate{leaf: leaf}
 	}

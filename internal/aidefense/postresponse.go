@@ -1,7 +1,6 @@
 package aidefense
 
 import (
-	"fmt"
 	"math"
 	"net"
 	"strings"
@@ -46,20 +45,17 @@ import (
 //   - main passes the module method directly — the signature is
 //     deliberately primitive so no adapter is needed:
 //
-//         if ai := aidefense.New(cfg.AIDefense); ai != nil {
-//             proxyOpts = append(proxyOpts, proxy.WithPostResponse(ai.PostResponse))
-//         }
+//         proxyOpts = append(proxyOpts, proxy.WithPostResponse(ai.PostResponse))
 //
-//     When AI defense is disabled there is no tracker and no
-//     hook; chain scoring is part of the AI-defense layer.
+//     The module is always constructed, even when AI inspection is
+//     off, so endpoint learning and the pentest tracker stay wired;
+//     only the model stage itself is absent.
 //
-// The hook is wired in cmd whenever the module exists, so
-// endpoint learning lives here as registry.ObserveWithStatus
-// (status-aware: 404/403/405/410 probes never count as learning
-// samples) and Inspect no longer learns status-blind. A module
-// used without the hook therefore does not learn endpoints —
-// wiring PostResponse is part of constructing the data plane,
-// not an optional extra.
+// Endpoint learning lives in Inventory.Observe (status-aware:
+// 404/403/405/410 probes never count as learning samples) and
+// Inspect never learns status-blind. A module used without the
+// hook therefore does not learn endpoints — wiring PostResponse is
+// part of constructing the data plane, not an optional extra.
 
 // PostResponseHook receives one completed request with the final
 // status and response body size written to the client.
@@ -198,38 +194,16 @@ func (s *pentestState) evictSampledLocked(now time.Time) {
 // not make a subsequent probing chain benign, and the verified
 // pipeline path does not run this module's Inspect anyway.
 func (m *Module) PostResponse(rc *core.RequestContext, status int, responseBytes int64) {
-	if m == nil || rc == nil || m.tracker == nil {
+	if m == nil || rc == nil {
 		return
 	}
-	delta, reasons := m.tracker.Observe(rc, detect.PentestSignals{
-		Status:        status,
-		ResponseBytes: responseBytes,
-		Endpoint:      m.endpointKnowledge(rc),
-	})
-	if delta > 0 {
-		m.pentest.add(clientKey(rc.ClientIP), delta, reasons, m.now())
-	}
-	// Endpoint learning, status-aware. After the tracker so this
-	// request's own promotion cannot retroactively make it
-	// "known inventory" for its own chain evidence. ObserveWithStatus
-	// itself refuses 404/403/405/410 and disguise shapes, so
-	// probing cannot teach the registry its target list; verified
-	// clients' successful API calls still count, which is real
-	// traffic worth learning from.
-	//
-	// WAF-generated responses must never teach the registry: a
-	// challenge page is served with status 200, so without this
-	// guard three clients being challenged on the same invented
-	// API path would mint a "known endpoint" out of the WAF's
-	// own responses (and probation warming likewise). Any
-	// enforcing decision in the pipeline — block, challenge or
-	// rate-limit, from any module — means the upstream success
-	// this status claims never happened, so learning is skipped.
-	// The tracker above still observes the request: enforced
-	// responses are chain evidence, just not learning samples.
-	if m.cfg.EndpointDiscovery && m.registry != nil && !wafEnforced(rc) {
-		m.registry.ObserveWithStatus(rc, status)
-	}
+	// Chain evidence runs before endpoint learning so this request's
+	// own promotion cannot retroactively make it "known inventory"
+	// for its own evidence.
+	m.ai.observe(rc, status, responseBytes, m.inventory.EndpointKnowledge(rc), m.now())
+	// Endpoint learning, status-aware. Inventory.Observe skips WAF
+	// responses and endpoint_discovery:false.
+	m.inventory.Observe(rc, status)
 }
 
 // wafEnforced reports whether any pipeline module enforced
@@ -246,52 +220,13 @@ func wafEnforced(rc *core.RequestContext) bool {
 	return false
 }
 
-// endpointKnowledge classifies rc's route against the inventory.
-// An empty inventory yields Unknown (the off-inventory signal
-// disables itself) rather than declaring every route guessed;
-// a non-empty inventory that lacks the route is positive
-// evidence. Unpromoted shadow candidates do not match — warming
-// (probation) candidates included — so a prober's repeated
-// guesses stay off-inventory for chain scoring even once they
-// earn the challenge downgrade in Inspect.
-func (m *Module) endpointKnowledge(rc *core.RequestContext) detect.EndpointKnowledge {
-	if m.registry.Match(strings.ToUpper(rc.Method), rc.Path) != nil {
-		return detect.EndpointKnown
-	}
-	if m.registry.Stats().Endpoints > 0 {
-		return detect.EndpointNotInInventory
-	}
-	return detect.EndpointInventoryUnknown
-}
-
 // PentestScore returns the client's current accumulated chain
 // score (0 when none), for the panel and tests.
 func (m *Module) PentestScore(clientIP string) int {
-	if m == nil || m.pentest == nil {
+	if m == nil {
 		return 0
 	}
-	score, _ := m.pentest.score(clientKey(clientIP), m.now())
-	return score
-}
-
-// pentestContribution is what Inspect adds for this client: the
-// standing chain score plus a reason naming the chain evidence.
-// Added after the AI-inspection trigger so a chain-flagged client
-// cannot force a (possibly billed, cloud-mode) model call on
-// every request merely by having probed earlier.
-func (m *Module) pentestContribution(rc *core.RequestContext) (int, string) {
-	if m == nil || m.pentest == nil || rc == nil {
-		return 0, ""
-	}
-	score, reasons := m.pentest.score(clientKey(rc.ClientIP), m.now())
-	if score <= 0 {
-		return 0, ""
-	}
-	reason := fmt.Sprintf("[pentest-chain] accumulated post-response chain score %d", score)
-	if len(reasons) > 0 {
-		reason += ": " + strings.Join(reasons, "; ")
-	}
-	return score, reason
+	return m.ai.score(clientIP, m.now())
 }
 
 // clientKey canonicalises the accumulator key the same way the

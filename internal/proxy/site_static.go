@@ -55,7 +55,7 @@ func staticPath(uriPath string) string {
 	return clean
 }
 
-func (h *siteHandler) checkStaticAccess(w http.ResponseWriter, r *http.Request, vars *varContext, eff *compiledOptions, uriPath string) bool {
+func (h *siteHandler) checkStaticAccess(w http.ResponseWriter, r *http.Request, vars *varContext, out *requestOutcome, eff *compiledOptions, uriPath string) bool {
 	target := h.eff
 	if loc := h.matchLocation(staticPath(uriPath)); loc != nil {
 		target = loc.eff
@@ -63,7 +63,7 @@ func (h *siteHandler) checkStaticAccess(w http.ResponseWriter, r *http.Request, 
 	if target == eff {
 		return true
 	}
-	return h.checkAccess(w, r, vars, target)
+	return h.checkAccess(w, r, vars, out, target)
 }
 
 func rootStat(root, uriPath string) (os.FileInfo, error) {
@@ -78,13 +78,13 @@ func rootStat(root, uriPath string) (os.FileInfo, error) {
 // serveStatic serves uriPath from eff root: files directly,
 // directories via index/autoindex, with a trailing-slash redirect
 // for directories (absolute_redirect honoured).
-func (h *siteHandler) serveStatic(w http.ResponseWriter, r *http.Request, vars *varContext, eff *compiledOptions, uriPath string) {
+func (h *siteHandler) serveStatic(w http.ResponseWriter, r *http.Request, vars *varContext, out *requestOutcome, eff *compiledOptions, uriPath string) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		reject(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !h.checkStaticAccess(w, r, vars, eff, uriPath) {
+	if !h.checkStaticAccess(w, r, vars, out, eff, uriPath) {
 		return
 	}
 	f, st, err := openRootFile(eff.opts.Root, uriPath)
@@ -99,22 +99,22 @@ func (h *siteHandler) serveStatic(w http.ResponseWriter, r *http.Request, vars *
 			if r.URL.RawQuery != "" {
 				target += "?" + r.URL.RawQuery
 			}
-			h.writeRedirect(w, r, vars, eff, http.StatusMovedPermanently,
+			h.writeRedirect(w, r, vars, out, eff, http.StatusMovedPermanently,
 				h.absoluteRedirect(r, vars, eff, target))
 			return
 		}
-		h.serveDirectory(w, r, vars, eff, uriPath)
+		h.serveDirectory(w, r, vars, out, eff, uriPath)
 		return
 	}
-	if strings.HasSuffix(uriPath, "/") && !h.checkStaticAccess(w, r, vars, eff, strings.TrimRight(uriPath, "/")) {
+	if strings.HasSuffix(uriPath, "/") && !h.checkStaticAccess(w, r, vars, out, eff, strings.TrimRight(uriPath, "/")) {
 		return
 	}
-	h.serveFile(w, r, vars, eff, f, st, uriPath)
+	h.serveFile(w, r, vars, out, eff, f, st, uriPath)
 }
 
 // serveDirectory tries index files in order, then autoindex,
 // then 403 (nginx never lists by default).
-func (h *siteHandler) serveDirectory(w http.ResponseWriter, r *http.Request, vars *varContext, eff *compiledOptions, uriPath string) {
+func (h *siteHandler) serveDirectory(w http.ResponseWriter, r *http.Request, vars *varContext, out *requestOutcome, eff *compiledOptions, uriPath string) {
 	index := eff.opts.Index
 	if index == "" {
 		index = "index.html"
@@ -122,10 +122,10 @@ func (h *siteHandler) serveDirectory(w http.ResponseWriter, r *http.Request, var
 	for _, idx := range strings.Fields(index) {
 		if strings.HasPrefix(idx, "/") {
 			// Absolute index URI: internal redirect.
-			vars.uri = idx
+			out.uri = idx
 			r.URL.Path = idx
-			pageEff, _ := h.selectLocation(vars)
-			h.dispatch(w, r, vars.rc, vars, pageEff, true)
+			pageEff, _ := h.selectLocation(out)
+			h.dispatch(w, r, vars.rc, vars, out, pageEff, true)
 			return
 		}
 		candidate := path.Join(uriPath, idx)
@@ -138,8 +138,8 @@ func (h *siteHandler) serveDirectory(w http.ResponseWriter, r *http.Request, var
 			continue
 		}
 		defer f.Close()
-		if h.checkStaticAccess(w, r, vars, eff, candidate) {
-			h.serveFile(w, r, vars, eff, f, st, candidate)
+		if h.checkStaticAccess(w, r, vars, out, eff, candidate) {
+			h.serveFile(w, r, vars, out, eff, f, st, candidate)
 		}
 		return
 	}
@@ -152,13 +152,13 @@ func (h *siteHandler) serveDirectory(w http.ResponseWriter, r *http.Request, var
 
 // serveFile writes one regular file with etag/conditional and
 // range support (http.ServeContent) and the configured mime types.
-func (h *siteHandler) serveFile(w http.ResponseWriter, r *http.Request, vars *varContext, eff *compiledOptions, f *os.File, st os.FileInfo, uriPath string) {
+func (h *siteHandler) serveFile(w http.ResponseWriter, r *http.Request, vars *varContext, out *requestOutcome, eff *compiledOptions, f *os.File, st os.FileInfo, uriPath string) {
 	if boolVal(eff.opts.ETag, true) {
 		etag := fmt.Sprintf("\"%x-%x\"", st.ModTime().Unix(), st.Size())
 		w.Header().Set("ETag", etag)
 		if match := r.Header.Get("If-None-Match"); match != "" &&
 			(match == "*" || strings.Contains(match, etag)) {
-			vars.status = http.StatusNotModified
+			out.status = http.StatusNotModified
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
@@ -189,14 +189,14 @@ func contentTypeFor(eff *compiledOptions, uriPath string) string {
 // serveTryFiles implements try_files: each entry is tested in
 // order; the last is the fallback (=code, a URI served from root,
 // or @upstream).
-func (h *siteHandler) serveTryFiles(w http.ResponseWriter, r *http.Request, rc *core.RequestContext, vars *varContext, eff *compiledOptions) {
+func (h *siteHandler) serveTryFiles(w http.ResponseWriter, r *http.Request, rc *core.RequestContext, vars *varContext, out *requestOutcome, eff *compiledOptions) {
 	entries := eff.opts.TryFiles
 	for i, entry := range entries {
 		last := i == len(entries)-1
 		switch {
 		case entry == "@upstream":
 			if eff.pool != nil {
-				h.serveProxy(w, r, rc, vars, eff)
+				h.serveProxy(w, r, rc, vars, out, eff, h.cache)
 			} else {
 				reject(w, "not found", http.StatusNotFound)
 			}
@@ -206,30 +206,30 @@ func (h *siteHandler) serveTryFiles(w http.ResponseWriter, r *http.Request, rc *
 			if err != nil {
 				code = http.StatusNotFound
 			}
-			vars.status = code
+			out.status = code
 			reject(w, strings.ToLower(http.StatusText(code)), code)
 			return
 		case strings.HasPrefix(entry, "$uri"):
-			candidate := vars.uri + strings.TrimPrefix(entry, "$uri")
+			candidate := out.uri + strings.TrimPrefix(entry, "$uri")
 			if strings.HasSuffix(entry, "/") {
 				// $uri/ : directory test, then index/autoindex.
 				if st, err := rootStat(eff.opts.Root, candidate); err == nil && st.IsDir() {
-					if !strings.HasSuffix(vars.uri, "/") {
-						target := vars.uri + "/"
+					if !strings.HasSuffix(out.uri, "/") {
+						target := out.uri + "/"
 						if r.URL.RawQuery != "" {
 							target += "?" + r.URL.RawQuery
 						}
-						h.writeRedirect(w, r, vars, eff, http.StatusMovedPermanently,
+						h.writeRedirect(w, r, vars, out, eff, http.StatusMovedPermanently,
 							h.absoluteRedirect(r, vars, eff, target))
 						return
 					}
-					h.serveStatic(w, r, vars, eff, ensureTrailingSlash(candidate))
+					h.serveStatic(w, r, vars, out, eff, ensureTrailingSlash(candidate))
 					return
 				}
 				continue
 			}
 			if st, err := rootStat(eff.opts.Root, candidate); err == nil && !st.IsDir() {
-				h.serveStatic(w, r, vars, eff, candidate)
+				h.serveStatic(w, r, vars, out, eff, candidate)
 				return
 			}
 			if last {
@@ -239,7 +239,7 @@ func (h *siteHandler) serveTryFiles(w http.ResponseWriter, r *http.Request, rc *
 		case strings.HasPrefix(entry, "/"):
 			if !last {
 				if st, err := rootStat(eff.opts.Root, entry); err == nil && !st.IsDir() {
-					h.serveStatic(w, r, vars, eff, entry)
+					h.serveStatic(w, r, vars, out, eff, entry)
 					return
 				}
 				continue
@@ -249,17 +249,17 @@ func (h *siteHandler) serveTryFiles(w http.ResponseWriter, r *http.Request, rc *
 			// through location matching (SPA fallback to a
 			// proxied location works this way).
 			if st, err := rootStat(eff.opts.Root, entry); err == nil && !st.IsDir() {
-				h.serveStatic(w, r, vars, eff, entry)
+				h.serveStatic(w, r, vars, out, eff, entry)
 				return
 			}
-			vars.uri = entry
+			out.uri = entry
 			r.URL.Path = entry
-			pageEff, _ := h.selectLocation(vars)
+			pageEff, _ := h.selectLocation(out)
 			if pageEff == eff {
 				reject(w, "not found", http.StatusNotFound)
 				return
 			}
-			h.dispatch(w, r, rc, vars, pageEff, true)
+			h.dispatch(w, r, rc, vars, out, pageEff, true)
 			return
 		}
 	}

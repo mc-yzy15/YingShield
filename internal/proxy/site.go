@@ -706,10 +706,10 @@ func (h *siteHandler) matchLocation(uri string) *compiledLocation {
 // already sanitised (spoofable headers stripped, forwarding
 // headers written) by Handler.ServeHTTP.
 func (h *siteHandler) serve(w http.ResponseWriter, r *http.Request, rc *core.RequestContext) {
+	out := &requestOutcome{uri: rc.Path, cacheStatus: "-"}
 	vars := &varContext{
 		req: r, rc: rc, siteHost: h.site.Host,
-		uri: rc.Path, started: rc.StartedAt, cacheStatus: "-",
-		cache: h.cache,
+		started: rc.StartedAt, out: out,
 	}
 	if !h.valid {
 		reject(w, "bad gateway", http.StatusBadGateway)
@@ -717,18 +717,18 @@ func (h *siteHandler) serve(w http.ResponseWriter, r *http.Request, rc *core.Req
 	}
 	// merge_slashes (default on): collapse repeated slashes for
 	// location matching and upstream/static resolution.
-	vars.uri = h.routingPath(vars.uri)
+	out.uri = h.routingPath(out.uri)
 	// Server-level rewrites run before location selection.
-	if outcome := h.applyRewrites(w, r, vars, h.eff); outcome != rewriteContinue {
+	if outcome := h.applyRewrites(w, r, vars, out, h.eff); outcome != rewriteContinue {
 		h.finishEarly(w, r, rc, vars, h.eff)
 		return
 	}
-	eff, loc := h.selectLocation(vars)
-	locationURI := vars.uri
+	eff, loc := h.selectLocation(out)
+	locationURI := out.uri
 	// Location rewrites; "last" re-selects the location, bounded
 	// like nginx's internal redirect limit.
 	for redirects := 0; loc != nil; redirects++ {
-		outcome := h.applyRewrites(w, r, vars, eff)
+		outcome := h.applyRewrites(w, r, vars, out, eff)
 		if outcome == rewriteResponded {
 			h.finishEarly(w, r, rc, vars, eff)
 			return
@@ -739,74 +739,39 @@ func (h *siteHandler) serve(w http.ResponseWriter, r *http.Request, rc *core.Req
 				h.finishEarly(w, r, rc, vars, eff)
 				return
 			}
-			eff, loc = h.selectLocation(vars)
-			locationURI = vars.uri
+			eff, loc = h.selectLocation(out)
+			locationURI = out.uri
 			continue
 		}
 		break
 	}
 	_ = loc
-	if vars.uri != locationURI && eff.opts.Return == nil {
-		target, _ := h.selectLocation(vars)
-		if target != eff && !h.checkAccess(w, r, vars, target) {
+	if out.uri != locationURI && eff.opts.Return == nil {
+		target, _ := h.selectLocation(out)
+		if target != eff && !h.checkAccess(w, r, vars, out, target) {
 			h.finishEarly(w, r, rc, vars, eff)
 			return
 		}
 	}
-	vars.root = eff.opts.Root
-	r.URL.Path = vars.uri
+	out.root = eff.opts.Root
+	r.URL.Path = out.uri
 	r.URL.RawPath = ""
 
-	// Writer stack: capture <- injector <- gzip <- error buffer.
-	capture := &statusRecorder{ResponseWriter: w}
-	injector := &injectorWriter{ResponseWriter: capture, eff: eff, vars: vars}
-	var stack http.ResponseWriter = injector
-	var gzipW *gzipResponseWriter
-	if eff.opts.Gzip != nil && eff.opts.Gzip.Enabled {
-		gzipW = newGzipWriter(stack, eff, vars, r)
-		stack = gzipW
-	}
-	var errBuf *errorBufferWriter
-	if len(eff.errorPages) > 0 {
-		interceptErrors := boolVal(eff.proxyOptions().InterceptErrors, false)
-		errBuf = newErrorBufferWriter(stack, func(status int) bool {
-			if _, ok := eff.errorPages[status]; !ok {
-				return false
-			}
-			// Upstream error statuses are only intercepted with
-			// proxy_intercept_errors; YingShield-generated errors
-			// always are.
-			return !vars.fromUpstream || interceptErrors
-		})
-		stack = errBuf
-	}
-
-	h.dispatch(stack, r, rc, vars, eff, false)
-
-	if errBuf != nil && errBuf.buffered() {
-		page := eff.errorPages[errBuf.status]
-		originalStatus := errBuf.status
-		errBuf.reset()
-		vars.fromUpstream = false
-		h.serveErrorPage(stack, r, rc, vars, eff, page, originalStatus)
-		if errBuf.buffered() {
-			// The error page itself produced an interceptable
-			// status; commit it as-is (one level, like nginx).
-			errBuf.commit()
-		}
-	}
-	if gzipW != nil {
-		gzipW.finish()
-	}
-	injector.setTrailers()
-	vars.status = capture.Status()
-	vars.bodyBytes = capture.Bytes()
-	if vars.bodyBytes < 0 {
-		vars.bodyBytes = 0
+	pipeline := newResponsePipeline(w, r, eff, vars, out)
+	pipeline.serve(func(w http.ResponseWriter) {
+		h.dispatch(w, r, rc, vars, out, eff, false)
+	})
+	status, bodyBytes := pipeline.finalize(func(w http.ResponseWriter, page core.ErrorPage, originalStatus int) {
+		h.serveErrorPage(w, r, rc, vars, out, eff, page, originalStatus)
+	})
+	out.status = status
+	out.bodyBytes = bodyBytes
+	if out.bodyBytes < 0 {
+		out.bodyBytes = 0
 	}
 	h.writeAccessLog(eff, vars)
-	if vars.status >= 500 {
-		h.writeErrorLog(eff, vars, "response status "+strconv.Itoa(vars.status))
+	if out.status >= 500 {
+		h.writeErrorLog(eff, vars, "response status "+strconv.Itoa(out.status))
 	}
 }
 
@@ -820,9 +785,9 @@ func (h *siteHandler) finishEarly(w http.ResponseWriter, r *http.Request, rc *co
 
 // selectLocation matches vars.uri and returns the effective
 // options (site options when no location matches).
-func (h *siteHandler) selectLocation(vars *varContext) (*compiledOptions, *compiledLocation) {
-	vars.uri = h.routingPath(vars.uri)
-	if cl := h.matchLocation(vars.uri); cl != nil {
+func (h *siteHandler) selectLocation(out *requestOutcome) (*compiledOptions, *compiledLocation) {
+	out.uri = h.routingPath(out.uri)
+	if cl := h.matchLocation(out.uri); cl != nil {
 		return cl.eff, cl
 	}
 	return h.eff, nil
@@ -857,36 +822,36 @@ const (
 // before the stack exists, so add_header does not apply to rewrite
 // redirects — nginx applies add_header there; the difference is
 // documented and the headers are applied manually here).
-func (h *siteHandler) applyRewrites(w http.ResponseWriter, r *http.Request, vars *varContext, eff *compiledOptions) rewriteOutcome {
+func (h *siteHandler) applyRewrites(w http.ResponseWriter, r *http.Request, vars *varContext, out *requestOutcome, eff *compiledOptions) rewriteOutcome {
 	for _, cr := range eff.rewrites {
-		loc := cr.re.FindStringSubmatchIndex(vars.uri)
+		loc := cr.re.FindStringSubmatchIndex(out.uri)
 		if loc == nil {
 			continue
 		}
-		replacement := expandRewriteReplacement(cr, vars.uri, loc, vars)
+		replacement := expandRewriteReplacement(cr, out.uri, loc, vars)
 		// Absolute URL replacement is an external redirect.
 		if strings.HasPrefix(replacement, "http://") || strings.HasPrefix(replacement, "https://") {
 			code := http.StatusFound
 			if cr.rule.Flag == "permanent" {
 				code = http.StatusMovedPermanently
 			}
-			h.writeRedirect(w, r, vars, eff, code, replacement)
+			h.writeRedirect(w, r, vars, out, eff, code, replacement)
 			return rewriteResponded
 		}
 		newURI, newQuery, hasQuery := splitRewriteTarget(replacement)
 		if !strings.HasPrefix(newURI, "/") {
 			newURI = "/" + newURI
 		}
-		vars.uri = h.routingPath(newURI)
+		out.uri = h.routingPath(newURI)
 		if hasQuery {
 			r.URL.RawQuery = newQuery
 		}
 		switch cr.rule.Flag {
 		case "redirect":
-			h.writeRedirect(w, r, vars, eff, http.StatusFound, h.redirectTarget(r, vars, eff))
+			h.writeRedirect(w, r, vars, out, eff, http.StatusFound, h.redirectTarget(r, out, vars, eff))
 			return rewriteResponded
 		case "permanent":
-			h.writeRedirect(w, r, vars, eff, http.StatusMovedPermanently, h.redirectTarget(r, vars, eff))
+			h.writeRedirect(w, r, vars, out, eff, http.StatusMovedPermanently, h.redirectTarget(r, out, vars, eff))
 			return rewriteResponded
 		case "last":
 			return rewriteLast
@@ -967,8 +932,8 @@ func splitRewriteTarget(replacement string) (uri, query string, hasQuery bool) {
 
 // redirectTarget builds the Location for a rewrite redirect,
 // honouring absolute_redirect / port_in_redirect.
-func (h *siteHandler) redirectTarget(r *http.Request, vars *varContext, eff *compiledOptions) string {
-	target := vars.uri
+func (h *siteHandler) redirectTarget(r *http.Request, out *requestOutcome, vars *varContext, eff *compiledOptions) string {
+	target := out.uri
 	if r.URL.RawQuery != "" {
 		target += "?" + r.URL.RawQuery
 	}
@@ -999,11 +964,11 @@ func splitHostPort(host string) (string, string, error) {
 	return host[:i], host[i+1:], nil
 }
 
-func (h *siteHandler) writeRedirect(w http.ResponseWriter, r *http.Request, vars *varContext, eff *compiledOptions, code int, location string) {
+func (h *siteHandler) writeRedirect(w http.ResponseWriter, r *http.Request, vars *varContext, out *requestOutcome, eff *compiledOptions, code int, location string) {
 	for _, kv := range eff.opts.AddHeaders {
 		w.Header().Add(http.CanonicalHeaderKey(kv.Name), vars.expand(kv.Value))
 	}
-	vars.status = code
+	out.status = code
 	w.Header().Set("Location", location)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(code)
@@ -1035,27 +1000,27 @@ func mergeSlashes(uri string) string {
 
 // dispatch is the access + content phase for the effective
 // options. Internal redirects must also pass the destination's access policy.
-func (h *siteHandler) dispatch(w http.ResponseWriter, r *http.Request, rc *core.RequestContext, vars *varContext, eff *compiledOptions, internal bool) {
+func (h *siteHandler) dispatch(w http.ResponseWriter, r *http.Request, rc *core.RequestContext, vars *varContext, out *requestOutcome, eff *compiledOptions, internal bool) {
 	if internal {
-		vars.internalDepth++
-		if vars.internalDepth > 10 {
+		out.internalDepth++
+		if out.internalDepth > 10 {
 			// error_page / X-Accel-Redirect / index / try_files
 			// loop: nginx caps internal redirects at 10 too.
 			reject(w, "internal server error", http.StatusInternalServerError)
 			return
 		}
 	}
-	r.URL.Path = vars.uri
+	r.URL.Path = out.uri
 	r.URL.RawPath = ""
 	opts := &eff.opts
 	// return runs in the rewrite phase, before access (nginx
 	// semantics): a location return answers even when auth_basic
 	// is also configured there.
 	if opts.Return != nil {
-		h.serveReturn(w, r, vars, eff)
+		h.serveReturn(w, r, vars, out, eff)
 		return
 	}
-	if !h.checkAccess(w, r, vars, eff) {
+	if !h.checkAccess(w, r, vars, out, eff) {
 		return
 	}
 	if !internal {
@@ -1081,12 +1046,12 @@ func (h *siteHandler) dispatch(w http.ResponseWriter, r *http.Request, rc *core.
 		reject(w, "request entity too large", http.StatusRequestEntityTooLarge)
 		return
 	}
-	h.serveContent(w, r, rc, vars, eff)
+	h.serveContent(w, r, rc, vars, out, eff)
 }
 
 // checkAccess evaluates allow/deny and auth_basic with satisfy
 // semantics. Returns false when the response is already written.
-func (h *siteHandler) checkAccess(w http.ResponseWriter, r *http.Request, vars *varContext, eff *compiledOptions) bool {
+func (h *siteHandler) checkAccess(w http.ResponseWriter, r *http.Request, vars *varContext, out *requestOutcome, eff *compiledOptions) bool {
 	ipAllowed := accessAllowed(eff.access, vars.rc.ClientIP)
 	hasRules := len(eff.access) > 0
 	if eff.auth == nil {
@@ -1098,7 +1063,7 @@ func (h *siteHandler) checkAccess(w http.ResponseWriter, r *http.Request, vars *
 	}
 	user, authed := eff.auth.check(r)
 	if authed {
-		vars.remoteUser = user
+		out.remoteUser = user
 	}
 	if eff.opts.Satisfy == "any" {
 		if (hasRules && ipAllowed) || authed || !hasRules && authed {
@@ -1125,9 +1090,9 @@ func (h *siteHandler) checkAccess(w http.ResponseWriter, r *http.Request, vars *
 	return true
 }
 
-func (h *siteHandler) serveReturn(w http.ResponseWriter, r *http.Request, vars *varContext, eff *compiledOptions) {
+func (h *siteHandler) serveReturn(w http.ResponseWriter, r *http.Request, vars *varContext, out *requestOutcome, eff *compiledOptions) {
 	ret := eff.opts.Return
-	vars.status = ret.Code
+	out.status = ret.Code
 	if ret.URL != "" {
 		location := vars.expand(ret.URL)
 		location = h.absoluteRedirect(r, vars, eff, location)
@@ -1154,18 +1119,18 @@ func (h *siteHandler) serveReturn(w http.ResponseWriter, r *http.Request, vars *
 
 // serveContent chooses static vs proxy for the effective options:
 // try_files first when configured, then upstream, then root.
-func (h *siteHandler) serveContent(w http.ResponseWriter, r *http.Request, rc *core.RequestContext, vars *varContext, eff *compiledOptions) {
+func (h *siteHandler) serveContent(w http.ResponseWriter, r *http.Request, rc *core.RequestContext, vars *varContext, out *requestOutcome, eff *compiledOptions) {
 	opts := &eff.opts
 	if len(opts.TryFiles) > 0 && opts.Root != "" {
-		h.serveTryFiles(w, r, rc, vars, eff)
+		h.serveTryFiles(w, r, rc, vars, out, eff)
 		return
 	}
 	if eff.pool != nil {
-		h.serveProxy(w, r, rc, vars, eff)
+		h.serveProxy(w, r, rc, vars, out, eff, h.cache)
 		return
 	}
 	if opts.Root != "" {
-		h.serveStatic(w, r, vars, eff, vars.uri)
+		h.serveStatic(w, r, vars, out, eff, out.uri)
 		return
 	}
 	reject(w, "not found", http.StatusNotFound)
@@ -1173,15 +1138,15 @@ func (h *siteHandler) serveContent(w http.ResponseWriter, r *http.Request, rc *c
 
 // serveErrorPage redispatches internally to the error page URI,
 // preserving the original status unless response_code overrides.
-func (h *siteHandler) serveErrorPage(w http.ResponseWriter, r *http.Request, rc *core.RequestContext, vars *varContext, eff *compiledOptions, page core.ErrorPage, originalStatus int) {
+func (h *siteHandler) serveErrorPage(w http.ResponseWriter, r *http.Request, rc *core.RequestContext, vars *varContext, out *requestOutcome, eff *compiledOptions, page core.ErrorPage, originalStatus int) {
 	uri := page.URI
 	if i := strings.Index(uri, "?"); i >= 0 {
 		r.URL.RawQuery = uri[i+1:]
 		uri = uri[:i]
 	}
-	vars.uri = uri
+	out.uri = uri
 	r.URL.Path = uri
-	pageEff, _ := h.selectLocation(vars)
+	pageEff, _ := h.selectLocation(out)
 	// Keep the original location's writer-level options (headers,
 	// gzip) but serve content from the page's location.
 	statusOverride := originalStatus
@@ -1189,44 +1154,9 @@ func (h *siteHandler) serveErrorPage(w http.ResponseWriter, r *http.Request, rc 
 		statusOverride = page.ResponseCode
 	}
 	ow := &statusOverrideWriter{ResponseWriter: w, status: statusOverride}
-	h.dispatch(ow, r, rc, vars, pageEff, true)
+	h.dispatch(ow, r, rc, vars, out, pageEff, true)
 	_ = eff
 }
-
-// statusOverrideWriter forces the first final status.
-type statusOverrideWriter struct {
-	http.ResponseWriter
-	status      int
-	wroteHeader bool
-}
-
-func (w *statusOverrideWriter) WriteHeader(status int) {
-	if status >= 100 && status < 200 && status != http.StatusSwitchingProtocols {
-		w.ResponseWriter.WriteHeader(status)
-		return
-	}
-	if w.wroteHeader {
-		return
-	}
-	w.wroteHeader = true
-	w.ResponseWriter.WriteHeader(w.status)
-}
-
-func (w *statusOverrideWriter) Write(p []byte) (int, error) {
-	if !w.wroteHeader {
-		w.WriteHeader(http.StatusOK)
-	}
-	return w.ResponseWriter.Write(p)
-}
-
-func (w *statusOverrideWriter) Flush() {
-	if !w.wroteHeader {
-		w.WriteHeader(http.StatusOK)
-	}
-	_ = http.NewResponseController(w.ResponseWriter).Flush()
-}
-
-func (w *statusOverrideWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (h *siteHandler) writeAccessLog(eff *compiledOptions, vars *varContext) {
 	if eff.accessLog == nil {
@@ -1245,5 +1175,5 @@ func (h *siteHandler) writeErrorLog(eff *compiledOptions, vars *varContext, msg 
 	}
 	eff.errorLog.log(fmt.Sprintf("%s [%s] %s %s host=%s status=%d request_id=%s",
 		time.Now().Format("2006/01/02 15:04:05"), "error", msg,
-		vars.get("request"), vars.rc.Host, vars.status, vars.rc.ID))
+		vars.get("request"), vars.rc.Host, vars.out.status, vars.rc.ID))
 }

@@ -17,12 +17,11 @@ import (
 	"fmt"
 	"hash/fnv"
 	"net"
-	"net/url"
-	"path"
 	"strings"
 	"sync"
 	"time"
 
+	reqclassify "github.com/mc-yzy15/YingShield/internal/classify"
 	"github.com/mc-yzy15/YingShield/internal/core"
 )
 
@@ -92,16 +91,18 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
-// category classifies probe-like paths for sequence detection.
-type category int
+// category classifies probe-like paths for sequence detection. The
+// values and the sensitive-probe list live in internal/classify
+// (Probe/ProbePath); detect keeps only these local aliases.
+type category = reqclassify.Probe
 
 const (
-	catNone category = iota
-	catAdmin
-	catAPI
-	catAuth
-	catSecret
-	catBackup
+	catNone   = reqclassify.ProbeNone
+	catAdmin  = reqclassify.ProbeAdmin
+	catAPI    = reqclassify.ProbeAPI
+	catAuth   = reqclassify.ProbeAuth
+	catSecret = reqclassify.ProbeSecret
+	catBackup = reqclassify.ProbeBackup
 )
 
 type event struct {
@@ -549,89 +550,15 @@ func hashStr(s string) uint64 {
 }
 
 func classify(rc *core.RequestContext, now time.Time) (event, string) {
-	p := normalizePath(rc.Path)
+	cat, sensitive, p := reqclassify.ProbePath(rc.Path)
 	ev := event{at: now, pathHash: hashStr(truncate(p, 256)), uaHash: hashStr(rc.UserAgent)}
-
-	switch {
-	case containsAny(p, "/.env", "/.git", "/.svn", "/.aws", "/.ssh",
-		"web.config", "/credentials", "/.ini", "/config.php",
-		"/config.json", "/config.yaml", "/config.yml", "/.htpasswd"):
-		ev.cat, ev.sensitive = catSecret, true
-	case containsAny(p, "/backup", ".sql", ".bak", ".dump",
-		"/db.sql", "/dump", ".tar.gz", ".tgz"):
-		ev.cat, ev.sensitive = catBackup, true
-	case containsAny(p, "/wp-admin", "/phpmyadmin", "/adminer",
-		"/administrator", "/admin", "/manager", "/console",
-		"/actuator", "/server-status", "/cgi-bin", "/xmlrpc"):
-		ev.cat, ev.sensitive = catAdmin, true
-	case containsAny(p, "/wp-login", "/login", "/signin",
-		"/sign-in", "/auth/", "/oauth"):
-		ev.cat = catAuth
-	case containsAny(p, "/api/", "/api", "/v1/", "/v2/", "/v3/",
-		"/graphql", "/swagger", "/openapi", "/rest/"):
-		ev.cat = catAPI
-	}
+	ev.cat, ev.sensitive = cat, sensitive
 	// Static-asset exclusion must not be a bypass: appending ".css"
 	// to /.env or /admin previously made the probe invisible to
 	// enumeration/velocity scoring. Only uncategorised paths count
-	// as static.
-	ev.static = ev.cat == catNone && isStatic(p)
+	// as static. The shared Shape owns the asset-extension table.
+	ev.static = ev.cat == catNone && reqclassify.ShapeFromPath(p).StaticAsset
 	return ev, truncate(p, 256)
-}
-
-func normalizePath(p string) string {
-	if p == "" {
-		return "/"
-	}
-	// Bounded repeated unescape: %252e%252eenv and friends must
-	// classify like /.env. rc.Path is usually already decoded once
-	// by net/url, but double-encoding is a classic evasion.
-	for i := 0; i < 2; i++ {
-		u, err := url.PathUnescape(p)
-		if err != nil || u == p {
-			break
-		}
-		p = u
-	}
-	p = strings.ReplaceAll(p, "\\", "/")
-	p = strings.ToLower(p)
-	// Strip ;path-params ("/admin;.css", "/.env;x") segment-wise.
-	if strings.Contains(p, ";") {
-		segs := strings.Split(p, "/")
-		for i, seg := range segs {
-			if j := strings.IndexByte(seg, ';'); j >= 0 {
-				segs[i] = seg[:j]
-			}
-		}
-		p = strings.Join(segs, "/")
-	}
-	if !strings.HasPrefix(p, "/") {
-		p = "/" + p
-	}
-	if cleaned := path.Clean(p); cleaned != "." {
-		p = cleaned
-	}
-	return p
-}
-
-var staticExts = map[string]bool{
-	".css": true, ".js": true, ".mjs": true, ".png": true,
-	".jpg": true, ".jpeg": true, ".gif": true, ".svg": true,
-	".ico": true, ".webp": true, ".avif": true, ".woff": true,
-	".woff2": true, ".ttf": true, ".otf": true, ".map": true,
-}
-
-func isStatic(p string) bool {
-	return staticExts[path.Ext(p)]
-}
-
-func containsAny(s string, subs ...string) bool {
-	for _, sub := range subs {
-		if strings.Contains(s, sub) {
-			return true
-		}
-	}
-	return false
 }
 
 func truncate(s string, n int) string {

@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/mc-yzy15/YingShield/internal/config"
 )
 
 // This file defines the panel's optional module interfaces. The panel
@@ -26,11 +28,25 @@ type SeriesBucket struct {
 	RateLimited int64     `json:"rate_limited"`
 }
 
-// SeriesProvider supplies trend buckets (oldest first). When nil the
-// panel derives hourly buckets from the recent-events sample and
-// labels them as such.
-type SeriesProvider interface {
-	Series() []SeriesBucket
+// RuntimeSnapshot is the cohesive runtime view of the panel: the
+// system/module status, the AI-defense stage, the 24h attack-map
+// aggregation and the trend buckets. A single provider returns all of
+// them so the panel has one render entry and one cleaning pass.
+type RuntimeSnapshot struct {
+	System SystemStatus
+	AI     AIStatus
+	Geo    GeoSnapshot
+	// Series carries trend buckets (oldest first) when SeriesWired is
+	// true; otherwise the panel derives hourly buckets from the
+	// recent-events sample and labels them as such.
+	Series      []SeriesBucket
+	SeriesWired bool
+}
+
+// RuntimeProvider supplies the cohesive runtime snapshot.
+// Implementations must be safe for concurrent use.
+type RuntimeProvider interface {
+	Runtime() RuntimeSnapshot
 }
 
 // ---- Geo / attack map ----
@@ -83,11 +99,6 @@ type GeoSnapshot struct {
 	WindowHours int `json:"window_hours"`
 }
 
-// GeoProvider supplies the attack-map snapshot.
-type GeoProvider interface {
-	GeoSnapshot() GeoSnapshot
-}
-
 // ---- Endpoint inventory ----
 
 // EndpointView is one known API endpoint (imported or learned).
@@ -113,11 +124,6 @@ type EndpointSnapshot struct {
 	Configured bool            `json:"configured"`
 	Endpoints  []EndpointView  `json:"endpoints"`
 	Candidates []CandidateView `json:"candidates"`
-}
-
-// EndpointProvider supplies the endpoint inventory.
-type EndpointProvider interface {
-	EndpointSnapshot() EndpointSnapshot
 }
 
 // ---- System status ----
@@ -169,11 +175,6 @@ type RuleUpdateStatus struct {
 	CanaryPercent int        `json:"canary_percent"`
 	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
 	Expired       bool       `json:"expired"`
-}
-
-// SystemProvider supplies the system status snapshot.
-type SystemProvider interface {
-	SystemStatus() SystemStatus
 }
 
 // ---- Certificates ----
@@ -232,20 +233,26 @@ type ACMEHostStatus struct {
 	NextRetry   time.Time `json:"next_retry,omitempty"`
 }
 
-// CertificateProvider supplies the certificate inventory. Nil until
-// a certificate source (ACME store, manual uploads, upstream TLS
-// termination) is wired in cmd; the panel then renders the module
-// with an explicit not-wired note.
-type CertificateProvider interface {
-	CertificateSnapshot() CertificateSnapshot
+// InventorySnapshot is the cohesive inventory view: the API endpoint
+// inventory (imported/learned) and the TLS certificate inventory.
+type InventorySnapshot struct {
+	Endpoints    EndpointSnapshot
+	Certificates CertificateSnapshot
 }
 
-// CertificateManager additionally triggers issuance for one
-// hostname (asynchronously; progress shows in the snapshot). The
-// panel only calls it for configured protected hostnames, behind
-// CSRF + origin checks, and the manager re-checks its allowlist.
-type CertificateManager interface {
-	CertificateProvider
+// InventoryProvider supplies the cohesive inventory snapshot. A nil
+// Certificates.Configured reports the certificate module as not wired
+// instead of inventing rows.
+type InventoryProvider interface {
+	Inventory() InventorySnapshot
+}
+
+// CertificateObtainer triggers issuance for one hostname
+// (asynchronously; progress shows in the snapshot). The panel only
+// calls it when the wired InventoryProvider implements this, only for
+// configured protected hostnames, behind CSRF + origin checks, and
+// the manager re-checks its allowlist.
+type CertificateObtainer interface {
 	ObtainCertificate(host string) error
 }
 
@@ -294,73 +301,13 @@ func certCovers(entry, host string) bool {
 
 // ---- Coarse configuration ----
 
-// SiteView is one protected hostname.
-type SiteView struct {
-	Host     string `json:"host"`
-	Upstream string `json:"upstream"`
-}
-
-// ConfigSnapshot is the Community Edition coarse configuration as
-// shown and edited in the panel. It deliberately carries no secrets
-// (challenge secret, panel token and cloud API key stay in the
-// config file and are never rendered or accepted here) and no
-// fine-grained knobs: only the presets Community Edition exposes.
-type ConfigSnapshot struct {
-	// Configured reports whether a config store is wired. When
-	// false the panel is read-only and says so.
-	Configured bool `json:"configured"`
-	// Level is the coarse protection level:
-	// low / medium / high / under_attack.
-	Level string `json:"level"`
-	// Ruleset is the coarse ruleset preset: filtered / off.
-	Ruleset string `json:"ruleset"`
-	// Zone is the single Community Edition zone.
-	Zone string `json:"zone"`
-	// Sites are the protected hostnames (at most MaxSites).
-	Sites []SiteView `json:"sites"`
-	// MaxSites is the Community Edition hostname cap (10).
-	MaxSites int `json:"max_sites"`
-	// AI coarse preset.
-	AIEnabled         bool   `json:"ai_enabled"`
-	AIMode            string `json:"ai_mode"` // off / local / cloud
-	AIModelTier       string `json:"ai_model_tier"`
-	EndpointDiscovery bool   `json:"endpoint_discovery"`
-	UnknownAPIPolicy  string `json:"unknown_api_policy"`
-	// BodyInspectLimitKB bounds inspected request-body size.
-	BodyInspectLimitKB   int  `json:"body_inspect_limit_kb"`
-	StrictBodyInspection bool `json:"strict_body_inspection"`
-	// TrustProxy / TrustedProxyHops: X-Forwarded-For handling.
-	// GeoProvider is the attack-map data source preset:
-	// offline / off / ipinfo / freeipapi / dkly. The API key
-	// itself never reaches the panel.
-	GeoProvider      string `json:"geo_provider"`
-	TrustProxy       bool   `json:"trust_proxy"`
-	TrustedProxyHops int    `json:"trusted_proxy_hops"`
-	// Warnings are Community-limit rejections from config load
-	// (over-limit entries dropped individually; existing
-	// protection kept running).
-	Warnings []string `json:"warnings,omitempty"`
-}
-
-// ConfigPatch is one coarse configuration change from the panel.
-// Pointer fields distinguish "leave unchanged" from a zero value.
-// Only the fields Community Edition exposes exist here; anything
-// else in a request body is rejected as an unknown field.
-type ConfigPatch struct {
-	Level                *string     `json:"level,omitempty"`
-	Ruleset              *string     `json:"ruleset,omitempty"`
-	Zone                 *string     `json:"zone,omitempty"`
-	Sites                *[]SiteView `json:"sites,omitempty"`
-	AIEnabled            *bool       `json:"ai_enabled,omitempty"`
-	AIMode               *string     `json:"ai_mode,omitempty"`
-	AIModelTier          *string     `json:"ai_model_tier,omitempty"`
-	EndpointDiscovery    *bool       `json:"endpoint_discovery,omitempty"`
-	UnknownAPIPolicy     *string     `json:"unknown_api_policy,omitempty"`
-	BodyInspectLimitKB   *int        `json:"body_inspect_limit_kb,omitempty"`
-	StrictBodyInspection *bool       `json:"strict_body_inspection,omitempty"`
-	TrustProxy           *bool       `json:"trust_proxy,omitempty"`
-	TrustedProxyHops     *int        `json:"trusted_proxy_hops,omitempty"`
-}
+// The coarse configuration surface (snapshot, patch, sites and the
+// hostname cap) is owned by internal/config, where the same schema
+// that validates the config file also drives PanelView, ValidatePatch
+// and ApplyPatch. The panel only renders and forwards these shapes.
+type SiteView = config.PanelSite
+type ConfigSnapshot = config.PanelSnapshot
+type ConfigPatch = config.PanelPatch
 
 // ConfigApplyResult reports the outcome of an applied patch.
 type ConfigApplyResult struct {
@@ -389,10 +336,16 @@ type ConfigStore interface {
 	ApplyConfig(patch ConfigPatch) (ConfigApplyResult, error)
 }
 
+// ConfigReloader is optionally implemented by a ConfigStore that can
+// reload the config file in place. When wired, the panel exposes
+// POST /api/config/reload behind the same CSRF/origin checks.
+type ConfigReloader interface {
+	ReloadConfig() (ConfigApplyResult, error)
+}
+
 // MaxSites is the Community Edition hostname cap shown in the panel.
-// It mirrors internal/config.MaxSites; the config store remains the
-// enforcing authority.
-const MaxSites = 10
+// It is the same constant internal/config enforces.
+const MaxSites = config.MaxSites
 
 // ---- sanitization of provider snapshots ----
 
@@ -406,11 +359,39 @@ func clampLatLon(lat, lon float64) (float64, float64, bool) {
 	return lat, lon, true
 }
 
-func (h *handler) geoSnapshot() GeoSnapshot {
-	if h.deps.Geo == nil {
+// runtimeStatus is the panel's one render entry for runtime data:
+// it pulls the cohesive snapshot from the wired RuntimeProvider and
+// cleans every part in one place. A nil provider reports every
+// section explicitly as not wired instead of healthy-looking zeros.
+func (h *handler) runtimeStatus() RuntimeSnapshot {
+	if h.deps.Runtime == nil {
+		return RuntimeSnapshot{
+			AI:  AIStatus{Configured: false, State: "not_wired", Mode: "unknown"},
+			Geo: GeoSnapshot{Configured: false, Origins: []GeoOrigin{}, WindowHours: 24},
+		}
+	}
+	raw := h.deps.Runtime.Runtime()
+	return RuntimeSnapshot{
+		System:      sanitizeSystem(raw.System, h.deps.Version),
+		AI:          sanitizeAI(raw.AI),
+		Geo:         sanitizeGeo(raw.Geo),
+		Series:      sanitizeSeries(raw.Series),
+		SeriesWired: raw.SeriesWired,
+	}
+}
+
+func (h *handler) geoSnapshot() GeoSnapshot           { return h.runtimeStatus().Geo }
+func (h *handler) systemStatus() SystemStatus         { return h.runtimeStatus().System }
+func (h *handler) aiStatus() AIStatus                 { return h.runtimeStatus().AI }
+func (h *handler) endpointSnapshot() EndpointSnapshot { return h.inventorySnapshot().Endpoints }
+func (h *handler) certificateSnapshot() CertificateSnapshot {
+	return h.inventorySnapshot().Certificates
+}
+
+func sanitizeGeo(g GeoSnapshot) GeoSnapshot {
+	if !g.Configured {
 		return GeoSnapshot{Configured: false, Origins: []GeoOrigin{}, WindowHours: 24}
 	}
-	g := h.deps.Geo.GeoSnapshot()
 	g.Configured = true
 	g.Source = cleanField(g.Source, 128)
 	g.Attribution = cleanField(g.Attribution, 128)
@@ -454,11 +435,88 @@ func (h *handler) geoSnapshot() GeoSnapshot {
 	return g
 }
 
-func (h *handler) endpointSnapshot() EndpointSnapshot {
-	if h.deps.Endpoints == nil {
-		return EndpointSnapshot{Configured: false, Endpoints: []EndpointView{}, Candidates: []CandidateView{}}
+func sanitizeSystem(s SystemStatus, fallbackVersion string) SystemStatus {
+	s.Configured = true
+	s.Version = cleanField(s.Version, 64)
+	if s.Version == "" {
+		s.Version = cleanField(fallbackVersion, 64)
 	}
-	s := h.deps.Endpoints.EndpointSnapshot()
+	s.Listen = cleanField(s.Listen, 128)
+	s.PanelListen = cleanField(s.PanelListen, 128)
+	s.Ruleset = cleanField(s.Ruleset, 32)
+	s.CRSVersion = cleanField(s.CRSVersion, 32)
+	s.UptimeSeconds = max(s.UptimeSeconds, 0)
+	s.OwnRuleCount = max(s.OwnRuleCount, 0)
+	s.CRSRuleCount = max(s.CRSRuleCount, 0)
+	s.RateLimitPerWindow = max(s.RateLimitPerWindow, 0)
+	s.RateWindowSeconds = max(s.RateWindowSeconds, 0)
+	s.ChallengeDifficulty = max(s.ChallengeDifficulty, 0)
+	s.EventCapacity = max(s.EventCapacity, 0)
+	s.EventRetained = max(s.EventRetained, 0)
+	return s
+}
+
+func sanitizeAI(s AIStatus) AIStatus {
+	s.Configured = true
+	s.Mode = strings.ToLower(cleanField(s.Mode, 16))
+	if s.Mode == "" {
+		s.Mode = "unknown"
+	}
+	s.Provider = cleanRedacted(s.Provider, 128)
+	s.Model = cleanRedacted(s.Model, 128)
+	s.DegradedReason = cleanRedacted(s.DegradedReason, 256)
+	s.FailMode = cleanField(s.FailMode, 32)
+	s.UnknownAPIPolicy = cleanField(s.UnknownAPIPolicy, 32)
+	s.ResourceSummary = cleanRedacted(s.ResourceSummary, 512)
+	s.EndpointCount = max(s.EndpointCount, 0)
+	s.ShadowEndpointCount = max(s.ShadowEndpointCount, 0)
+	s.CacheEntries = max(s.CacheEntries, 0)
+	switch {
+	case !s.Enabled || s.Mode == "off":
+		s.State = "off"
+	case s.Degraded:
+		s.State = "degraded"
+	default:
+		s.State = "running"
+	}
+	return s
+}
+
+func sanitizeSeries(buckets []SeriesBucket) []SeriesBucket {
+	if len(buckets) > 96 {
+		buckets = buckets[len(buckets)-96:]
+	}
+	out := make([]SeriesBucket, len(buckets))
+	for i, b := range buckets {
+		b.Total = max(b.Total, 0)
+		b.Allowed = max(b.Allowed, 0)
+		b.Blocked = max(b.Blocked, 0)
+		b.Challenged = max(b.Challenged, 0)
+		b.RateLimited = max(b.RateLimited, 0)
+		out[i] = b
+	}
+	return out
+}
+
+// inventorySnapshot is the panel's one render entry for inventory
+// data (API endpoints + TLS certificates), cleaning both parts in one
+// place.
+func (h *handler) inventorySnapshot() InventorySnapshot {
+	if h.deps.Inventory == nil {
+		return InventorySnapshot{
+			Endpoints:    EndpointSnapshot{Configured: false, Endpoints: []EndpointView{}, Candidates: []CandidateView{}},
+			Certificates: CertificateSnapshot{Configured: false, Certificates: []CertificateView{}},
+		}
+	}
+	raw := h.deps.Inventory.Inventory()
+	_, canObtain := h.deps.Inventory.(CertificateObtainer)
+	return InventorySnapshot{
+		Endpoints:    sanitizeEndpoints(raw.Endpoints),
+		Certificates: sanitizeCertificates(raw.Certificates, canObtain),
+	}
+}
+
+func sanitizeEndpoints(s EndpointSnapshot) EndpointSnapshot {
 	s.Configured = true
 	eps := make([]EndpointView, 0, min(len(s.Endpoints), 200))
 	for _, e := range s.Endpoints {
@@ -486,36 +544,10 @@ func (h *handler) endpointSnapshot() EndpointSnapshot {
 	return s
 }
 
-func (h *handler) systemStatus() SystemStatus {
-	if h.deps.System == nil {
-		return SystemStatus{Configured: false, Version: cleanField(h.deps.Version, 64)}
-	}
-	s := h.deps.System.SystemStatus()
-	s.Configured = true
-	s.Version = cleanField(s.Version, 64)
-	if s.Version == "" {
-		s.Version = cleanField(h.deps.Version, 64)
-	}
-	s.Listen = cleanField(s.Listen, 128)
-	s.PanelListen = cleanField(s.PanelListen, 128)
-	s.Ruleset = cleanField(s.Ruleset, 32)
-	s.CRSVersion = cleanField(s.CRSVersion, 32)
-	s.UptimeSeconds = max(s.UptimeSeconds, 0)
-	s.OwnRuleCount = max(s.OwnRuleCount, 0)
-	s.CRSRuleCount = max(s.CRSRuleCount, 0)
-	s.RateLimitPerWindow = max(s.RateLimitPerWindow, 0)
-	s.RateWindowSeconds = max(s.RateWindowSeconds, 0)
-	s.ChallengeDifficulty = max(s.ChallengeDifficulty, 0)
-	s.EventCapacity = max(s.EventCapacity, 0)
-	s.EventRetained = max(s.EventRetained, 0)
-	return s
-}
-
-func (h *handler) certificateSnapshot() CertificateSnapshot {
-	if h.deps.Certificates == nil {
+func sanitizeCertificates(s CertificateSnapshot, canObtain bool) CertificateSnapshot {
+	if !s.Configured {
 		return CertificateSnapshot{Configured: false, Certificates: []CertificateView{}}
 	}
-	s := h.deps.Certificates.CertificateSnapshot()
 	s.Configured = true
 	now := time.Now().UTC()
 	certs := make([]CertificateView, 0, min(len(s.Certificates), 64))
@@ -548,7 +580,7 @@ func (h *handler) certificateSnapshot() CertificateSnapshot {
 		acme.Challenge = cleanField(acme.Challenge, 32)
 		// CanObtain is derived from the wiring, not trusted from
 		// the provider snapshot.
-		_, acme.CanObtain = h.deps.Certificates.(CertificateManager)
+		acme.CanObtain = canObtain
 		hosts := make([]ACMEHostStatus, 0, min(len(acme.Hosts), 64))
 		for _, hs := range acme.Hosts {
 			if len(hosts) >= 64 {

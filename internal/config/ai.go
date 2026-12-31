@@ -2,7 +2,7 @@ package config
 
 import (
 	"fmt"
-	"strings"
+	"reflect"
 
 	"github.com/mc-yzy15/YingShield/internal/cloudmodel"
 )
@@ -27,7 +27,7 @@ const (
 
 // Valid reports whether m is a known AI mode.
 func (m AIMode) Valid() bool {
-	return m == AIModeOff || m == AIModeLocal || m == AIModeCloud
+	return schemaAllows("ai_defense.mode", string(m))
 }
 
 func (m AIMode) String() string { return string(m) }
@@ -50,7 +50,7 @@ const (
 
 // Valid reports whether t is a known model tier.
 func (t AIModelTier) Valid() bool {
-	return t == AIModelClassifier || t == AIModelSmallLLM
+	return schemaAllows("ai_defense.model_tier", string(t))
 }
 
 func (t AIModelTier) String() string { return string(t) }
@@ -75,7 +75,7 @@ const (
 
 // Valid reports whether p is a known unknown-API policy.
 func (p UnknownAPIPolicy) Valid() bool {
-	return p == UnknownAPIChallenge || p == UnknownAPIScore || p == UnknownAPIBlock
+	return schemaAllows("ai_defense.unknown_api_policy", string(p))
 }
 
 func (p UnknownAPIPolicy) String() string { return string(p) }
@@ -96,40 +96,40 @@ func (p UnknownAPIPolicy) String() string { return string(p) }
 // operator before a model is downloaded: see ResourceSummary.
 type AIDefenseConfig struct {
 	LocalModelDir       string `json:"local_model_dir,omitempty"`
-	LocalCallsPerMinute int    `json:"local_calls_per_minute,omitempty"`
-	CloudCallsPerMinute int    `json:"cloud_calls_per_minute,omitempty"`
+	LocalCallsPerMinute int    `json:"local_calls_per_minute,omitempty" config:"min=-1"`
+	CloudCallsPerMinute int    `json:"cloud_calls_per_minute,omitempty" config:"min=0"`
 	// Enabled is the master switch for AI defense. When false, no
 	// model is downloaded or run and no cloud calls are made,
 	// whatever the other fields say.
-	Enabled bool `json:"enabled"`
+	Enabled bool `json:"enabled" config:"default=true;panel=ai_enabled"`
 	// Mode selects where inspection runs: "local" (default, a model
 	// on this machine, capped at 1 CPU core), "cloud" (the
 	// Yingguang AI-provided cloud model; no local model resources,
 	// billed per call, suspicious-request summaries leave this
 	// machine) or "off". Empty means the default.
-	Mode AIMode `json:"mode"`
+	Mode AIMode `json:"mode" config:"normalize=trim,lower;default=local;fill;oneof=off,local,cloud;hint=custom cloud endpoints and fine-grained AI settings require a commercial edition;panel=ai_mode"`
 	// ModelTier selects the local model tier: "classifier"
 	// (default; measured ~181 MB download, ~320 MB memory, ~40 ms
 	// per inspection at seq 64) or "small-llm" (deferred; only the
 	// heuristic runs). Ignored in cloud and off modes.
-	ModelTier AIModelTier `json:"model_tier"`
+	ModelTier AIModelTier `json:"model_tier" config:"normalize=trim,lower;default=classifier;fill;oneof=classifier,small-llm;hint=larger or custom models require a commercial edition;panel=ai_model_tier"`
 	// EndpointDiscovery (default on) learns the API endpoint
 	// inventory from observed traffic so unknown API-shaped
 	// requests can be told apart from known endpoints. It is a
 	// lightweight in-memory inventory only: no model inference and
 	// no extra download.
-	EndpointDiscovery bool `json:"endpoint_discovery"`
+	EndpointDiscovery bool `json:"endpoint_discovery" config:"default=true;panel=endpoint_discovery"`
 	// UnknownAPIPolicy decides the outcome for unknown API-shaped
 	// or otherwise unusual requests: "challenge" (default, human
 	// verification), "score" (score and record only) or "block"
 	// (reject). Empty means the default.
-	UnknownAPIPolicy UnknownAPIPolicy `json:"unknown_api_policy"`
+	UnknownAPIPolicy UnknownAPIPolicy `json:"unknown_api_policy" config:"normalize=trim,lower;default=challenge;fill;oneof=challenge,score,block;hint=per-endpoint policies require a commercial edition;panel=unknown_api_policy"`
 	// CloudAPIKey is the API key for the cloud model provided by
 	// Yingguang AI (瀛光AI); required in cloud mode. It is not a
 	// bring-your-own-model credential: there is no field for a
 	// custom cloud endpoint, and supplying a third-party cloud
 	// model is negotiable on Enterprise plans only.
-	CloudAPIKey string `json:"cloud_api_key"`
+	CloudAPIKey string `json:"cloud_api_key" config:"normalize=trim;secret"`
 }
 
 // DefaultAIDefense returns the default AI-defense preset: enabled,
@@ -139,13 +139,9 @@ type AIDefenseConfig struct {
 // core, triggered only by unusual requests; see ResourceSummary,
 // which callers should surface to the operator before downloading.
 func DefaultAIDefense() AIDefenseConfig {
-	return AIDefenseConfig{
-		Enabled:           true,
-		Mode:              AIModeLocal,
-		ModelTier:         AIModelClassifier,
-		EndpointDiscovery: true,
-		UnknownAPIPolicy:  UnknownAPIChallenge,
-	}
+	var cfg AIDefenseConfig
+	schemaDefaults(reflect.ValueOf(&cfg).Elem(), schemaNodeForType(reflect.TypeOf(AIDefenseConfig{})))
+	return cfg
 }
 
 // Active reports whether AI inspection will actually run: the master
@@ -160,19 +156,7 @@ func (a *AIDefenseConfig) Active() bool {
 // from "false", so their defaults come from DefaultAIDefense being
 // the decode base, exactly like Config defaults in Load.
 func (a *AIDefenseConfig) normalize() {
-	a.Mode = AIMode(strings.ToLower(strings.TrimSpace(string(a.Mode))))
-	if a.Mode == "" {
-		a.Mode = AIModeLocal
-	}
-	a.ModelTier = AIModelTier(strings.ToLower(strings.TrimSpace(string(a.ModelTier))))
-	if a.ModelTier == "" {
-		a.ModelTier = AIModelClassifier
-	}
-	a.UnknownAPIPolicy = UnknownAPIPolicy(strings.ToLower(strings.TrimSpace(string(a.UnknownAPIPolicy))))
-	if a.UnknownAPIPolicy == "" {
-		a.UnknownAPIPolicy = UnknownAPIChallenge
-	}
-	a.CloudAPIKey = strings.TrimSpace(a.CloudAPIKey)
+	schemaNormalizeFields(reflect.ValueOf(a), schemaNodeForType(reflect.TypeOf(AIDefenseConfig{})), false)
 }
 
 // Validate checks the AI-defense preset against the coarse Community
@@ -182,18 +166,8 @@ func (a *AIDefenseConfig) Validate() error {
 	if a == nil {
 		return fmt.Errorf("config: nil ai defense config")
 	}
-	a.normalize()
-	if a.LocalCallsPerMinute < -1 || a.CloudCallsPerMinute < 0 {
-		return fmt.Errorf("config: local_calls_per_minute must be >= -1 and cloud_calls_per_minute must be >= 0")
-	}
-	if !a.Mode.Valid() {
-		return fmt.Errorf("config: invalid ai mode %q (want off, local or cloud; custom cloud endpoints and fine-grained AI settings require a commercial edition)", a.Mode)
-	}
-	if !a.ModelTier.Valid() {
-		return fmt.Errorf("config: invalid ai model_tier %q (want classifier or small-llm; larger or custom models require a commercial edition)", a.ModelTier)
-	}
-	if !a.UnknownAPIPolicy.Valid() {
-		return fmt.Errorf("config: invalid ai unknown_api_policy %q (want challenge, score or block; per-endpoint policies require a commercial edition)", a.UnknownAPIPolicy)
+	if err := schemaNormalizeAndValidate(reflect.ValueOf(a), schemaNodeForType(reflect.TypeOf(AIDefenseConfig{})), "ai_defense"); err != nil {
+		return err
 	}
 	if a.Mode == AIModeCloud {
 		if err := cloudmodel.ValidateVendorChannel(a.CloudAPIKey); err != nil {

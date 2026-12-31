@@ -142,12 +142,16 @@ func TestAPIStats(t *testing.T) {
 	}
 }
 
-type fakeAI struct{ status AIStatus }
+type fakeRuntime struct{ snap RuntimeSnapshot }
 
-func (f fakeAI) AIStatus() AIStatus { return f.status }
+func (f fakeRuntime) Runtime() RuntimeSnapshot { return f.snap }
+
+type fakeInventory struct{ snap InventorySnapshot }
+
+func (f fakeInventory) Inventory() InventorySnapshot { return f.snap }
 
 func TestAIStatusDisplay(t *testing.T) {
-	h := New(Deps{AI: fakeAI{AIStatus{
+	h := New(Deps{Runtime: fakeRuntime{RuntimeSnapshot{AI: AIStatus{
 		Enabled: true, Mode: "cloud", Provider: "cloud (Yingguang-provided)",
 		Model: "bert-base-uncased-webattack", ModelPinned: false,
 		Degraded: true, DegradedReason: "local heuristic fallback (BERT engine not yet wired)",
@@ -156,7 +160,7 @@ func TestAIStatusDisplay(t *testing.T) {
 		ResourceSummary: "billed per call (estimate)",
 		Triggered:       10, Calls: 7, CacheHits: 2, BudgetRejected: 1,
 		Errors: 1, Timeouts: 1, Blocks: 2, Challenges: 3, CacheEntries: 5,
-	}}})
+	}}}})
 	body := get(t, h, "/").Body.String()
 	for _, want := range []string{
 		"AI 防御", "降级运行", "cloud", "bert-base-uncased-webattack", "未钉版",
@@ -180,7 +184,7 @@ func TestAIStatusDisplay(t *testing.T) {
 	}
 
 	// Explicitly off is distinct from not wired.
-	hOff := New(Deps{AI: fakeAI{AIStatus{Enabled: false, Mode: "off"}}})
+	hOff := New(Deps{Runtime: fakeRuntime{RuntimeSnapshot{AI: AIStatus{Enabled: false, Mode: "off"}}}})
 	if body := get(t, hOff, "/").Body.String(); !strings.Contains(body, "已关闭") ||
 		strings.Contains(body, "AI 防御状态未接线") {
 		t.Error("off AI should render 已关闭 without 未接线")

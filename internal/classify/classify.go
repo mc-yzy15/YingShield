@@ -974,16 +974,7 @@ func isDynamicPageExt(ext string) bool {
 }
 
 func isStaticExt(ext string) bool {
-	switch ext {
-	case "html", "htm", "css", "js", "mjs",
-		"png", "jpg", "jpeg", "gif", "webp", "avif", "svg", "ico",
-		"bmp", "tif", "tiff",
-		"woff", "woff2", "ttf", "otf", "eot",
-		"mp4", "webm", "mp3", "wav", "ogg", "flac",
-		"pdf", "txt", "xml", "wasm", "webmanifest", "rss", "atom":
-		return true
-	}
-	return false
+	return staticBaseExtensions[ext] || staticClassifyOnly[ext]
 }
 
 // --- API shape ----------------------------------------------------------
@@ -1021,25 +1012,18 @@ func looksLikeAPI(rc *core.RequestContext, method string, segments []string, ext
 	for i, s := range segments {
 		lower[i] = strings.ToLower(s)
 	}
-	for i, seg := range lower {
-		switch seg {
-		case "api", "graphql", "trpc", "rpc", "rest", "ajax", "openapi":
-			// Any position: /foo/bar/api/users is as much an API
-			// as /api/users. The browser-navigation exception
-			// keeps /docs/api/users read in a browser a page.
-			if !browserNav {
-				return true, "API path segment /" + seg
-			}
-		}
-		if i < len(lower)-1 && isVersionSegment(seg) && !browserNav {
+	if kind, seg := apiPathMarker(lower); kind != "" && !browserNav {
+		switch kind {
+		case "version":
 			return true, "versioned API path segment /" + seg
+		default:
+			return true, "API path segment /" + seg
 		}
 	}
-	if ext == "json" || ext == "jsonapi" || ext == "ndjson" ||
-		ext == "jsonl" || ext == "graphql" || ext == "gql" {
+	if apiEndpointExtension(ext) {
 		return true, "JSON/API endpoint extension"
 	}
-	if strings.HasPrefix(strings.ToLower(rc.Host), "api.") && ext == "" {
+	if isAPIHostExtensionless(rc, lower) && ext == "" {
 		return true, "api.* host with extensionless path"
 	}
 	if ext == "" && hasAPIClientHeaders(rc) {
@@ -1091,39 +1075,6 @@ func userAgentOf(rc *core.RequestContext) string {
 	return ""
 }
 
-// isBrowserUA matches mainstream browser user agents and rejects
-// programmatic clients even when they dress up with a Mozilla token
-// (headless Chrome, bots, HTTP libraries). It is only ever combined
-// with an HTML Accept; alone it proves nothing.
-func isBrowserUA(ua string) bool {
-	if !strings.Contains(ua, "Mozilla/") {
-		return false
-	}
-	lower := strings.ToLower(ua)
-	for _, marker := range []string{
-		"headlesschrome", "curl/", "wget/", "python-requests",
-		"python-httpx", "aiohttp", "go-http-client", "okhttp",
-		"postmanruntime", "insomnia", "axios/", "node-fetch",
-		"libwww-perl", "httpie", "scrapy", "bot", "spider",
-		"crawler", "nuclei", "sqlmap", "nikto", "nmap", "zgrab",
-		"masscan", "ffuf", "gobuster", "dirbuster", "wpscan",
-		"hydra", "burp", "zap/",
-	} {
-		if strings.Contains(lower, marker) {
-			return false
-		}
-	}
-	for _, marker := range []string{
-		"Chrome/", "Chromium/", "Safari/", "Firefox/", "Edg/",
-		"CriOS/", "FxiOS/", "OPR/", "SamsungBrowser/",
-	} {
-		if strings.Contains(ua, marker) {
-			return true
-		}
-	}
-	return false
-}
-
 // contentTypeOf prefers the parsed field, falling back to the
 // header, lower-cased. A pipeline that only fills Headers must
 // not lose the JSON/form signal.
@@ -1150,27 +1101,6 @@ func isAPIMediaSignal(v string) bool {
 	return false
 }
 
-// isFetchSignal reports fetch/XHR/WebSocket markers that a plain
-// browser navigation never sends, however HTML-shaped the Accept
-// claims to be: Sec-Fetch-Dest: empty (fetch/XHR), Sec-Fetch-Mode:
-// cors, a WebSocket Upgrade, or a method-override header.
-func isFetchSignal(rc *core.RequestContext) bool {
-	if rc.Headers == nil {
-		return false
-	}
-	if strings.EqualFold(rc.Headers.Get("Sec-Fetch-Dest"), "empty") {
-		return true
-	}
-	if strings.EqualFold(rc.Headers.Get("Sec-Fetch-Mode"), "cors") {
-		return true
-	}
-	if strings.Contains(strings.ToLower(rc.Headers.Get("Upgrade")), "websocket") {
-		return true
-	}
-	return rc.Headers.Get("X-HTTP-Method-Override") != "" ||
-		rc.Headers.Get("X-Method-Override") != ""
-}
-
 // hasAPIClientHeaders reports XHR / API-key / Bearer / fetch
 // markers.
 func hasAPIClientHeaders(rc *core.RequestContext) bool {
@@ -1180,27 +1110,10 @@ func hasAPIClientHeaders(rc *core.RequestContext) bool {
 	if strings.EqualFold(rc.Headers.Get("X-Requested-With"), "XMLHttpRequest") {
 		return true
 	}
-	if isFetchSignal(rc) {
+	if isFetchSignal(rc) || hasAPIKeyHeader(rc) {
 		return true
 	}
-	for _, name := range []string{"X-Api-Key", "Api-Key", "X-Auth-Token", "X-Access-Token"} {
-		if rc.Headers.Get(name) != "" {
-			return true
-		}
-	}
 	return strings.HasPrefix(strings.ToLower(rc.Headers.Get("Authorization")), "bearer ")
-}
-
-func isVersionSegment(seg string) bool {
-	if len(seg) < 2 || len(seg) > 4 || seg[0] != 'v' {
-		return false
-	}
-	for _, c := range seg[1:] {
-		if c < '0' || c > '9' {
-			return false
-		}
-	}
-	return true
 }
 
 func isFormPost(rc *core.RequestContext, method string) bool {
