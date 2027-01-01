@@ -23,6 +23,11 @@ type observability struct {
 }
 
 func (obs *observability) record(rc *core.RequestContext, decision core.Decision) {
+	for _, signal := range rc.Decisions {
+		if signal.Source != "" {
+			obs.store.Record(rc, signal)
+		}
+	}
 	obs.store.Record(rc, decision)
 	if decision.Action.Valid() {
 		obs.decisions[decision.Action].Add(1)

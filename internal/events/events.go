@@ -299,6 +299,9 @@ func (s *MemoryStore) Record(rc *core.RequestContext, d core.Decision) Event {
 		Reason: d.Reason,
 		Score:  d.Score,
 	}
+	if d.Source != "" {
+		e.Reason = "source=" + d.Source + "; " + e.Reason
+	}
 	if rc != nil {
 		if !rc.StartedAt.IsZero() {
 			e.Time = rc.StartedAt

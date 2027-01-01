@@ -380,7 +380,7 @@ func run(args []string, stdout io.Writer) error {
 	if len(args) > 0 && args[0] == "migrate" {
 		return runMigrate(args[1:], stdout)
 	}
-	if len(args) > 0 && (args[0] == "model" || args[0] == "openapi" || args[0] == "rules") {
+	if len(args) > 0 && isProductCommand(args[0]) {
 		return runProductCommand(args, stdout)
 	}
 	fs := flag.NewFlagSet("yingshield", flag.ContinueOnError)
@@ -394,7 +394,7 @@ func run(args []string, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() > 0 {
-		if fs.Arg(0) == "model" || fs.Arg(0) == "openapi" || fs.Arg(0) == "rules" {
+		if isProductCommand(fs.Arg(0)) {
 			command := fs.Args()
 			if fs.NArg() >= 2 && *configPath != defaultConfigPath {
 				command = append([]string{fs.Arg(0), fs.Arg(1), "-config=" + *configPath}, command[2:]...)

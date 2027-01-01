@@ -144,6 +144,11 @@ func (r *runtime) build(cfg *config.Config) (*generation, *certmgr.Manager, erro
 		return nil, nil, err
 	}
 	crsModule, ruleStatus, signedBaseline := runtimeRules(cfg, state.dir, crsModule)
+	moduleStore := signedModuleStore(cfg, state.dir)
+	moduleRuntime, moduleErr := moduleStore.Load()
+	if moduleErr != nil {
+		slog.Warn("signed module runtime degraded", "error", moduleErr, "recovered_previous", moduleRuntime.Status.Recovered)
+	}
 	limiter := state.limiter(cfg.Level)
 	ai, err := state.aiModule(cfg.AIDefense)
 	if err != nil {
@@ -161,6 +166,7 @@ func (r *runtime) build(cfg *config.Config) (*generation, *certmgr.Manager, erro
 		}
 	}
 	modules := assembleModules(ownRules, state.detector, limiter, crsModule, aiModule)
+	modules = append(modules, moduleRuntime.Modules...)
 	pipe := pipeline.New(modules...).WithOptions(pipeline.WithScoreThreshold(preset.scoreThreshold))
 	exceptions := ruleExceptionsByID(cfg.RuleExceptions)
 

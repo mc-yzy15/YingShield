@@ -173,14 +173,7 @@ func (verify Verifier) Verify(artifact Artifact) (*Verified, error) {
 	if len(rules) != manifest.RuleCount {
 		return nil, fmt.Errorf("rule count does not match manifest")
 	}
-	seen := make(map[string]bool, len(rules))
-	for _, rule := range rules {
-		if rule.ID == "" || seen[rule.ID] || rule.Score <= 0 || rule.Score > Threshold {
-			return nil, fmt.Errorf("invalid or duplicate top-level rule id/score: %q", rule.ID)
-		}
-		seen[rule.ID] = true
-	}
-	engine, err := crsengine.New(rules, crsengine.WithBlockThreshold(Threshold))
+	engine, err := CompileRules(rules)
 	if err != nil {
 		return nil, err
 	}
@@ -188,6 +181,17 @@ func (verify Verifier) Verify(artifact Artifact) (*Verified, error) {
 		return nil, err
 	}
 	return &Verified{Manifest: manifest, Engine: engine}, nil
+}
+
+func CompileRules(rules []crsengine.Rule) (*crsengine.Engine, error) {
+	seen := make(map[string]bool, len(rules))
+	for _, rule := range rules {
+		if rule.ID == "" || seen[rule.ID] || rule.Score <= 0 || rule.Score > Threshold {
+			return nil, fmt.Errorf("invalid or duplicate top-level rule id/score: %q", rule.ID)
+		}
+		seen[rule.ID] = true
+	}
+	return crsengine.New(rules, crsengine.WithBlockThreshold(Threshold))
 }
 
 var releaseVersion = regexp.MustCompile(`^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$`)

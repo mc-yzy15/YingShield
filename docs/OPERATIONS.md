@@ -23,6 +23,14 @@
 
 省略 `panel_token` 时自动生成 `state_dir/panel-token`，权限严格为 `0600`，后续启动复用且不会在日志里输出其内容。浏览器用 `admin` 和该令牌登录。轮换时停服务，删除自动生成的令牌再启动，或改成显式的 `file:`/`env:` 引用；同步更新监控凭据。`state_dir: "-"` 必须显式配置令牌。
 
+## 离线签名规则模块
+
+- `yingshield module status [-config PATH]` 显示信任和活动状态，`module list` 列出已导入的精确发行。构建未注入信任锚时显示 `unwired`，不接受外部模块；配置不能指定模块信任根。
+- 停止实例后运行 `yingshield module import FILE.ysmod --policy POLICY.json`，再运行 `yingshield module activate ID@VERSION`。本地策略仍有效时可省略 `--policy`。策略封套是 JSON 对象，`payload`、`signature`、`leaf_der`、`intermediate_der` 均为标准 Base64；保留签名覆盖的原始策略字节。使用 `module rollback` 恢复上一合格集，或 `module remove ID` 卸载。没有浮动版本，也不会联网找依赖。
+- 激活批准模块声明的作用域类别下当前配置的 zone 或 hostname；之后新增对象不自动授权。MVP 复用 CRS `rules.json`，仅允许读取有界的请求方法和路径。分值接在核心检查之后，不产生独立放行或阻断。构建一旦注入模块信任锚，旧 `.yspack` 安装与运行入口不再启用。
+- 运行实例与离线写操作共用 `state_dir` 锁；保持该目录及其路径由受信任的系统账号控制。启动时重新校验策略与完整制品，当前集失败时仅尝试记录的上一集；状态或策略不可验证则只运行核心。策略过期后，已加载规则也停止贡献分值。过期前离线获取并导入新策略，保留当前状态备份和高水位；不要删除状态来解除拒绝。
+- MVP 只支持与制品同事务刷新策略。状态最多保留 128 份策略和 4096 条审计操作；到达上限时拒绝写入，不静默清除高水位或审计。卸载移除引用，不立即删除内容寻址对象。
+
 ## 自带证书与 DNS-01
 
 ```json

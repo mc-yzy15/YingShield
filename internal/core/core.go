@@ -119,6 +119,7 @@ type Decision struct {
 	Module string
 	RuleID string
 	Reason string
+	Source string
 	// Score is the risk contribution, >= 0; 0 means none. Negative
 	// values are invalid and are ignored by TotalScore rather than
 	// subtracting risk accumulated by earlier modules.

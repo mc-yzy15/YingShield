@@ -348,6 +348,8 @@ type SignedManifest struct {
 	digest     Digest
 }
 
+func (signed *SignedManifest) PublisherNotAfter() time.Time { return signed.chain.notAfter }
+
 func SignManifest(payload []byte, key ed25519.PrivateKey) ([]byte, error) {
 	if len(payload) > MaxManifestBytes {
 		return nil, reject(PackageLimitExceeded, "manifest size exceeded")

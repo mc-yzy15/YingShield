@@ -39,9 +39,10 @@ type archive struct {
 
 // Verified owns the exact payload bytes that were checked. Use these bytes, not a reopened package.
 type Verified struct {
-	Manifest       Manifest
-	ManifestSHA256 modtrust.Digest
-	Files          map[string][]byte
+	Manifest          Manifest
+	ManifestSHA256    modtrust.Digest
+	Files             map[string][]byte
+	PublisherNotAfter time.Time
 }
 
 func Verify(reader io.Reader, verifier *modtrust.Verifier, policy *modtrust.Snapshot, operation modtrust.Operation, clock modtrust.Clock) (*Verified, error) {
@@ -76,7 +77,7 @@ func Verify(reader io.Reader, verifier *modtrust.Verifier, policy *modtrust.Snap
 	if manifest.Entitlement != "none" {
 		return nil, reject(modtrust.EntitlementRequired, "commercial feature is not recognized in this slice")
 	}
-	return &Verified{manifest, modtrust.Sum(contents.raw), contents.payload}, nil
+	return &Verified{manifest, modtrust.Sum(contents.raw), contents.payload, signed.PublisherNotAfter()}, nil
 }
 
 // PrepareManifest derives certificate bindings and a sorted inventory before offline signing.
