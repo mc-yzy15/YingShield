@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"slices"
@@ -21,6 +22,10 @@ type SignedModuleManager interface {
 	ChangeModule(action, target string) error
 }
 
+type revocationImporter interface {
+	ImportRevocation(io.Reader) error
+}
+
 type SignedModulesView struct {
 	modstate.Status
 	Running  []modstate.Release
@@ -28,17 +33,23 @@ type SignedModulesView struct {
 	Problem  string
 }
 
+func (view SignedModulesView) RevokedIntermediate(ref modtrust.CertificateRef) bool {
+	return slices.ContainsFunc(view.RevokedCertificates, func(revoked modtrust.CertificateRef) bool {
+		return ref.Identity == revoked.Identity || ref.DER == revoked.DER
+	})
+}
+
 func (view SignedModulesView) Installed() []installedModule {
 	rows := make([]installedModule, 0, len(view.Staged))
 	for _, release := range view.Staged {
-		rows = append(rows, installedModule{release, slices.Contains(view.Active, release)})
+		rows = append(rows, installedModule{release, slices.Contains(view.Active, release), view.RevokedReleases[release.Exact()]})
 	}
 	return rows
 }
 
 type installedModule struct {
 	modstate.Release
-	Selected bool
+	Selected, Revoked bool
 }
 
 type DecoyManager interface {
@@ -116,7 +127,7 @@ var featureMessages = map[error]string{
 	modtrust.TrustStale:            "缺少有效的信任策略快照，请提供当前签名策略。",
 	modtrust.ClockUntrusted:        "时钟不可信，请校准实例时钟。",
 	modtrust.Revoked:               "签名者或发行版已吊销。",
-	modtrust.DowngradeDenied:       "拒绝降低发行或策略序号。",
+	modtrust.DowngradeDenied:       "拒绝回退发行序号、策略序号或吊销 epoch。",
 	modtrust.Incompatible:          "操作与当前宿主、安装状态或作用域不兼容。",
 	modtrust.DependencyUnsatisfied: "未满足模块依赖。",
 	modtrust.EntitlementRequired:   "当前实例没有所需的模块使用权。",
@@ -318,6 +329,36 @@ func (h *handler) apiModuleImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	featureReply(w, http.StatusOK, "OK", "签名校验通过，模块已暂存；导入不激活新模块。")
+}
+
+func (h *handler) apiRevocationImport(w http.ResponseWriter, r *http.Request) {
+	if !h.allowModuleMutation(w, r) || !confirmFeature(w, true, r.Header.Get("X-YingShield-Confirm-Revocation") == "yes") {
+		return
+	}
+	manager, ok := h.deps.SignedModules.(revocationImporter)
+	if !ok {
+		replyFeatureError(w, FeatureUnavailable)
+		return
+	}
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		featureReply(w, http.StatusUnsupportedMediaType, "CONTENT_MISMATCH", "请上传 JSON 签名吊销包。")
+		return
+	}
+	if r.ContentLength > modtrust.MaxRevocationFile {
+		replyFeatureError(w, modtrust.PackageLimitExceeded)
+		return
+	}
+	if !h.importMu.TryLock() {
+		featureReply(w, http.StatusConflict, "IMPORT_BUSY", "IMPORT_BUSY：另一项导入正在进行。")
+		return
+	}
+	defer h.importMu.Unlock()
+	if err := manager.ImportRevocation(http.MaxBytesReader(w, r.Body, modtrust.MaxRevocationFile+1)); err != nil {
+		replyFeatureError(w, err)
+		return
+	}
+	featureReply(w, http.StatusOK, "OK", "根签吊销已永久生效；受影响的外部模块已停用。")
 }
 
 func receiveModuleUpload(w http.ResponseWriter, r *http.Request, accept func(io.Reader, io.Reader) error) error {

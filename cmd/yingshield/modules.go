@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/mc-yzy15/YingShield/internal/config"
 	"github.com/mc-yzy15/YingShield/internal/modstate"
@@ -30,7 +31,10 @@ func signedModuleStore(cfg *config.Config, dir string) modstate.Store {
 	return store
 }
 
-const moduleUsage = "usage: yingshield module {status|list|import FILE [--policy FILE]|activate ID@VERSION|rollback|remove ID} [-config PATH]"
+const moduleUsage = `usage: yingshield module {status|list|import FILE [--policy FILE]|revoke-import FILE|activate ID@VERSION|rollback|remove ID} [-config PATH]
+       yingshield module sign-policy --input JSON --key FILE --leaf CERT --intermediate CERT --output FILE [--passphrase-file FILE]
+       yingshield module pack --input MANIFEST --payload DIR --key FILE --leaf CERT --intermediate CERT --output FILE [--passphrase-file FILE]
+       yingshield module sign-revocation --input JSON --key FILE --output FILE [--passphrase-file FILE]`
 
 func moduleCLIError(code modtrust.Code, detail string) error {
 	return &modtrust.Error{Code: code, Detail: detail}
@@ -54,6 +58,9 @@ func runModuleCommand(args []string, output io.Writer) error {
 		return nil
 	}
 	command := args[0]
+	if command == "sign-policy" || command == "sign-revocation" || command == "pack" {
+		return runModuleSigning(command, args[1:], output, moduleTrustVerifier, modtrust.Clock{Now: time.Now()})
+	}
 	flags := flag.NewFlagSet("module "+command, flag.ContinueOnError)
 	flags.SetOutput(output)
 	flags.Usage = func() { fmt.Fprintln(output, moduleUsage) }
@@ -91,7 +98,7 @@ func runModuleCommand(args []string, output io.Writer) error {
 	want := 0
 	switch command {
 	case "status", "list", "rollback":
-	case "import", "activate", "remove":
+	case "import", "revoke-import", "activate", "remove":
 		want = 1
 	default:
 		return moduleCLIError(modtrust.Incompatible, moduleUsage)
@@ -114,11 +121,11 @@ func runModuleCommand(args []string, output io.Writer) error {
 			fmt.Fprintln(output, "unwired: module trust anchor not injected; external modules are disabled")
 			return nil
 		}
+		fmt.Fprintf(output, "trust: %s; root SPKI SHA-256: %s; policy sequence: %d; revocation epoch: %d; active: %d; staged: %d\n", status.Trust, status.RootSPKI, status.PolicySequence, status.RevocationEpoch, len(status.Active), len(status.Staged))
 		if store.Dir == "" {
 			fmt.Fprintln(output, "disabled: external modules require a persistent state_dir")
 			return nil
 		}
-		fmt.Fprintf(output, "trust: %s; policy sequence: %d; active: %d; staged: %d\n", status.Trust, status.PolicySequence, len(status.Active), len(status.Staged))
 		if status.Recovered {
 			fmt.Fprintln(output, "degraded: restored previous known-good set for this runtime")
 		}
@@ -131,10 +138,24 @@ func runModuleCommand(args []string, output io.Writer) error {
 						break
 					}
 				}
+				if status.RevokedReleases[release.Exact()] {
+					state = "revoked"
+				}
 				fmt.Fprintf(output, "%s  %s  sequence=%d  sha256=%s\n", release.Exact(), state, release.Sequence, release.Manifest)
 			}
 		}
 		return err
+	case "revoke-import":
+		file, err := openModuleInput(operands[0])
+		if err != nil {
+			return moduleCLIError(modtrust.ContentMismatch, "cannot open revocation bundle")
+		}
+		defer file.Close()
+		if err := store.ImportRevocation(file); err != nil {
+			return err
+		}
+		fmt.Fprintln(output, "root-signed revocations committed; affected modules disabled")
+		return nil
 	case "import":
 		if store.Verifier.Status() == modtrust.Unwired {
 			return moduleCLIError(modtrust.SignerUntrusted, "module trust anchor is unwired")

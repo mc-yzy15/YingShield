@@ -39,6 +39,7 @@ type fixture struct {
 	store                                    modstate.Store
 	now                                      *time.Time
 	publisher, publisherCA, signer, signerCA identity
+	root                                     identity
 	anchor                                   modtrust.Anchor
 }
 
@@ -107,7 +108,7 @@ func newFixture(t *testing.T) fixture {
 	requireOK(t, os.Chmod(dir, 0o700))
 	store := modstate.Store{Dir: dir, Verifier: verifier, HostVersion: "1.0.0",
 		Bindings: []modstate.Binding{{Zone: "example.test"}}, Clock: func() modtrust.Clock { return modtrust.Clock{Now: now} }}
-	return fixture{store, &now, publisher, publisherCA, signer, signerCA, anchor}
+	return fixture{store, &now, publisher, publisherCA, signer, signerCA, root, anchor}
 }
 
 func (fixture fixture) pack(t *testing.T, name string, sequence uint64, dependency string) ([]byte, modtrust.Release) {

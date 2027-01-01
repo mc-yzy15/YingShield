@@ -3,7 +3,7 @@
 ## Release and verification
 
 1. `PrepareManifest` derives the certificate fingerprints and sorted payload inventory. Give its exact bytes to the offline publishing signer (`modtrust.SignManifest`). `Pack` assembles those bytes, the detached signature, the two DER certificates and the payload. It does not confer trust. Reproduce the archive with the same Go toolchain and signed inputs.
-2. The host injects `modtrust.Anchor` from trusted build code. A zero anchor is `unwired`; a partial one is rejected. No root, private key, EKU assignment or bootstrap identities are supplied by this slice.
+2. The main binary injects the pinned, embedded production trust anchor. A zero anchor is `unwired` for unconfigured hosts and tests; production aborts on an invalid embedded anchor. Only public certificates are embedded. The host applies imported root revocations independently of release policy.
 3. `VerifyPolicy` accepts the first snapshot against the bootstrap list and a successor against the last accepted snapshot, not against the candidate's new authorizations. Policy signing uses `YingShield/module-policy/v1\0`. A new policy leaf must be delegated before it signs a successor. Policy intermediates require trusted bootstrap provisioning; publishing intermediates can be added by policy. Publication requires an explicit current snapshot authorization even for a bootstrap publishing intermediate.
 4. `Verify` checks a stream against the current snapshot and caller-supplied trusted clock. `Install` requires the policy head; `Load` admits only exact catalog entries still above the policy floor. The returned payload is the verified in-memory copy, not a path to reopen.
 

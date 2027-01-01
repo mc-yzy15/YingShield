@@ -234,14 +234,43 @@ func (verifier *Verifier) VerifyPolicy(signed SignedPolicy, current *Snapshot, c
 	if current != nil && current.revoked.blocks(chain, verifier.anchor.RootSPKI) {
 		return nil, reject(Revoked, "policy signing chain is revoked")
 	}
+	if current != nil && (verifier.CertificateRevoked(current.signer.leaf) || verifier.CertificateRevoked(current.signer.intermediate)) &&
+		(!verifier.bootstrap.allows(chain.intermediate, PolicyRole) || verifier.bootstrap.policySigners[chain.leaf.Identity] != chain.leaf) {
+		return nil, reject(Revoked, "revoked policy cannot be the sole authority for a successor signer")
+	}
 	if !authority.allows(chain.intermediate, PolicyRole) || authority.policySigners[chain.leaf.Identity] != chain.leaf {
 		return nil, reject(SignerUntrusted, "policy signing chain is not delegated")
 	}
 	if !ed25519.Verify(chain.key, signedBytes(policyDomain, signed.Payload), signed.Signature) {
 		return nil, reject(SignatureInvalid, "policy signature verification failed")
 	}
+	return verifier.validatePolicy(signed.Payload, chain, current, clock)
+}
+
+func (verifier *Verifier) SignPolicyDocument(payload []byte, key ed25519.PrivateKey, chain Chain, clock Clock) (SignedPolicy, error) {
+	if err := verifier.checkClock(clock); err != nil {
+		return SignedPolicy{}, err
+	}
+	checked, err := verifier.verifyChain(chain, PolicyRole, clock.Now)
+	if err != nil {
+		return SignedPolicy{}, err
+	}
+	if len(key) != ed25519.PrivateKeySize || !checked.key.Equal(key.Public()) || !verifier.bootstrap.allows(checked.intermediate, PolicyRole) {
+		return SignedPolicy{}, reject(SignerUntrusted, "policy key or intermediate does not match the signing chain")
+	}
+	if len(payload) > MaxPolicyBytes {
+		return SignedPolicy{}, reject(PackageLimitExceeded, "policy size exceeded")
+	}
+	if _, err := verifier.validatePolicy(payload, checked, nil, clock); err != nil {
+		return SignedPolicy{}, err
+	}
+	signature, err := sign(key, policyDomain, payload)
+	return SignedPolicy{Payload: payload, Signature: signature, Chain: chain}, err
+}
+
+func (verifier *Verifier) validatePolicy(payload []byte, chain checkedChain, current *Snapshot, clock Clock) (*Snapshot, error) {
 	var policy Policy
-	if !modwire.Decode(signed.Payload, &policy) || !validSequence(policy.Sequence) {
+	if !modwire.Decode(payload, &policy) || !validSequence(policy.Sequence) {
 		return nil, reject(ContentMismatch, "invalid policy document")
 	}
 	if policy.Domain != verifier.anchor.Domain || policy.PolicyIntermediate != chain.intermediate {
@@ -256,7 +285,7 @@ func (verifier *Verifier) VerifyPolicy(signed SignedPolicy, current *Snapshot, c
 	if !clock.Now.Before(policy.ExpiresAt) || !policy.ExpiresAt.After(policy.IssuedAt) || policy.ExpiresAt.Sub(policy.IssuedAt) > 30*24*time.Hour {
 		return nil, reject(TrustStale, "policy validity interval is invalid or expired")
 	}
-	return verifier.indexPolicy(policy, Sum(signed.Payload), chain, current)
+	return verifier.indexPolicy(policy, Sum(payload), chain, current)
 }
 
 func (verifier *Verifier) indexPolicy(policy Policy, digest Digest, chain checkedChain, current *Snapshot) (*Snapshot, error) {
@@ -350,6 +379,10 @@ type SignedManifest struct {
 
 func (signed *SignedManifest) PublisherNotAfter() time.Time { return signed.chain.notAfter }
 
+func (signed *SignedManifest) Certificates() [2]CertificateRef {
+	return [2]CertificateRef{signed.chain.leaf, signed.chain.intermediate}
+}
+
 func SignManifest(payload []byte, key ed25519.PrivateKey) ([]byte, error) {
 	if len(payload) > MaxManifestBytes {
 		return nil, reject(PackageLimitExceeded, "manifest size exceeded")
@@ -391,6 +424,9 @@ func (verifier *Verifier) CheckPolicy(snapshot *Snapshot, clock Clock) error {
 	if snapshot == nil || snapshot.generation != verifier.generation {
 		return reject(TrustStale, "no verified policy for this trust generation")
 	}
+	if verifier.CertificateRevoked(snapshot.signer.leaf) || verifier.CertificateRevoked(snapshot.signer.intermediate) {
+		return reject(Revoked, "policy signing chain is revoked by the root")
+	}
 	if clock.Now.Before(snapshot.issued) {
 		return reject(ClockUntrusted, "clock is below policy issuance time")
 	}
@@ -415,7 +451,8 @@ func (verifier *Verifier) Authorize(snapshot *Snapshot, signed *SignedManifest, 
 	if clock.Now.Before(signed.chain.notBefore) || clock.Now.After(signed.chain.notAfter) {
 		return reject(CertExpired, "publisher certificate is outside its validity interval")
 	}
-	if snapshot.revoked.blocks(signed.chain, verifier.anchor.RootSPKI) {
+	if snapshot.revoked.blocks(signed.chain, verifier.anchor.RootSPKI) ||
+		verifier.CertificateRevoked(signed.chain.leaf) || verifier.CertificateRevoked(signed.chain.intermediate) {
 		return reject(Revoked, "publisher chain is revoked")
 	}
 	if snapshot.revoked.files[signed.digest] {

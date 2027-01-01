@@ -43,6 +43,16 @@ type Verified struct {
 	ManifestSHA256    modtrust.Digest
 	Files             map[string][]byte
 	PublisherNotAfter time.Time
+	PublisherChain    [2]modtrust.CertificateRef
+}
+
+func CheckPublisher(reader io.Reader, verifier *modtrust.Verifier, clock modtrust.Clock) error {
+	contents, err := unpack(reader)
+	if err != nil {
+		return err
+	}
+	_, err = verifier.VerifyManifest(contents.raw, contents.signature, contents.chain, clock)
+	return err
 }
 
 func Verify(reader io.Reader, verifier *modtrust.Verifier, policy *modtrust.Snapshot, operation modtrust.Operation, clock modtrust.Clock) (*Verified, error) {
@@ -77,7 +87,7 @@ func Verify(reader io.Reader, verifier *modtrust.Verifier, policy *modtrust.Snap
 	if manifest.Entitlement != "none" {
 		return nil, reject(modtrust.EntitlementRequired, "commercial feature is not recognized in this slice")
 	}
-	return &Verified{manifest, modtrust.Sum(contents.raw), contents.payload, signed.PublisherNotAfter()}, nil
+	return &Verified{manifest, modtrust.Sum(contents.raw), contents.payload, signed.PublisherNotAfter(), signed.Certificates()}, nil
 }
 
 // PrepareManifest derives certificate bindings and a sorted inventory before offline signing.

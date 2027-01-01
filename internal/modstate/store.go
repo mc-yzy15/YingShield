@@ -2,6 +2,7 @@ package modstate
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -39,7 +40,12 @@ func (release Release) Exact() string { return release.ID + "@" + release.Versio
 
 type Status struct {
 	Trust                    modtrust.Status
+	RootSPKI                 modtrust.Digest
+	Intermediates            []modtrust.IntermediateAuthorization
 	PolicySequence           uint64
+	RevocationEpoch          uint64
+	RevokedCertificates      []modtrust.CertificateRef
+	RevokedReleases          map[string]bool
 	Staged, Active, Previous []Release
 	Recovered                bool
 	CanRollback              bool
@@ -51,6 +57,7 @@ type AuditRecord struct {
 	Operation, Actor string
 	Release          Release
 	PolicySequence   uint64
+	RevocationEpoch  uint64
 }
 
 type Runtime struct {
@@ -111,7 +118,9 @@ func (store Store) replay(state diskState, clock modtrust.Clock) (*modtrust.Snap
 	return current, nil
 }
 
-func (store Store) mutate(operation string, change func(*diskState, *modtrust.Snapshot, modtrust.Clock, *auditEntry) (bool, error)) error {
+type mutation func(Store, *diskState, *modtrust.Snapshot, modtrust.Clock, *auditEntry) (bool, error)
+
+func (store Store) mutate(operation string, change mutation) error {
 	if store.Verifier.Status() == modtrust.Unwired {
 		return reject(modtrust.SignerUntrusted, "module trust anchor is unwired")
 	}
@@ -136,7 +145,7 @@ func (store Store) mutate(operation string, change func(*diskState, *modtrust.Sn
 	return store.commitChange(operation, fmt.Sprintf("uid:%d", os.Geteuid()), change)
 }
 
-func (store Store) commitChange(operation, actor string, change func(*diskState, *modtrust.Snapshot, modtrust.Clock, *auditEntry) (bool, error)) error {
+func (store Store) commitChange(operation, actor string, change mutation) error {
 	if err := store.checkDir(); err != nil {
 		return err
 	}
@@ -153,12 +162,13 @@ func (store Store) commitChange(operation, actor string, change func(*diskState,
 		return err
 	}
 	clock := store.clock()
-	policy, err := store.replay(state, clock)
-	if err != nil {
-		return err
+	policy, replayErr := store.replay(state, clock)
+	if replayErr != nil && (operation != "revoke-import" || errors.Is(replayErr, modtrust.ClockUntrusted)) {
+		return replayErr
 	}
+	store.Verifier = store.Verifier.WithRevocations(state.Revoked)
 	entry := auditEntry{At: clock.Now.UTC(), Actor: actor, Operation: operation, OldActive: slices.Clone(state.Active)}
-	changed, err := change(&state, policy, clock, &entry)
+	changed, err := change(store, &state, policy, clock, &entry)
 	if changed {
 		if writeErr := store.commit(state, entry); writeErr != nil {
 			return writeErr
@@ -169,7 +179,7 @@ func (store Store) commitChange(operation, actor string, change func(*diskState,
 
 func (store Store) Import(pack, signedPolicy io.Reader) (Release, error) {
 	var release Release
-	err := store.mutate("import", func(state *diskState, policy *modtrust.Snapshot, clock modtrust.Clock, entry *auditEntry) (bool, error) {
+	err := store.mutate("import", func(store Store, state *diskState, policy *modtrust.Snapshot, clock modtrust.Clock, entry *auditEntry) (bool, error) {
 		var policyData []byte
 		if signedPolicy != nil {
 			var err error
@@ -238,6 +248,10 @@ func (store Store) Import(pack, signedPolicy io.Reader) (Release, error) {
 			if err := store.put(data); err != nil {
 				return false, err
 			}
+			if state.PublisherChains == nil {
+				state.PublisherChains = make(map[modtrust.Digest][2]modtrust.CertificateRef)
+			}
+			state.PublisherChains[digest] = verified.PublisherChain
 		}
 		if policyData != nil {
 			if err := store.put(policyData); err != nil {
@@ -317,7 +331,7 @@ func (store Store) verifySet(state diskState, pins []pin, policy *modtrust.Snaps
 }
 
 func (store Store) Activate(exact string) error {
-	return store.mutate("activate", func(state *diskState, policy *modtrust.Snapshot, clock modtrust.Clock, entry *auditEntry) (bool, error) {
+	return store.mutate("activate", func(store Store, state *diskState, policy *modtrust.Snapshot, clock modtrust.Clock, entry *auditEntry) (bool, error) {
 		index := slices.IndexFunc(state.Releases, func(release Release) bool { return !release.Removed && exact == release.Exact() })
 		if index < 0 {
 			return false, reject(modtrust.Incompatible, "select an installed module by exact id@version")
@@ -367,7 +381,7 @@ func (store Store) Activate(exact string) error {
 }
 
 func (store Store) Rollback() error {
-	return store.mutate("rollback", func(state *diskState, policy *modtrust.Snapshot, clock modtrust.Clock, entry *auditEntry) (bool, error) {
+	return store.mutate("rollback", func(store Store, state *diskState, policy *modtrust.Snapshot, clock modtrust.Clock, entry *auditEntry) (bool, error) {
 		if state.Previous == nil {
 			return false, reject(modtrust.Incompatible, "no previous known-good set to restore")
 		}
@@ -387,7 +401,7 @@ func without(pins []pin, id string) []pin {
 }
 
 func (store Store) Remove(id string) error {
-	return store.mutate("remove", func(state *diskState, policy *modtrust.Snapshot, clock modtrust.Clock, entry *auditEntry) (bool, error) {
+	return store.mutate("remove", func(store Store, state *diskState, policy *modtrust.Snapshot, clock modtrust.Clock, entry *auditEntry) (bool, error) {
 		changed := false
 		for index, release := range state.Releases {
 			if release.ID == id && !release.Removed {
@@ -414,6 +428,7 @@ func (store Store) Remove(id string) error {
 
 func (store Store) Load() (Runtime, error) {
 	result := Runtime{Status: Status{Trust: store.Verifier.Status()}}
+	result.Status.RootSPKI, result.Status.Intermediates = store.Verifier.TrustAnchorStatus()
 	if result.Status.Trust == modtrust.Unwired || store.Dir == "" {
 		return result, nil
 	}
@@ -421,11 +436,13 @@ func (store Store) Load() (Runtime, error) {
 		return result, err
 	}
 	state, err := store.read()
-	if err != nil || len(state.Policies) == 0 {
+	if err != nil {
 		return result, err
 	}
-	latest := state.Policies[len(state.Policies)-1]
-	result.Status.PolicySequence = latest.Sequence
+	result.Status.RevocationEpoch, result.Status.RevokedCertificates = state.RevocationEpoch, state.Revoked
+	if len(state.Policies) != 0 {
+		result.Status.PolicySequence = state.Policies[len(state.Policies)-1].Sequence
+	}
 	for _, release := range state.Releases {
 		if !release.Removed {
 			result.Status.Staged = append(result.Status.Staged, release)
@@ -439,12 +456,25 @@ func (store Store) Load() (Runtime, error) {
 	}
 	for index := len(state.Audit) - 1; index >= max(0, len(state.Audit)-20); index-- {
 		entry := state.Audit[index]
-		result.Status.Audit = append(result.Status.Audit, AuditRecord{entry.At, entry.Operation, entry.Actor, entry.Release, entry.PolicySequence})
+		result.Status.Audit = append(result.Status.Audit, AuditRecord{entry.At, entry.Operation, entry.Actor, entry.Release, entry.PolicySequence, entry.RevocationEpoch})
 	}
 	clock := store.clock()
 	policy, err := store.replay(state, clock)
 	if err != nil {
 		return result, err
+	}
+	if policy == nil {
+		return result, nil
+	}
+	store.Verifier = store.Verifier.WithRevocations(state.Revoked)
+	if len(state.Revoked) != 0 {
+		result.Status.RevokedReleases = make(map[string]bool)
+		policyRevoked := errors.Is(store.Verifier.CheckPolicy(policy, clock), modtrust.Revoked)
+		for _, release := range result.Status.Staged {
+			if policyRevoked || store.releaseRevoked(release, state.PublisherChains, clock) {
+				result.Status.RevokedReleases[release.Exact()] = true
+			}
+		}
 	}
 	if err := store.Verifier.CheckPolicy(policy, clock); err != nil {
 		return result, err

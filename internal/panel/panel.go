@@ -251,6 +251,7 @@ func New(deps Deps) http.Handler {
 	mux.HandleFunc("GET /api/model/status", h.apiModelStatus)
 	mux.HandleFunc("POST /api/model/download", h.apiModelDownload)
 	mux.HandleFunc("POST /api/modules/import", h.apiModuleImport)
+	mux.HandleFunc("POST /api/modules/revoke-import", h.apiRevocationImport)
 	mux.HandleFunc("POST /api/modules/change", h.apiModuleChange)
 	mux.HandleFunc("POST /api/decoys/change", h.apiDecoyChange)
 	mux.HandleFunc("GET /api/certificates", h.apiCertificates)

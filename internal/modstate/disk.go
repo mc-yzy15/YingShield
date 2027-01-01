@@ -37,12 +37,15 @@ type pin struct {
 }
 
 type diskState struct {
-	Format   int
-	Policies []policyRef
-	Releases []Release
-	Active   []pin
-	Previous *[]pin
-	Audit    []auditEntry
+	Format          int
+	Policies        []policyRef
+	Releases        []Release
+	Active          []pin
+	Previous        *[]pin
+	Audit           []auditEntry
+	RevocationEpoch uint64                                         `json:",omitempty"`
+	Revoked         []modtrust.CertificateRef                      `json:",omitempty"`
+	PublisherChains map[modtrust.Digest][2]modtrust.CertificateRef `json:",omitempty"`
 }
 
 type auditEntry struct {
@@ -55,6 +58,7 @@ type auditEntry struct {
 	OldActive, NewActive []pin
 	PreviousHash         modtrust.Digest
 	Hash                 modtrust.Digest
+	RevocationEpoch      uint64 `json:",omitempty"`
 }
 
 type envelope struct {
@@ -106,13 +110,22 @@ func (store Store) checkDir() error {
 	return nil
 }
 
+type policyEnvelope struct {
+	Payload      string `json:"payload"`
+	Signature    string `json:"signature"`
+	Leaf         string `json:"leaf_der"`
+	Intermediate string `json:"intermediate_der"`
+}
+
+func EncodePolicy(policy modtrust.SignedPolicy) ([]byte, error) {
+	return json.Marshal(policyEnvelope{
+		base64.StdEncoding.EncodeToString(policy.Payload), base64.StdEncoding.EncodeToString(policy.Signature),
+		base64.StdEncoding.EncodeToString(policy.Chain.LeafDER), base64.StdEncoding.EncodeToString(policy.Chain.IntermediateDER),
+	})
+}
+
 func decodePolicy(data []byte) (modtrust.SignedPolicy, error) {
-	var wire struct {
-		Payload      string `json:"payload"`
-		Signature    string `json:"signature"`
-		Leaf         string `json:"leaf_der"`
-		Intermediate string `json:"intermediate_der"`
-	}
+	var wire policyEnvelope
 	var policy modtrust.SignedPolicy
 	if !modwire.Decode(data, &wire) {
 		return policy, reject(modtrust.ContentMismatch, "invalid signed policy envelope")
@@ -153,19 +166,30 @@ func (store Store) read() (diskState, error) {
 }
 
 func (state diskState) valid() bool {
-	if state.Format != 1 || len(state.Policies) == 0 || len(state.Audit) == 0 || len(state.Policies) > maxPolicies ||
-		len(state.Releases) > maxHistory || len(state.Audit) > maxHistory || len(state.Active) > maxActive ||
+	if state.Format != 1 || (len(state.Policies) == 0 && (state.RevocationEpoch == 0 || len(state.Releases) != 0)) || len(state.Audit) == 0 || len(state.Policies) > maxPolicies ||
+		len(state.Releases) > maxHistory || len(state.PublisherChains) > len(state.Releases) || len(state.Audit) > maxHistory || len(state.Active) > maxActive ||
 		(state.Previous != nil && len(*state.Previous) > maxActive) {
 		return false
 	}
+	if state.RevocationEpoch > modtrust.MaxSequence || (state.RevocationEpoch == 0 && len(state.Revoked) != 0) ||
+		(state.RevocationEpoch != 0 && !modtrust.ValidRevokedCertificates(state.Revoked)) {
+		return false
+	}
 	var previous modtrust.Digest
+	var epoch uint64
 	for _, entry := range state.Audit {
 		if entry.PreviousHash != previous || entry.Hash != entry.digest() {
 			return false
 		}
 		previous = entry.Hash
+		if entry.RevocationEpoch != 0 {
+			if entry.RevocationEpoch <= epoch {
+				return false
+			}
+			epoch = entry.RevocationEpoch
+		}
 	}
-	return true
+	return epoch == state.RevocationEpoch
 }
 
 func (entry auditEntry) digest() modtrust.Digest {
@@ -192,8 +216,10 @@ func (store Store) commit(state diskState, entry auditEntry) error {
 		entry.PreviousHash = state.Audit[len(state.Audit)-1].Hash
 	}
 	entry.NewActive = state.Active
-	latest := state.Policies[len(state.Policies)-1]
-	entry.PolicySequence, entry.PolicyObject = latest.Sequence, latest.Object
+	if len(state.Policies) != 0 {
+		latest := state.Policies[len(state.Policies)-1]
+		entry.PolicySequence, entry.PolicyObject = latest.Sequence, latest.Object
+	}
 	entry.Hash = entry.digest()
 	state.Audit = append(state.Audit, entry)
 	encoded, err := json.Marshal(state)

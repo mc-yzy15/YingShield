@@ -98,6 +98,14 @@ type Verifier struct {
 	anchor     Anchor
 	generation Digest
 	bootstrap  delegations
+	revoked    revocationIndex
+}
+
+func (verifier *Verifier) TrustAnchorStatus() (Digest, []IntermediateAuthorization) {
+	if verifier.Status() != Wired {
+		return "", nil
+	}
+	return verifier.anchor.RootSPKI, slices.Clone(verifier.anchor.Intermediates)
 }
 
 var identifier = regexp.MustCompile(`^[a-z][a-z0-9.-]{0,63}$`)
@@ -138,7 +146,7 @@ func NewVerifier(anchor Anchor) (*Verifier, error) {
 	pool.AddCert(root)
 	return &Verifier{
 		root: root, roots: pool, generation: Sum(encoded), bootstrap: bootstrap,
-		anchor: Anchor{Domain: anchor.Domain, RootSPKI: anchor.RootSPKI, PolicySigningEKU: slices.Clone(anchor.PolicySigningEKU), MinimumPolicySequence: anchor.MinimumPolicySequence},
+		anchor: Anchor{Domain: anchor.Domain, RootSPKI: anchor.RootSPKI, PolicySigningEKU: slices.Clone(anchor.PolicySigningEKU), MinimumPolicySequence: anchor.MinimumPolicySequence, Intermediates: slices.Clone(anchor.Intermediates)},
 	}, nil
 }
 
@@ -233,6 +241,10 @@ func (verifier *Verifier) verifyChain(chain Chain, role Role, now time.Time) (ch
 		!within(leaf, intermediate) || !within(intermediate, verifier.root) {
 		return checkedChain{}, reject(SignerUntrusted, "certificate chain does not match the required role or shape")
 	}
+	leafRef, intermediateRef := Reference(leaf, intermediate), Reference(intermediate, verifier.root)
+	if verifier.CertificateRevoked(leafRef) || verifier.CertificateRevoked(intermediateRef) {
+		return checkedChain{}, reject(Revoked, "signing chain is revoked by the root")
+	}
 	for _, cert := range []*x509.Certificate{leaf, intermediate, verifier.root} {
 		if now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
 			return checkedChain{}, reject(CertExpired, "certificate is outside its validity interval")
@@ -250,7 +262,7 @@ func (verifier *Verifier) verifyChain(chain Chain, role Role, now time.Time) (ch
 		return checkedChain{}, reject(SignerUntrusted, "invalid leaf public key")
 	}
 	return checkedChain{
-		leaf: Reference(leaf, intermediate), intermediate: Reference(intermediate, verifier.root), key: key,
+		leaf: leafRef, intermediate: intermediateRef, key: key,
 		leafSPKI: Sum(leaf.RawSubjectPublicKeyInfo), intermediateSPKI: Sum(intermediate.RawSubjectPublicKeyInfo),
 		notBefore: leaf.NotBefore, notAfter: leaf.NotAfter,
 	}, nil

@@ -32,6 +32,7 @@ import (
 	"github.com/mc-yzy15/YingShield/internal/core"
 	"github.com/mc-yzy15/YingShield/internal/crsdata"
 	"github.com/mc-yzy15/YingShield/internal/events"
+	"github.com/mc-yzy15/YingShield/internal/modtrust"
 	"github.com/mc-yzy15/YingShield/internal/panel"
 	"github.com/mc-yzy15/YingShield/internal/proxy"
 	"github.com/mc-yzy15/YingShield/internal/rules"
@@ -539,6 +540,12 @@ func warnConfigPermissions(path string) {
 }
 
 func main() {
+	var err error
+	moduleTrustVerifier, err = modtrust.EmbeddedVerifier()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "yingshield:", err)
+		os.Exit(1)
+	}
 	if err := run(os.Args[1:], os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "yingshield:", err)
 		os.Exit(1)

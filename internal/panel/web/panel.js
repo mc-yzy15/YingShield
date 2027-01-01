@@ -212,6 +212,11 @@ function initPanel() {
         url = "/api/modules/import";
         if (!values.get("policy").name) values.delete("policy");
         body = values;
+      } else if (kind === "revocation") {
+        url = "/api/modules/revoke-import";
+        headers["Content-Type"] = "application/json";
+        headers["X-YingShield-Confirm-Revocation"] = "yes";
+        body = values.get("bundle");
       } else if (kind === "module") {
         url = "/api/modules/change";
         body = { action, target: form.dataset.target || "" };
@@ -237,7 +242,7 @@ function initPanel() {
         else if (action === "revoke") body.batch = form.dataset.batch;
       }
       if (confirmation && !window.confirm(confirmation)) return;
-      if (kind !== "import") {
+      if (kind !== "import" && kind !== "revocation") {
         body.confirmed = Boolean(confirmation);
         headers["Content-Type"] = "application/json";
         body = JSON.stringify(body);

@@ -53,11 +53,42 @@
 ## 离线签名规则模块
 
 - 面板的实例级「签名模块」可验签导入 `.ysmod`（最多 8 MiB）和可选签名策略（最多 2 MiB），并管理活动集、回滚和卸载。导入只暂存新包；如同时更新策略，运行实例会重新核验活动集。模块状态写入与离线 CLI 共用状态锁。若保存后无法切换运行代，外部模块停用、核心防护继续；检查日志后重读配置或重启。`unwired` 构建无导入或信任绕过入口。
-- `yingshield module status [-config PATH]` 显示信任和活动状态，`module list` 列出已导入的精确发行。构建未注入信任锚时显示 `unwired`，不接受外部模块；配置不能指定模块信任根。
+- `yingshield module status [-config PATH]` 显示根指纹、策略序号、吊销 epoch 和活动状态，`module list` 列出已导入的精确发行。正式构建嵌入生产信任锚，材料损坏时启动报错；配置不能指定模块信任根。
 - 停止实例后运行 `yingshield module import FILE.ysmod --policy POLICY.json`，再运行 `yingshield module activate ID@VERSION`。本地策略仍有效时可省略 `--policy`。策略封套是 JSON 对象，`payload`、`signature`、`leaf_der`、`intermediate_der` 均为标准 Base64；保留签名覆盖的原始策略字节。使用 `module rollback` 恢复上一合格集，或 `module remove ID` 卸载。没有浮动版本，也不会联网找依赖。
 - 激活批准模块声明的作用域类别下当前配置的 zone 或 hostname；之后新增对象不自动授权。MVP 复用 CRS `rules.json`，仅允许读取有界的请求方法和路径。分值接在核心检查之后，不产生独立放行或阻断。构建一旦注入模块信任锚，旧 `.yspack` 安装与运行入口不再启用。
 - 运行实例与离线写操作共用 `state_dir` 锁；保持该目录及其路径由受信任的系统账号控制。启动时重新校验策略与完整制品，当前集失败时仅尝试记录的上一集；状态或策略不可验证则只运行核心。策略过期后，已加载规则也停止贡献分值。过期前离线获取并导入新策略，保留当前状态备份和高水位；不要删除状态来解除拒绝。
 - MVP 只支持与制品同事务刷新策略。状态最多保留 128 份策略和 4096 条审计操作；到达上限时拒绝写入，不静默清除高水位或审计。卸载移除引用，不立即删除内容寻址对象。
+
+### 签发与应急吊销
+
+1. **Muse 在隔离签名机发布。** 路径必须显式指定，`--leaf` 和 `--intermediate` 各传一份 PEM 或 DER 证书。`pack` 从只含载荷的目录计算签名者字段和文件清单；输入使用严格清单 JSON，`signer` 可用空字符串字段占位，`files` 可填 `[]`，两者都会重算。策略的目录必须批准最终已签清单的 SHA-256，而不是草稿摘要；私钥匹配不等于发行获得运行时授权。
+
+   ```sh
+   yingshield module pack --input manifest.json --payload payload/ --key /secure/publisher.pem \
+     --leaf publisher-leaf.crt --intermediate publishing-intermediate.crt --output release.ysmod
+   tar -xOzf release.ysmod manifest.json | sha256sum
+   yingshield module sign-policy --input policy-unsigned.json --key /secure/policy.pem \
+     --leaf policy-leaf.crt --intermediate policy-intermediate.crt --output policy.json
+   ```
+
+2. **Smith 在离线根签名机吊销。** 核对目标证书的 DER SHA-256、签发者 SPKI SHA-256 和证书序列号，登记高于已发行值的新 epoch，按 `docs/MODULE-SYSTEM.md` 第 6.5 节填写 UTC 签发和 180 天到期时间。应急发布建议包含全部应保留的吊销项，覆盖未导入历史的实例。根密钥仅在 Smith 的设备使用，不发送给 Muse 或实例管理员。证书签发继续使用独立运维脚本，不使用额外的 YingShield 工具。
+
+   ```sh
+   yingshield module sign-revocation --input revocation-unsigned.json \
+     --key /offline/root-encrypted.pem --output revocation.json
+   ```
+
+   签名命令支持 PKCS#8 私钥（PEM 或 DER）。加密 PKCS#8 支持 PBES2 / PBKDF2-HMAC-SHA256 / AES-256-CBC；Linux 可在控制终端无回显输入，也可指定 `--passphrase-file /secure/passphrase`（单行；私钥和口令文件权限不开放给组或其他用户）。不接受命令行明文口令，不在磁盘写解密后的密钥，不覆盖现有输出文件。
+
+3. **实例管理员导入并核对。** 在线用已认证面板「签名模块 → 导入根签吊销包」，选文件并确认永久吊销；离线则停服务，使用同一 `state_dir` 导入后重启：
+
+   ```sh
+   yingshield module revoke-import revocation.json --config /etc/yingshield/yingshield.json
+   yingshield module status --config /etc/yingshield/yingshield.json
+   yingshield module list --config /etc/yingshield/yingshield.json
+   ```
+
+   确认 epoch 提升，被吊销项已标记且不在运行活动集，核心防护仍在线。若报告运行代待重载，先保持外置模块停用，查看日志再重读或重启。包过期后不能新导入，但已提交的吊销不失效；不要用更旧备份或删除状态清除吊销。信任链失陷时另外分发经可信发行渠道验证的 hot fix，以摘除失陷授权并引导替换证书；保留当前高水位与吊销集。审计或集合容量耗尽时保持外置模块停用，联系发行方迁移状态，不清空状态恢复服务。
 
 ## 自带证书与 DNS-01
 

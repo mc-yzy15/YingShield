@@ -7,7 +7,11 @@
     {{if eq (printf "%s" .Trust) "unwired"}}<p class="note"><strong>unwired</strong>：信任锚未注入，外部模块拒绝。</p>{{else}}
     <dl class="kv-list">
       <div class="kv"><dt>信任锚</dt><dd>wired（已注入）</dd></div>
+      <div class="kv"><dt>根 SPKI SHA-256</dt><dd class="mono feature-wrap">{{.RootSPKI}}</dd></div>
+      <div class="kv"><dt>引导中间 CA</dt><dd>{{range .Intermediates}}<div class="mono feature-wrap">{{.Role}} · {{.Certificate.DER}}{{if $.RevokedIntermediate .Certificate}} · 已吊销{{end}}</div>{{end}}</dd></div>
       <div class="kv"><dt>已保存的策略序号</dt><dd>{{if .PolicySequence}}{{.PolicySequence}}{{else}}尚未导入{{end}}</dd></div>
+      <div class="kv"><dt>根签吊销 epoch</dt><dd>{{.RevocationEpoch}}</dd></div>
+      {{if .RevokedCertificates}}<div class="kv"><dt>根签吊销证书</dt><dd><details><summary>已吊销 {{len .RevokedCertificates}} 项</summary>{{range .RevokedCertificates}}<div class="mono feature-wrap">{{.DER}} · 签发者 {{.Identity.IssuerSPKI}} / {{.Identity.Serial}}</div>{{end}}</details></dd></div>{{end}}
       <div class="kv"><dt>运行代载入的活动集</dt><dd>{{range .Running}}<div class="mono feature-wrap">{{.Exact}}</div>{{else}}仅核心防护{{end}}</dd></div>
       <div class="kv"><dt>上一活动集</dt><dd>{{if .CanRollback}}{{range .Previous}}<div class="mono feature-wrap">{{.Exact}}</div>{{else}}仅核心防护{{end}}{{else}}无可回滚记录{{end}}</dd></div>
     </dl>
@@ -27,9 +31,9 @@
     {{range .Installed}}<tr>
       <td class="mono feature-wrap">{{.ID}}<br>{{.Version}}</td>
       <td class="mono feature-wrap">{{.Object}}<br>{{.Manifest}}</td>
-      <td>{{if .Selected}}活动集{{else}}已暂存{{end}}</td><td>本地导入 · 外部签名包</td>
+      <td>{{if .Revoked}}已吊销{{else if .Selected}}活动集{{else}}已暂存{{end}}</td><td>本地导入 · 外部签名包</td>
       <td>{{if $.Writable}}<div class="feature-actions">
-        {{if not .Selected}}<form data-feature-form="module" data-action="activate" data-target="{{.Exact}}" data-confirm="将此精确版本加入活动集并替换同 ID 版本；签名规则将影响适用的 Zone 或子域名。继续吗？"><button type="submit" class="btn-quiet">激活</button><span class="form-msg" role="status"></span></form>{{end}}
+        {{if and (not .Selected) (not .Revoked)}}<form data-feature-form="module" data-action="activate" data-target="{{.Exact}}" data-confirm="将此精确版本加入活动集并替换同 ID 版本；签名规则将影响适用的 Zone 或子域名。继续吗？"><button type="submit" class="btn-quiet">激活</button><span class="form-msg" role="status"></span></form>{{end}}
         <form data-feature-form="module" data-action="remove" data-target="{{.ID}}" data-confirm="卸载此 ID 的全部版本；已启用的规则将停止，相关回滚记录可能不可用。继续吗？"><button type="submit" class="btn-quiet danger">卸载</button><span class="form-msg" role="status"></span></form>
       </div>{{end}}</td>
     </tr>{{end}}
@@ -45,9 +49,16 @@
       <div class="form-actions"><button class="btn-primary" type="submit">验签并导入</button><span class="form-msg" role="status"></span></div>
     </form>
   </div>{{end}}
+  {{if .Writable}}<div class="card">
+    <div class="card-head"><h2>导入根签吊销包</h2></div>
+    <form class="form" data-feature-form="revocation" data-confirm="吊销一经导入永久生效，受影响的模块将停用。确认导入吗？">
+      <label>根签吊销包（JSON，最多 2 MiB）<input type="file" name="bundle" accept=".json,application/json" required></label>
+      <div class="form-actions"><button class="btn-primary danger" type="submit">验签并导入吊销包</button><span class="form-msg" role="status"></span></div>
+    </form>
+  </div>{{end}}
   <div class="card"><div class="card-head"><h2>最近模块审计</h2><span class="card-note">最多 20 条已提交变更</span></div>
-    {{if .Audit}}<div class="table-wrap"><table><thead><tr><th>时间 (UTC)</th><th>操作者</th><th>操作</th><th>发行版</th><th>策略序号</th></tr></thead><tbody>
-      {{range .Audit}}<tr><td>{{.At.UTC.Format "2006-01-02 15:04:05"}}</td><td>{{if eq .Actor "panel: administrator credentials"}}管理员凭据操作{{else}}{{.Actor}}{{end}}</td><td>{{.Operation}}</td><td class="mono feature-wrap">{{if .Release.ID}}{{.Release.Exact}}{{else}}—{{end}}</td><td>{{.PolicySequence}}</td></tr>{{end}}
+    {{if .Audit}}<div class="table-wrap"><table><thead><tr><th>时间 (UTC)</th><th>操作者</th><th>操作</th><th>发行版</th><th>策略序号</th><th>吊销 epoch</th></tr></thead><tbody>
+      {{range .Audit}}<tr><td>{{.At.UTC.Format "2006-01-02 15:04:05"}}</td><td>{{if eq .Actor "panel: administrator credentials"}}管理员凭据操作{{else}}{{.Actor}}{{end}}</td><td>{{.Operation}}</td><td class="mono feature-wrap">{{if .Release.ID}}{{.Release.Exact}}{{else}}—{{end}}</td><td>{{.PolicySequence}}</td><td>{{if .RevocationEpoch}}{{.RevocationEpoch}}{{else}}—{{end}}</td></tr>{{end}}
     </tbody></table></div>{{else}}<p class="empty">没有可显示的审计记录。</p>{{end}}
   </div>
 </section>

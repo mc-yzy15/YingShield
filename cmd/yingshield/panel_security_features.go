@@ -47,6 +47,12 @@ func (adapter securityPanel) ImportModule(pack, policy io.Reader) error {
 	})
 }
 
+func (adapter securityPanel) ImportRevocation(bundle io.Reader) error {
+	return adapter.mutateModules("revoke-import", func(store modstate.Store) error {
+		return store.ImportRevocation(bundle)
+	})
+}
+
 func (adapter securityPanel) ChangeModule(action, target string) error {
 	return adapter.mutateModules(action, func(store modstate.Store) error {
 		switch action {
@@ -73,11 +79,20 @@ func (adapter securityPanel) mutateModules(action string, operation func(modstat
 		return panel.FeatureStale
 	}
 	cfg := adapter.config.cfg
-	store := signedModuleStore(cfg, adapter.runtime.state.dir)
+	store := adapter.modules
 	store.PanelLease = adapter.runtime.state.lease
 	err := operation(store)
+	if action == "revoke-import" && errors.Is(err, modtrust.Incompatible) {
+		loaded, loadErr := store.Load()
+		if loadErr != nil || loaded.Status.RevocationEpoch != previous.modules.Status.RevocationEpoch {
+			previous.modules.Disable()
+		}
+	}
 	if err != nil && action != "rollback" {
 		return err
+	}
+	if action == "revoke-import" {
+		previous.modules.Disable()
 	}
 	commit, reloadErr := adapter.runtime.reload(cfg)
 	if reloadErr != nil {
