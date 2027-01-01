@@ -25,6 +25,8 @@
 
 ## 自托管 Canary 接收器
 
+按 Smith 2027-01-02 定版，CE 只接受站点诱饵 `mode`、`preset`、`confirmed` 和接收器 `enabled`、`host`、`confirmed`（实例 `schema_version: 1`）。从旧配置迁移至 CE 时，请移除站点 `decoy.entries` 及实例 `decoy.receiver` 下的 `path`、`port`、`exposure`、`tls_terminated`，按需启用 `standard` 或 `canary` 预设。即使字段值为空或 `false`，也不会被静默忽略；保留细调需要商业版和其诱饵插件。参见 [诱饵插件对接说明](DECOY-PLUGIN.md)。
+
 默认关闭，不新开监听器、不回源，也不会访问瀛光 AI、共享回调服务或任何第三方。先确认接收器和诱饵两条路由都不承载业务；建议另用一个已登记的接收器子域名，不为它配置兜底回源。以下片段与实例其余配置合并，原生 HTTPS 另按「自带证书与 DNS-01」配置 `tls_listen` 和证书：
 
 ```json

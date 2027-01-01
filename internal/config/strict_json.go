@@ -7,6 +7,8 @@ import (
 	"io"
 	"reflect"
 	"strings"
+
+	"github.com/mc-yzy15/YingShield/decoyplugin"
 )
 
 // maxJSONDepth bounds nesting in the config file. A legitimate
@@ -32,39 +34,49 @@ const maxJSONDepth = 100
 //     writing null for a variable it failed to fill produced a
 //     silently unprotected process instead of an error.
 //
-// It substitutes neutral values for unused data before typed decoding.
 // The decoder still enforces unknown-field rejection and field types.
-func checkedConfigJSON(data []byte, presets bool) ([]byte, error) {
+func checkedConfigJSON(data []byte, hasDecoyTuning bool) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	scan := configJSONScan{Decoder: dec, data: data, presets: presets}
+	scan := configJSONScan{Decoder: dec, hasDecoyTuning: hasDecoyTuning}
 	tok, err := dec.Token()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if d, ok := tok.(json.Delim); !ok || d != '{' {
-		return nil, fmt.Errorf("top-level value must be a JSON object, got %s", describeToken(tok))
+		return fmt.Errorf("top-level value must be a JSON object, got %s", describeToken(tok))
 	}
 	if err := scan.scanObjectBody("$", 1, configSchema); err != nil {
-		return nil, err
+		return err
 	}
 	if _, err := dec.Token(); err != io.EOF {
 		if err == nil {
-			return nil, fmt.Errorf("trailing data after JSON value")
+			return fmt.Errorf("trailing data after JSON value")
 		}
-		return nil, err
+		return err
 	}
-	if scan.projected != nil {
-		return append(scan.projected, data[scan.last:]...), nil
-	}
-	return data, nil
+	return nil
 }
 
 type configJSONScan struct {
 	*json.Decoder
-	data, projected []byte
-	last            int
-	presets         bool
+	hasDecoyTuning bool
+}
+
+func checkTuningValue(path string, data json.RawMessage, depth int) error {
+	if data == nil {
+		return nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	scan := configJSONScan{Decoder: decoder}
+	if err := scan.scanValue(path, depth, nil); err != nil {
+		return err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return fmt.Errorf("invalid JSON at %s", path)
+	}
+	return nil
 }
 
 func describeToken(tok json.Token) string {
@@ -102,11 +114,8 @@ func (dec *configJSONScan) scanObjectBody(path string, depth int, node *schemaNo
 			return fmt.Errorf("object key at %s is not a string", path)
 		}
 		folded := strings.ToLower(key)
-		if dec.presets && ignoreDecoyField(node, folded) {
-			if err := dec.discardValue(depth + 1); err != nil {
-				return err
-			}
-			continue
+		if !dec.hasDecoyTuning && isDecoyTuningField(node, folded) {
+			return fmt.Errorf("%s.%s: %w", path, key, decoyplugin.ErrCommercialRequired)
 		}
 		if first, dup := seen[folded]; dup {
 			if first == key {
@@ -133,35 +142,6 @@ func (dec *configJSONScan) scanObjectBody(path string, depth int, node *schemaNo
 	}
 	_, err := dec.Token() // closing brace
 	return err
-}
-
-func (dec *configJSONScan) discardValue(depth int) error {
-	start := int(dec.InputOffset())
-	for start < len(dec.data) && strings.ContainsRune(" :\t\r\n", rune(dec.data[start])) {
-		start++
-	}
-	for nesting := 0; ; {
-		if depth+nesting > maxJSONDepth {
-			return fmt.Errorf("JSON nesting deeper than %d levels", maxJSONDepth)
-		}
-		token, err := dec.Token()
-		if err != nil {
-			return err
-		}
-		switch token {
-		case json.Delim('{'), json.Delim('['):
-			nesting++
-		case json.Delim('}'), json.Delim(']'):
-			nesting--
-		}
-		if nesting == 0 {
-			break
-		}
-	}
-	dec.projected = append(dec.projected, dec.data[dec.last:start]...)
-	dec.projected = append(dec.projected, "null"...)
-	dec.last = int(dec.InputOffset())
-	return nil
 }
 
 // scanValue consumes one JSON value, rejecting nulls and recursing

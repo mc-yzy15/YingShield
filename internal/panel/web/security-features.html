@@ -64,14 +64,6 @@
 </section>
 {{end}}
 
-{{define "decoyEntry"}}
-<div class="feature-entry" data-entry>
-  <label>精确路径<input name="path" data-entry-key maxlength="256" placeholder="/example-decoy" value="{{.Path}}"></label>
-  <label>模板<select name="template_id"><option value="ai-tools-v1">ai-tools-v1 · 合成工具目录</option></select></label>
-  <label>用途<select name="kind"><option value="endpoint">端点诱饵</option><option value="canary" {{if eq .Kind "canary"}}selected{{end}}>Canary</option></select></label>
-</div>
-{{end}}
-
 {{define "decoyDetails"}}
 {{if not .Wired}}<div class="card"><div class="card-head"><h2>AI 诱饵</h2></div><p class="note">unwired：诱饵管理未接线。</p></div>{{end}}
 {{if .Hosts}}<noscript><p class="note">展开主机名查看诱饵状态；写操作需要 JavaScript。</p></noscript>{{end}}
@@ -89,14 +81,11 @@
           <option value="observe" {{if eq (printf "%s" .Mode) "observe"}}selected{{end}}>observe · 仅观察</option>
           <option value="active" {{if eq (printf "%s" .Mode) "active"}}selected{{end}}>active · 启用响应</option>
         </select></label>
-        {{if $.Overrides}}<fieldset class="feature-fields" data-entry-group="entries"><legend>模板路径（最多 8 条）</legend>
-          <p class="note">清空路径即可移除该条。Canary 用途在激活前需要已开启的接收器。</p>
-          {{range .EntrySlots}}{{template "decoyEntry" .}}{{end}}
-        </fieldset>{{else}}
         <label>预设<select name="preset">
           <option value="standard" {{if ne (printf "%s" .Preset) "canary"}}selected{{end}}>标准</option>
           <option value="canary" {{if eq (printf "%s" .Preset) "canary"}}selected{{end}}>Canary（激活前需开启接收器）</option>
-        </select></label>{{end}}
+        </select></label>
+        {{.Controls.Site}}
         <div class="form-actions"><button type="submit" class="btn-primary">保存模式与模板</button><span class="form-msg" role="status"></span></div>
       </form>{{end}}
     </section>
@@ -107,8 +96,7 @@
       {{else if $.ReceiverWritable}}
       <form class="form feature-form" data-feature-form="decoy" data-action="receiver">
         <label class="check"><input type="checkbox" name="enabled" {{if .ReceiverEnabled}}checked{{end}}> 在此主机开启 HTTPS 接收器</label>
-        {{if $.Overrides}}<label>精确路径（留空使用持久化随机路径）<input name="path" maxlength="256" value="{{.ReceiverConfiguredPath}}"></label>
-        <label class="check"><input type="checkbox" name="tls_terminated" {{if .TLSTerminated}}checked{{end}}> 在可信本地代理终止 TLS（YingShield 必须仅监听回环地址）</label>{{end}}
+        {{.Controls.Receiver}}
         <div class="form-actions"><button type="submit" class="btn-quiet">保存接收器</button><span class="form-msg" role="status"></span></div>
       </form>{{else}}<p class="note">无法更改接收器：未接入可写的持久状态。</p>{{end}}
     </section>

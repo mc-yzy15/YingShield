@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/mc-yzy15/YingShield/decoyplugin"
 	"github.com/mc-yzy15/YingShield/internal/decoy"
 	"github.com/mc-yzy15/YingShield/internal/modpkg"
 	"github.com/mc-yzy15/YingShield/internal/modstate"
@@ -54,13 +55,11 @@ type installedModule struct {
 
 type DecoyManager interface {
 	DecoyStatus() DecoysView
-	DecoyOverrides() bool
 	ChangeDecoy(DecoyChange) error
 }
 
 type DecoysView struct {
 	Wired, Writable, CanaryReady, ReceiverWritable bool
-	Overrides                                      bool
 	ReceiverHost                                   string
 	Hosts                                          []DecoyHostView
 }
@@ -73,15 +72,8 @@ type DecoyHostView struct {
 	Batches                                   []decoy.BatchStatus
 	Events                                    []Event
 	RouteStatus, ReceiverStatus, ReceiverPath string
-	ReceiverConfiguredPath                    string
-	ReceiverEnabled, TLSTerminated            bool
-}
-
-func (view DecoyHostView) EntrySlots() []decoy.Entry {
-	if len(view.Entries) >= 8 {
-		return view.Entries
-	}
-	return append(slices.Clone(view.Entries), decoy.Entry{})
+	ReceiverEnabled                           bool
+	Controls                                  decoyplugin.PanelControls
 }
 
 func (view DecoyHostView) CanaryTemplates() []string {
@@ -95,20 +87,17 @@ func (view DecoyHostView) CanaryTemplates() []string {
 }
 
 type DecoyChange struct {
-	Action        string        `json:"action"`
-	Zone          string        `json:"zone"`
-	Host          string        `json:"host"`
-	Confirmed     bool          `json:"confirmed"`
-	Mode          decoy.Mode    `json:"mode"`
-	Preset        decoy.Preset  `json:"preset"`
-	Entries       []decoy.Entry `json:"entries"`
-	Template      string        `json:"template"`
-	Batch         string        `json:"batch"`
-	Enabled       bool          `json:"enabled"`
-	Path          string        `json:"path"`
-	Port          *int          `json:"port"`
-	Exposure      *string       `json:"exposure"`
-	TLSTerminated bool          `json:"tls_terminated"`
+	Action    string       `json:"action"`
+	Zone      string       `json:"zone"`
+	Host      string       `json:"host"`
+	Confirmed bool         `json:"confirmed"`
+	Mode      decoy.Mode   `json:"mode"`
+	Preset    decoy.Preset `json:"preset"`
+	Template  string       `json:"template"`
+	Batch     string       `json:"batch"`
+	Enabled   bool         `json:"enabled"`
+	decoyplugin.SiteFields
+	decoyplugin.ReceiverFields
 }
 
 type FeatureError string
@@ -153,6 +142,9 @@ func FeatureProblem(err error) string {
 	}
 	if errors.Is(err, decoy.ErrConflict) {
 		return "ROUTE_CONFLICT：真实路由或端点清单已占用该路径；原配置保持生效。"
+	}
+	if errors.Is(err, decoyplugin.ErrCommercialRequired) {
+		return "DECOY_COMMERCIAL_REQUIRED：" + decoyplugin.ErrCommercialRequired.Error()
 	}
 	if errors.Is(err, decoy.ErrCanaryCapacity) {
 		return "CANARY_CAPACITY：" + featureMessages[decoy.ErrCanaryCapacity]
@@ -285,18 +277,7 @@ func (h *handler) apiDecoyChange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var change DecoyChange
-	var target any = &change
-	if !h.deps.Decoys.DecoyOverrides() {
-		target = &struct {
-			*DecoyChange
-			Entries       json.RawMessage `json:"entries"`
-			Path          json.RawMessage `json:"path"`
-			Port          json.RawMessage `json:"port"`
-			Exposure      json.RawMessage `json:"exposure"`
-			TLSTerminated json.RawMessage `json:"tls_terminated"`
-		}{DecoyChange: &change}
-	}
-	if !decodeFeatureMutation(w, r, target) {
+	if !decodeFeatureMutation(w, r, &change) {
 		return
 	}
 	message := "变更已生效。"

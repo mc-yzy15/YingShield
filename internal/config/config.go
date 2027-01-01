@@ -19,9 +19,9 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/mc-yzy15/YingShield/decoyplugin"
 	"github.com/mc-yzy15/YingShield/internal/core"
 	"github.com/mc-yzy15/YingShield/internal/decoy"
-	"github.com/mc-yzy15/YingShield/internal/plugin"
 	zonepkg "github.com/mc-yzy15/YingShield/internal/zone"
 )
 
@@ -160,16 +160,20 @@ type Config struct {
 	secretReferences map[string]string
 	psl              *zonepkg.PSL
 	pslPath          string
-	decoyOverrides   bool
+	decoyTuning      decoyplugin.DecoyTuningProvider
 }
 
 // Defaults returns the default configuration: proxy on :8080, panel on
 // loopback :8081, medium protection, filtered ruleset, 64 KiB body
 // inspection limit, no zones yet.
 func Defaults() *Config {
-	var cfg Config
-	schemaDefaults(reflect.ValueOf(&cfg).Elem(), configSchema)
-	return &cfg
+	return DefaultsWithDecoyTuning(nil)
+}
+
+func DefaultsWithDecoyTuning(provider decoyplugin.DecoyTuningProvider) *Config {
+	cfg := &Config{decoyTuning: provider}
+	schemaDefaults(reflect.ValueOf(cfg).Elem(), configSchema)
+	return cfg
 }
 
 // BodyInspectLimitBytes returns the body inspection limit in bytes.
@@ -192,10 +196,10 @@ func (c *Config) BodyInspectLimitBytes() int {
 // Community Edition limits. Unknown fields are rejected so typos in
 // setting names fail loudly instead of being silently ignored.
 func Load(path string) (*Config, error) {
-	return LoadWithLicense(path, nil)
+	return LoadWithDecoyTuning(path, nil)
 }
 
-func LoadWithLicense(path string, license plugin.License) (*Config, error) {
+func LoadWithDecoyTuning(path string, provider decoyplugin.DecoyTuningProvider) (*Config, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("config: path is empty")
 	}
@@ -215,13 +219,10 @@ func LoadWithLicense(path string, license plugin.License) (*Config, error) {
 	// keys (incl. case/escape variants), case-variant spellings of
 	// known keys, explicit nulls and a non-object top level are all
 	// rejected instead of silently absorbed (see strict_json.go).
-	allowOverrides := license != nil && license.Edition() == plugin.EditionCommercial && license.Valid()
-	data, err = checkedConfigJSON(data, !allowOverrides)
-	if err != nil {
+	if err := checkedConfigJSON(data, provider != nil); err != nil {
 		return nil, fmt.Errorf("config: parse %s: %w", path, err)
 	}
-	cfg := Defaults()
-	cfg.decoyOverrides = allowOverrides
+	cfg := DefaultsWithDecoyTuning(provider)
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(cfg); err != nil {
@@ -395,7 +396,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("config: nil config")
 	}
 	c.normalize()
-	c.applyDecoyPresets()
+	if err := c.resolveDecoys(); err != nil {
+		return err
+	}
 	if c.pslPath != c.PSLFile {
 		if err := c.loadPSL("."); err != nil {
 			return err
@@ -505,7 +508,7 @@ func (c *Config) Validate() error {
 			seenHosts[host] = true
 		}
 	}
-	return c.validateDecoyReceiver(listenHost)
+	return c.validateDecoyReceiver()
 }
 
 // validateChallengeSecret checks a configured challenge_secret. The
@@ -605,19 +608,6 @@ func parseListen(field, addr string) (string, int, error) {
 		return "", 0, fmt.Errorf("config: %s %q has invalid host %q", field, addr, host)
 	}
 	return host, n, nil
-}
-
-// isLoopbackListenHost reports whether a canonical listen host (from
-// parseListen) binds loopback only: a loopback IP literal or a
-// localhost name. Wildcards ("", 0.0.0.0, ::), other IPs and other
-// hostnames are not loopback — a hostname that merely resolves to
-// loopback today is not trusted, since resolution can change.
-func isLoopbackListenHost(host string) bool {
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }
 
 // listenHostsOverlap reports whether two listen hosts on the same

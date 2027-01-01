@@ -338,7 +338,7 @@ func (s *configStore) ReloadConfig() (panel.ConfigApplyResult, error) {
 	if s.prepare == nil {
 		return panel.ConfigApplyResult{}, fmt.Errorf("live reload is not available")
 	}
-	next, err := config.LoadWithLicense(s.path, runtimeLicense)
+	next, err := config.LoadWithDecoyTuning(s.path, s.cfg.DecoyTuning())
 	if err != nil {
 		return panel.ConfigApplyResult{}, err
 	}

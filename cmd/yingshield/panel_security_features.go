@@ -4,8 +4,10 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"slices"
 	"time"
 
+	"github.com/mc-yzy15/YingShield/decoyplugin"
 	"github.com/mc-yzy15/YingShield/internal/config"
 	"github.com/mc-yzy15/YingShield/internal/core"
 	"github.com/mc-yzy15/YingShield/internal/decoy"
@@ -105,12 +107,9 @@ func (adapter securityPanel) mutateModules(action string, operation func(modstat
 	return err
 }
 
-func (adapter securityPanel) DecoyOverrides() bool { return adapter.cfg.DecoyOverrides() }
-
 func (adapter securityPanel) DecoyStatus() panel.DecoysView {
 	canaryWritable := adapter.canaries.Writable()
 	view := panel.DecoysView{Wired: true, Writable: adapter.config != nil,
-		Overrides:        adapter.cfg.DecoyOverrides(),
 		ReceiverWritable: adapter.config != nil && adapter.runtime.state.lease != nil,
 		CanaryReady:      adapter.config != nil && canaryWritable && adapter.runtime.state.lease != nil}
 	receiver := adapter.cfg.DecoyReceiver()
@@ -145,8 +144,7 @@ func (adapter securityPanel) DecoyStatus() panel.DecoysView {
 				}
 			}
 			if receiver.Host == site.Host {
-				row.ReceiverEnabled, row.TLSTerminated = receiver.Enabled, receiver.TLSTerminated
-				row.ReceiverPath, row.ReceiverConfiguredPath = receiver.Path, receiver.Path
+				row.ReceiverEnabled = receiver.Enabled
 				if receiver.Enabled {
 					row.ReceiverPath = receiverPath
 					row.ReceiverStatus = "enabled（本机已绑定；未探测外部可达性）"
@@ -157,6 +155,14 @@ func (adapter securityPanel) DecoyStatus() panel.DecoysView {
 						row.ReceiverStatus += " · degraded：Canary 状态不可写，停止签发与验证"
 					}
 				}
+			}
+			if controls, ok := adapter.cfg.DecoyTuning().(decoyplugin.PanelProvider); ok && view.Writable {
+				input := decoyplugin.SiteInput{Zone: zone.Zone, Host: site.Host, Mode: string(row.Mode), Preset: string(row.Preset)}
+				if site.Decoy != nil {
+					input.Confirmed = site.Decoy.Confirmed
+					input.EntryList = slices.Clone(site.Decoy.EntryList)
+				}
+				row.Controls = controls.DecoyControls(decoyplugin.PanelInput{SiteInput: input, Receiver: adapter.cfg.DecoyReceiverInput()})
 			}
 			for _, batch := range batches {
 				if batch.Scope.Zone == zone.Zone && batch.Scope.Host == site.Host {
@@ -193,6 +199,14 @@ func (adapter securityPanel) ChangeDecoy(change panel.DecoyChange) error {
 	if decoySite(store.cfg, change.Zone, change.Host) == nil {
 		return panel.FeatureNotFound
 	}
+	if change.EntryList != nil || change.ReceiverFields.Present() {
+		if store.cfg.DecoyTuning() == nil {
+			return decoyplugin.ErrCommercialRequired
+		}
+		if (change.EntryList != nil && change.Action != "configure") || (change.ReceiverFields.Present() && change.Action != "receiver") {
+			return panel.FeatureInvalid
+		}
+	}
 	if change.Action == "rotate" || change.Action == "revoke" {
 		return adapter.changeCanary(change)
 	}
@@ -203,13 +217,14 @@ func (adapter securityPanel) ChangeDecoy(change panel.DecoyChange) error {
 	switch change.Action {
 	case "configure":
 		site := decoySite(next, change.Zone, change.Host)
-		site.Decoy = &decoy.Config{Mode: change.Mode, Confirmed: change.Mode == decoy.Active && change.Confirmed}
-		if next.DecoyOverrides() {
-			site.Decoy.Entries = change.Entries
+		settings := decoy.Config{Mode: change.Mode, Preset: change.Preset, Confirmed: change.Mode == decoy.Active && change.Confirmed}
+		if site.Decoy != nil {
+			settings.SiteFields = site.Decoy.SiteFields
 		}
-		if len(site.Decoy.Entries) == 0 {
-			site.Decoy.Preset = change.Preset
+		if change.EntryList != nil {
+			settings.SiteFields = change.SiteFields
 		}
+		site.Decoy = &settings
 	case "receiver":
 		receiver := next.DecoyReceiver()
 		if receiver.Enabled && receiver.Host != change.Host {
@@ -219,15 +234,7 @@ func (adapter securityPanel) ChangeDecoy(change panel.DecoyChange) error {
 			return panel.FeatureReadOnly
 		}
 		receiver.Enabled, receiver.Confirmed, receiver.Host = change.Enabled, change.Enabled && change.Confirmed, change.Host
-		if next.DecoyOverrides() {
-			receiver.Path, receiver.TLSTerminated = change.Path, change.TLSTerminated
-			if change.Port != nil {
-				receiver.Port = *change.Port
-			}
-			if change.Exposure != nil {
-				receiver.Exposure = *change.Exposure
-			}
-		}
+		receiver.ReceiverFields = receiver.ReceiverFields.Overlay(change.ReceiverFields)
 		next.Decoy = &decoy.InstanceConfig{SchemaVersion: 1, Receiver: receiver}
 	default:
 		return panel.FeatureInvalid

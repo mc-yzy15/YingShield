@@ -126,9 +126,9 @@ func (snapshot *decoySnapshot) addSite(host string, site core.Site) error {
 		if snapshot.hosts[host] == nil {
 			snapshot.hosts[host] = make(map[string]*decoyRoute, len(site.Decoy.Entries))
 		}
-		template, ok := decoy.Builtin(entry.TemplateID)
-		if !ok {
-			return errors.New("decoy template unavailable")
+		template, err := decoy.RouteTemplate(entry)
+		if err != nil {
+			return err
 		}
 		snapshot.hosts[host][entry.Path] = &decoyRoute{
 			mode: site.Decoy.Mode, entry: entry, template: template, contentLength: template.ContentLength(),

@@ -147,7 +147,6 @@ type receiverStatus struct {
 	Enabled              bool   `json:"enabled"`
 	Initialized          bool   `json:"initialized"`
 	URL                  string `json:"url,omitempty"`
-	Exposure             string `json:"exposure,omitempty"`
 	ExternalReachability string `json:"external_reachability"`
 }
 
@@ -155,14 +154,7 @@ func decoyReceiverStatus(cfg decoy.ReceiverConfig, canaries *decoy.Canaries) rec
 	status := receiverStatus{Enabled: cfg.Enabled, ExternalReachability: "not_observed"}
 	if cfg.Enabled {
 		status.Initialized = canaries != nil
-		status.Exposure = cfg.Exposure
-		if status.Exposure == "" {
-			status.Exposure = "private"
-		}
-		if status.Exposure == "public" {
-			status.ExternalReachability = "unverified"
-		}
-		if path := canaries.ReceiverPath(cfg.Path); path != "" {
+		if path := cfg.RoutePath(canaries); path != "" {
 			status.URL = cfg.URL(path)
 		}
 	}

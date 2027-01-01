@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mc-yzy15/YingShield/decoyplugin"
 	"github.com/mc-yzy15/YingShield/internal/core"
 	"github.com/mc-yzy15/YingShield/internal/decoy"
 	"github.com/mc-yzy15/YingShield/internal/events"
@@ -71,7 +72,7 @@ func TestCanaryReceiverFlowAndUniformResponse(test *testing.T) {
 		test.Fatal("invalid injected JSON")
 	}
 	key, endpoint := document.Canary.Key, document.Canary.URL
-	wantURL := "https://receiver.example.com" + canaries.ReceiverPath("")
+	wantURL := "https://receiver.example.com" + canaries.ReceiverPath()
 	if get.Code != http.StatusOK || get.Body.Len() > decoy.MaxResponseBytes || document.Service != "assistant-tool-registry" ||
 		!strings.HasPrefix(key, decoy.CanaryPrefix) || endpoint != wantURL || get.Header().Get("Cache-Control") != "no-store" {
 		test.Fatal("canary template must preserve the static catalog and advertise only the configured receiver")
@@ -137,7 +138,7 @@ func TestCanaryReceiverFlowAndUniformResponse(test *testing.T) {
 		strings.Count(string(serialized), "canary_first_use") != 1 || strings.Count(string(serialized), "canary_grace_seen") != 1 {
 		test.Fatal("evidence must be redacted and distinguish first use and grace")
 	}
-	occupied = canaries.ReceiverPath("")
+	occupied = canaries.ReceiverPath()
 	stopped := canaryRequest(handler, httptest.NewRequest(http.MethodGet, canaryTemplateURL, nil))
 	if stopped.Code != http.StatusOK || strings.Contains(stopped.Body.String(), `"canary"`) {
 		test.Fatal("receiver conflict did not stop issuance while retaining the static template")
@@ -177,7 +178,7 @@ func TestCanaryReceiverBudgetAndObserve(test *testing.T) {
 	clock := time.Date(2026, time.June, 1, 12, 0, 0, 0, time.UTC)
 	options := proxy.DecoyOptions{
 		Budget: decoy.NewBudget(), Occupied: func(string) bool { return false }, AddEvent: func(events.DecoyEvent) {},
-		Canaries: canaries, Receiver: decoy.ReceiverConfig{Enabled: true, Confirmed: true, Host: "receiver.example.com", Path: "/receive"},
+		Canaries: canaries, Receiver: decoy.ReceiverConfig{Enabled: true, Confirmed: true, Host: "receiver.example.com", Plan: decoyplugin.ReceiverPlan{Path: "/receive"}},
 		ReceiverBudget: decoy.NewBudget(), AlertCanary: func(events.DecoyEvent) { alerts++ }, Now: func() time.Time { return clock },
 	}
 	observe, err := proxy.NewHandlerWithDecoys(canaryZones(decoy.Observe), nil, options)

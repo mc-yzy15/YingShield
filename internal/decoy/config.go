@@ -3,11 +3,11 @@ package decoy
 import (
 	"errors"
 	"fmt"
-	"net"
 	"net/url"
 	"path"
-	"strconv"
 	"strings"
+
+	"github.com/mc-yzy15/YingShield/decoyplugin"
 )
 
 type Mode string
@@ -39,20 +39,17 @@ func (preset Preset) Entries() []Entry {
 }
 
 type Config struct {
-	Mode      Mode    `json:"mode,omitempty"`
-	Preset    Preset  `json:"preset,omitempty"`
-	Confirmed bool    `json:"confirmed,omitempty"`
-	Entries   []Entry `json:"entries,omitempty"`
+	Mode      Mode   `json:"mode,omitempty"`
+	Preset    Preset `json:"preset,omitempty"`
+	Confirmed bool   `json:"confirmed,omitempty"`
+	decoyplugin.SiteFields
+	Entries []Entry `json:"-"`
 }
 
-type Entry struct {
-	Path       string `json:"path"`
-	TemplateID string `json:"template_id"`
-	Kind       string `json:"kind,omitempty"`
-}
+type Entry = decoyplugin.Route
 
 const (
-	CanaryKind     = "canary"
+	CanaryKind     = decoyplugin.CanaryKind
 	ReceiverPrefix = "/_ys/canary/"
 )
 
@@ -62,13 +59,11 @@ type InstanceConfig struct {
 }
 
 type ReceiverConfig struct {
-	Enabled       bool   `json:"enabled,omitempty"`
-	Confirmed     bool   `json:"confirmed,omitempty"`
-	Host          string `json:"host,omitempty"`
-	Path          string `json:"path,omitempty"`
-	Port          int    `json:"port,omitempty"`
-	Exposure      string `json:"exposure,omitempty"`
-	TLSTerminated bool   `json:"tls_terminated,omitempty"`
+	Enabled   bool   `json:"enabled,omitempty"`
+	Confirmed bool   `json:"confirmed,omitempty"`
+	Host      string `json:"host,omitempty"`
+	decoyplugin.ReceiverFields
+	Plan decoyplugin.ReceiverPlan `json:"-"`
 }
 
 func (cfg InstanceConfig) Validate() error {
@@ -79,11 +74,8 @@ func (cfg InstanceConfig) Validate() error {
 }
 
 func (cfg ReceiverConfig) Validate() error {
-	if cfg.Path != "" && !exactPath(cfg.Path) {
-		return errors.New("decoy receiver requires an exact path")
-	}
-	if cfg.Port < 0 || cfg.Port > 65535 || (cfg.Exposure != "" && cfg.Exposure != "private" && cfg.Exposure != "public") {
-		return errors.New("invalid decoy receiver port or exposure")
+	if cfg.Plan.Path != "" && !exactPath(cfg.Plan.Path) {
+		return errors.New("resolved decoy receiver requires an exact path")
 	}
 	if cfg.Enabled && (!cfg.Confirmed || cfg.Host == "") {
 		return errors.New("enabled decoy receiver requires a host and confirmed route ownership")
@@ -92,11 +84,17 @@ func (cfg ReceiverConfig) Validate() error {
 }
 
 func (cfg ReceiverConfig) URL(receiverPath string) string {
-	host := cfg.Host
-	if cfg.Port != 0 && cfg.Port != 443 {
-		host = net.JoinHostPort(host, strconv.Itoa(cfg.Port))
+	if cfg.Plan.Endpoint != nil {
+		return cfg.Plan.Endpoint(receiverPath)
 	}
-	return (&url.URL{Scheme: "https", Host: host, Path: receiverPath}).String()
+	return (&url.URL{Scheme: "https", Host: cfg.Host, Path: receiverPath}).String()
+}
+
+func (cfg ReceiverConfig) RoutePath(store *Canaries) string {
+	if cfg.Plan.Path != "" {
+		return cfg.Plan.Path
+	}
+	return store.ReceiverPath()
 }
 
 func (cfg Config) Enabled() bool { return cfg.Mode == Observe || cfg.Mode == Active }
@@ -128,8 +126,8 @@ func (cfg Config) Validate() error {
 			return fmt.Errorf("decoy entries[%d]: duplicate path", index)
 		}
 		seen[entry.Path] = true
-		if _, ok := Builtin(entry.TemplateID); !ok {
-			return fmt.Errorf("decoy entries[%d]: unknown template_id", index)
+		if _, err := RouteTemplate(entry); err != nil {
+			return fmt.Errorf("decoy route %d: %w", index, err)
 		}
 	}
 	return nil

@@ -227,20 +227,23 @@ function initPanel() {
         body = { action, zone, host };
         if (action === "configure") {
           body.mode = values.get("mode");
-          if (values.has("preset")) body.preset = values.get("preset");
-          const group = form.querySelector("[data-entry-group]");
-          if (group) body[group.dataset.entryGroup] = Array.from(group.querySelectorAll("[data-entry]"))
-            .filter((entry) => entry.querySelector("[data-entry-key]").value.trim())
-            .map((entry) => Object.fromEntries(Array.from(entry.querySelectorAll("[name]"),
-              (field) => [field.name, field.value.trim()])));
+          body.preset = values.get("preset");
           if (body.mode === "active") confirmation = "将对该主机的指定空闲路径返回合成响应；Canary 模板还会签发凭证。真实路由冲突会阻止保存。继续吗？";
         } else if (action === "receiver") {
-          for (const field of form.elements) {
-            if (field.name) body[field.name] = field.type === "checkbox" ? field.checked : field.value.trim();
-          }
+          body.enabled = values.has("enabled");
           if (body.enabled) confirmation = "将在此主机保留一个 HTTPS 路径接收 Canary 提交；接收事件可能触发告警。真实路由冲突会阻止保存。继续吗？";
         } else if (action === "rotate") body.template = form.dataset.template;
         else if (action === "revoke") body.batch = form.dataset.batch;
+        try {
+          for (const field of form.querySelectorAll("[data-extension-json][name]")) {
+            if (field.disabled || !field.value.trim() || Object.hasOwn(body, field.name)) continue;
+            body[field.name] = JSON.parse(field.value);
+          }
+        } catch {
+          message.textContent = "扩展配置必须是有效的 JSON。";
+          message.classList.add("error");
+          return;
+        }
       }
       if (confirmation && !window.confirm(confirmation)) return;
       if (kind !== "import" && kind !== "revocation") {

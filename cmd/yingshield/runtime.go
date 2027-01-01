@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"sync/atomic"
 
+	"github.com/mc-yzy15/YingShield/decoyplugin"
 	"github.com/mc-yzy15/YingShield/internal/certmgr"
 	"github.com/mc-yzy15/YingShield/internal/challenge"
 	"github.com/mc-yzy15/YingShield/internal/config"
@@ -327,6 +328,10 @@ func (r *runtime) build(cfg *config.Config) (*generation, *certmgr.Manager, erro
 	featureStore, _ := r.panelStore.(*configStore)
 	features := securityPanel{runtime: r, config: featureStore, cfg: cfg, health: health,
 		canaries: state.canaries, modules: moduleStore, running: moduleRuntime}
+	var decoyScript string
+	if provider, ok := cfg.DecoyTuning().(decoyplugin.PanelScriptProvider); ok {
+		decoyScript = provider.DecoyPanelScript()
+	}
 	panelHandler := panel.New(panel.Deps{
 		Stats: adapter, Events: adapter, Metrics: state.observability,
 		Runtime:       panelRuntime,
@@ -335,6 +340,7 @@ func (r *runtime) build(cfg *config.Config) (*generation, *certmgr.Manager, erro
 		Models:        newPanelModels(cfg.AIDefense),
 		SignedModules: features,
 		Decoys:        features,
+		DecoyScript:   decoyScript,
 		Config:        r.panelStore,
 		MigrationPreview: func(path string) (any, error) {
 			return nginxmig.ParseFileWithOptions(path, nginxmig.ParseOptions{ConfineToRoot: true, AllowSelfSigned: cfg.TLS.AllowSelfSigned})

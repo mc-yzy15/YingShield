@@ -124,7 +124,6 @@ func (c *Config) resolveSecrets() error {
 }
 
 func (c Config) ForStorage() Config {
-	c.storeDecoyPresets()
 	for field, target := range c.secretFields() {
 		if ref, ok := c.secretReferences[field]; ok {
 			*target = ref

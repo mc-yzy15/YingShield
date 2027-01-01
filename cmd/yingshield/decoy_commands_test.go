@@ -18,15 +18,15 @@ import (
 
 const canaryConfig = `{
   "listen": "127.0.0.1:8080", "ruleset": "off",
+  "tls_listen": "127.0.0.1:8443",
+  "tls_files": {"cert_file":"cert.pem", "key_file":"key.pem"},
   "decoy": {"schema_version": 1, "receiver": {
-    "enabled": true, "confirmed": true, "host": "receiver.example.com", "tls_terminated": true
+    "enabled": true, "confirmed": true, "host": "receiver.example.com"
   }},
   "zones": [{"zone": "example.com", "sites": [
     {"host": "receiver.example.com", "locations": [{"path": "/health", "modifier": "=", "return": {"code": 200}}]},
     {"host": "preview.example.com", "locations": [{"path": "/health", "modifier": "=", "return": {"code": 200}}],
-      "decoy": {"mode": "active", "confirmed": true,
-      "entries": [{"path": "/catalog", "template_id": "ai-tools-v1", "kind": "canary"}]
-    }}
+      "decoy": {"mode": "active", "confirmed": true, "preset": "canary"}}
   ]}]
 }`
 
@@ -40,7 +40,6 @@ func writeCanaryConfig(test *testing.T, content string) string {
 }
 
 func TestDecoyCLIStateAndWriterLock(test *testing.T) {
-	useTestDecoyLicense(test)
 	var output bytes.Buffer
 	off := writeCanaryConfig(test, `{}`)
 	if err := run([]string{"decoy", "receiver", "status", "-config", off}, &output); err != nil ||
@@ -89,9 +88,8 @@ func TestDecoyCLIStateAndWriterLock(test *testing.T) {
 }
 
 func TestDecoyRuntimeAlertsWithoutBusinessDecision(test *testing.T) {
-	useTestDecoyLicense(test)
 	path := writeCanaryConfig(test, canaryConfig)
-	cfg, err := config.LoadWithLicense(path, runtimeLicense)
+	cfg, err := config.Load(path)
 	if err != nil {
 		test.Fatal(err)
 	}
@@ -128,8 +126,11 @@ func TestDecoyRuntimeAlertsWithoutBusinessDecision(test *testing.T) {
 	if status := submit(backend, "192.0.2.1:42222"); status != http.StatusUnauthorized || state.observability.canaryAlerts.Load() != 0 {
 		test.Fatal("an untrusted peer used forwarded headers to assert TLS")
 	}
-	if status := submit(backend, "127.0.0.1:42222"); status != http.StatusUnauthorized || state.observability.canaryAlerts.Load() != 1 {
-		test.Fatal("trusted local TLS termination did not reach the configured alert channel")
+	if status := submit(backend, "127.0.0.1:42222"); status != http.StatusUnauthorized || state.observability.canaryAlerts.Load() != 0 {
+		test.Fatal("CE accepted plaintext from loopback")
+	}
+	if status := submit(document.Canary.URL, "127.0.0.1:42222"); status != http.StatusUnauthorized || state.observability.canaryAlerts.Load() != 1 {
+		test.Fatal("HTTPS submission did not reach the configured alert channel")
 	}
 	items, err := json.Marshal((panelAdapter{store: state.events, decoys: state.decoyEvents}).Events(10))
 	if err != nil || !bytes.Contains(items, []byte(`"priority":"high"`)) || !bytes.Contains(items, []byte(`"fingerprint":`)) ||
@@ -167,15 +168,13 @@ func TestDecoyRuntimeAlertsWithoutBusinessDecision(test *testing.T) {
 func TestDecoyReceiverConfigRejectsUnsafeDeployment(test *testing.T) {
 	for name, replacement := range map[string][2]string{
 		"no-confirmation": {`"confirmed": true, "host"`, `"confirmed": false, "host"`},
-		"no-tls":          {`"tls_terminated": true`, `"tls_terminated": false`},
-		"exposed-backend": {`127.0.0.1:8080`, `0.0.0.0:8080`},
-		"external-host":   {`"host": "receiver.example.com",`, `"host": "other.example.net",`},
-		"acme-conflict":   {`"tls_terminated": true`, `"tls_terminated": true, "path": "/.well-known/acme-challenge/value"`},
-		"unsupported":     {`"tls_terminated": true`, `"capture_on_business": true`},
+		"no-tls":          {`"tls_listen": "127.0.0.1:8443",`, `"tls_listen": "",`},
+		"external-host":   {`"host": "receiver.example.com"`, `"host": "other.example.net"`},
+		"unsupported":     {`"host": "receiver.example.com"`, `"host": "receiver.example.com", "capture_on_business": true`},
 	} {
 		test.Run(name, func(subtest *testing.T) {
 			path := writeCanaryConfig(subtest, strings.Replace(canaryConfig, replacement[0], replacement[1], 1))
-			if _, err := config.LoadWithLicense(path, testDecoyLicense{}); err == nil {
+			if _, err := config.Load(path); err == nil {
 				subtest.Fatal("unsafe receiver configuration was accepted")
 			}
 		})

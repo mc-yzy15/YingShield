@@ -53,7 +53,7 @@ func TestCanaryBatchLifecycleAndRestart(t *testing.T) {
 	if firstUses.Load() != 1 {
 		t.Fatalf("first-use alerts: %d", firstUses.Load())
 	}
-	path := store.ReceiverPath("")
+	path := store.ReceiverPath()
 	firstBatch := store.Status(now)[0].Batch
 	rotateAt := now.Add(time.Hour)
 	secondBatch, err := store.Rotate(scope, rotateAt)
@@ -65,7 +65,7 @@ func TestCanaryBatchLifecycleAndRestart(t *testing.T) {
 		t.Fatal("rotation did not replace the active credential")
 	}
 	reopened, err := decoy.OpenCanaries(dir, true)
-	if err != nil || reopened.ReceiverPath("") != path {
+	if err != nil || reopened.ReceiverPath() != path {
 		t.Fatalf("receiver path did not survive restart: %v", err)
 	}
 	if restored, err := reopened.Issue(scope, rotateAt); err != nil || restored != second {

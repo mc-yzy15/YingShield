@@ -177,6 +177,8 @@
 
 **第二切片：** 开启实例 `decoy.receiver` 后，激活的 Canary 预设在 GET 的静态 JSON 根对象增加 `canary.api_key` 和 `canary.endpoint`；HEAD 不发放，观察模式不注入。接收器使用持久化随机路径，只接收专用路由的无体 `POST` Bearer。首用记本地高优先级事件和告警；重放不逐条告警。此切片固定批次粒度、轮换 24 小时、宽限 48 小时，不捕获业务路径；事件落盘留存、Webhook、会话水印和签发密钥轮换未实装。部署见 `docs/OPERATIONS.md`。
 
+**版本边界（Smith 2027-01-02 定版）：** 以上预设与基础 Canary 留在 CE；逐条路径、模板和接收器细调由商业构建注入，详见 [诱饵插件对接说明](DECOY-PLUGIN.md)。
+
 ### 7.2 事件和留存
 
 沿用 `events.Store` 的 `Add` / `Query` 与 `events.Event` 字段；不把现有 `Record` 直接用于需脱敏的诱饵事件，因为它会从 `RequestContext` 复制 IP、路径等字段。为已识别的 Canary 请求同时审查通用访问日志、代理错误、面板导出、告警和 AI 输入，避免另一个记录器绕过脱敏。

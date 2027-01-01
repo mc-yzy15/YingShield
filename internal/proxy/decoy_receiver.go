@@ -3,10 +3,11 @@ package proxy
 import (
 	"errors"
 	"net/http"
-	"net/netip"
+	"net/url"
 	"strings"
 	"time"
 
+	"github.com/mc-yzy15/YingShield/decoyplugin"
 	"github.com/mc-yzy15/YingShield/internal/core"
 	"github.com/mc-yzy15/YingShield/internal/decoy"
 	"github.com/mc-yzy15/YingShield/internal/events"
@@ -43,7 +44,7 @@ func (snapshot *decoySnapshot) bindReceiver(zones []core.ZoneConfig, handler *Ha
 	if route == nil || !route.site.valid {
 		return errors.New("decoy receiver requires a valid configured site")
 	}
-	path := snapshot.Canaries.ReceiverPath(cfg.Path)
+	path := cfg.RoutePath(snapshot.Canaries)
 	if snapshot.Occupied(path) || snapshot.hosts[host][path] != nil {
 		return decoy.ErrConflict
 	}
@@ -55,7 +56,13 @@ func (snapshot *decoySnapshot) bindReceiver(zones []core.ZoneConfig, handler *Ha
 		}
 	}
 	cfg.Host = host
-	snapshot.receiver = &canaryReceiver{host: host, path: path, zone: route.zone, url: cfg.URL(path)}
+	endpoint := cfg.URL(path)
+	parsed, err := url.Parse(endpoint)
+	if err != nil || parsed.Scheme != "https" || parsed.Hostname() != host || parsed.Path != path ||
+		parsed.RawPath != "" || parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.User != nil {
+		return errors.New("decoy receiver endpoint must be HTTPS and match the bound host and path")
+	}
+	snapshot.receiver = &canaryReceiver{host: host, path: path, zone: route.zone, url: endpoint}
 	return nil
 }
 
@@ -127,11 +134,12 @@ func (snapshot *decoySnapshot) receiveCanary(request *http.Request, now time.Tim
 	if len(request.Header.Values("Content-Type")) > 1 || len(request.Header.Values("User-Agent")) > 1 {
 		return
 	}
-	if request.TLS == nil {
-		addr, _ := netip.ParseAddr(peer)
-		if !snapshot.Receiver.TLSTerminated || !addr.IsLoopback() {
+	if accept := snapshot.Receiver.Plan.AcceptTransport; accept != nil {
+		if !accept(decoyplugin.ReceiverTransport{TLS: request.TLS != nil, PeerIP: peer}) {
 			return
 		}
+	} else if request.TLS == nil {
+		return
 	}
 	authorization := request.Header.Values("Authorization")
 	if len(authorization) != 1 || len(authorization[0]) > len("Bearer ")+decoy.MaxCanaryBytes {

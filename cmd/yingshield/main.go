@@ -5,7 +5,7 @@
 // Community Edition protects one zone with up to ten hostnames and
 // exposes only coarse protection-level presets. Fine-grained settings
 // and commercial modules live in a separate private repository and
-// plug in through internal/core and internal/plugin contracts.
+// plug in through internal/plugin and decoyplugin contracts.
 package main
 
 import (
@@ -26,6 +26,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mc-yzy15/YingShield/decoyplugin"
 	"github.com/mc-yzy15/YingShield/internal/aidefense"
 	"github.com/mc-yzy15/YingShield/internal/certmgr"
 	"github.com/mc-yzy15/YingShield/internal/config"
@@ -34,7 +35,6 @@ import (
 	"github.com/mc-yzy15/YingShield/internal/events"
 	"github.com/mc-yzy15/YingShield/internal/modtrust"
 	"github.com/mc-yzy15/YingShield/internal/panel"
-	"github.com/mc-yzy15/YingShield/internal/plugin"
 	"github.com/mc-yzy15/YingShield/internal/proxy"
 	"github.com/mc-yzy15/YingShield/internal/rules"
 	"github.com/mc-yzy15/YingShield/internal/statefile"
@@ -43,7 +43,7 @@ import (
 // version is overridden at release time via -ldflags -X main.version=...
 var version = "0.1.0-dev"
 
-var runtimeLicense plugin.License
+var runtimeDecoyTuning decoyplugin.DecoyTuningProvider
 
 const defaultConfigPath = "yingshield.json"
 
@@ -390,11 +390,11 @@ func serveServers(ctx context.Context, stop context.CancelFunc, servers ...*http
 }
 
 func loadConfig(path string, explicit bool) (*config.Config, error) {
-	cfg, err := config.LoadWithLicense(path, runtimeLicense)
+	cfg, err := config.LoadWithDecoyTuning(path, runtimeDecoyTuning)
 	if err != nil {
 		if !explicit && errors.Is(err, os.ErrNotExist) {
 			slog.Warn("no config file, using defaults with no protected zone", "path", path)
-			cfg = config.Defaults()
+			cfg = config.DefaultsWithDecoyTuning(runtimeDecoyTuning)
 			return cfg, cfg.Validate()
 		}
 		return nil, err

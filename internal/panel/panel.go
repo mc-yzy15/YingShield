@@ -165,6 +165,7 @@ type Deps struct {
 	Models        ModelManager
 	SignedModules SignedModuleManager
 	Decoys        DecoyManager
+	DecoyScript   string
 	// MigrationPreview parses an nginx configuration tree on the
 	// host and returns the migration preview report (read-only;
 	// includes confined to the import root). Nil disables the
@@ -260,6 +261,9 @@ func New(deps Deps) http.Handler {
 	mux.HandleFunc("GET /credits", h.credits)
 	mux.HandleFunc("GET /static/panel.css", staticAsset("text/css; charset=utf-8", panelCSS))
 	mux.HandleFunc("GET /static/panel.js", staticAsset("text/javascript; charset=utf-8", panelJS))
+	if deps.DecoyScript != "" {
+		mux.HandleFunc("GET /api/decoys/extension.js", staticAsset("text/javascript; charset=utf-8", []byte(deps.DecoyScript)))
+	}
 	for name, body := range vendorAssets {
 		mux.HandleFunc("GET /static/vendor/"+name, staticAsset(vendorContentType(name), body))
 	}
@@ -811,6 +815,7 @@ type pageData struct {
 	CanReloadConfig bool
 	SignedModules   SignedModulesView
 	Decoys          DecoysView
+	HasDecoyScript  bool
 	// SampleData marks preview renders with sample data so they
 	// can never be mistaken for live traffic. Always false in
 	// production rendering.
@@ -861,6 +866,7 @@ func (h *handler) data() pageData {
 		CanReloadConfig: h.canReloadConfig(),
 		SignedModules:   h.signedModulesView(),
 		Decoys:          h.decoysView(),
+		HasDecoyScript:  h.deps.DecoyScript != "",
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"html/template"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,32 +13,64 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mc-yzy15/YingShield/decoyplugin"
 	"github.com/mc-yzy15/YingShield/internal/config"
 	"github.com/mc-yzy15/YingShield/internal/decoy"
 	"github.com/mc-yzy15/YingShield/internal/endpoint"
 	"github.com/mc-yzy15/YingShield/internal/panel"
-	"github.com/mc-yzy15/YingShield/internal/plugin"
 )
 
 const decoyTestPath = "/api/assistant/tools"
 const decoyTestToken = "decoy-panel-test-token-1234567890"
 
-type testDecoyLicense struct{}
+type testDecoyTuning struct{}
 
-func (testDecoyLicense) Valid() bool             { return true }
-func (testDecoyLicense) Edition() plugin.Edition { return plugin.EditionCommercial }
-func (testDecoyLicense) Zones() int              { return 1 }
-
-func useTestDecoyLicense(t *testing.T) {
-	t.Helper()
-	previous := runtimeLicense
-	runtimeLicense = testDecoyLicense{}
-	t.Cleanup(func() { runtimeLicense = previous })
+func (testDecoyTuning) ResolveSite(input decoyplugin.SiteInput) ([]decoyplugin.Route, error) {
+	var fields []struct {
+		Path string `json:"path"`
+		Kind string `json:"kind"`
+	}
+	if err := json.Unmarshal(input.EntryList, &fields); err != nil {
+		return nil, err
+	}
+	var routes []decoyplugin.Route
+	for _, field := range fields {
+		route := decoyplugin.Route{Path: field.Path, TemplateID: "ai-tools-v1", Kind: field.Kind}
+		if field.Kind == decoyplugin.CanaryKind {
+			route.TemplateID = "test-canary"
+			route.TemplateBody = `{"fixture":"plugin-template"}`
+		}
+		routes = append(routes, route)
+	}
+	return routes, nil
 }
+
+func (testDecoyTuning) ResolveReceiver(input decoyplugin.ReceiverInput) (decoyplugin.ReceiverPlan, error) {
+	if string(input.Path) != `"/my-receiver"` || string(input.Port) != `8443` {
+		return decoyplugin.ReceiverPlan{}, errors.New("unexpected receiver test data")
+	}
+	return decoyplugin.ReceiverPlan{
+		Path: "/my-receiver",
+		Endpoint: func(path string) string {
+			return "https://" + input.Host + ":8443" + path
+		},
+		AcceptTransport: func(transport decoyplugin.ReceiverTransport) bool {
+			return transport.TLS && transport.PeerIP == "192.0.2.44"
+		},
+	}, nil
+}
+
+func (testDecoyTuning) DecoyControls(decoyplugin.PanelInput) decoyplugin.PanelControls {
+	return decoyplugin.PanelControls{
+		Site:     template.HTML(`<textarea name="entries" data-extension-json aria-label="Fixture site editor"></textarea>`),
+		Receiver: template.HTML(`<input name="path" data-extension-json aria-label="Fixture receiver editor">`),
+	}
+}
+
+func (testDecoyTuning) DecoyPanelScript() string { return `"fixture-extension";` }
 
 func startDecoyRuntime(t *testing.T, mode decoy.Mode) (http.Handler, http.Handler, *runtimeState, func(decoy.Mode, string) error) {
 	t.Helper()
-	useTestDecoyLicense(t)
 	file := filepath.Join(t.TempDir(), "yingshield.json")
 	write := func(mode decoy.Mode, entryPath string) {
 		t.Helper()
@@ -50,7 +83,7 @@ func startDecoyRuntime(t *testing.T, mode decoy.Mode) (http.Handler, http.Handle
 		}
 	}
 	write(mode, decoyTestPath)
-	cfg, err := config.LoadWithLicense(file, runtimeLicense)
+	cfg, err := config.LoadWithDecoyTuning(file, testDecoyTuning{})
 	if err != nil {
 		t.Fatal(err)
 	}

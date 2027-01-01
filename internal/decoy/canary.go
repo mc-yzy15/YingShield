@@ -41,8 +41,7 @@ type Scope struct {
 }
 
 func (scope Scope) valid() bool {
-	_, known := Builtin(scope.Template)
-	return known && validScopeName(scope.Zone) && validScopeName(scope.Host)
+	return validTemplateID(scope.Template) && validScopeName(scope.Zone) && validScopeName(scope.Host)
 }
 
 func validScopeName(name string) bool {
@@ -269,9 +268,9 @@ func (store *Canaries) save(disk canaryDisk) error {
 	return nil
 }
 
-func (store *Canaries) ReceiverPath(configured string) string {
-	if configured != "" || store == nil {
-		return configured
+func (store *Canaries) ReceiverPath() string {
+	if store == nil {
+		return ""
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()

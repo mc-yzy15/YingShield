@@ -21,7 +21,7 @@ func TestStrictJSONRejectsAmbiguousShapes(t *testing.T) {
 		"duplicate escaped key": `{"listen":":8080","\u006cisten":":8081"}`,
 	}
 	for name, data := range bad {
-		if _, err := checkedConfigJSON([]byte(data), true); err == nil {
+		if err := checkedConfigJSON([]byte(data), false); err == nil {
 			t.Errorf("%s: expected error for %s", name, data)
 		}
 	}
@@ -32,7 +32,7 @@ func TestStrictJSONRejectsAmbiguousShapes(t *testing.T) {
 		`{"unknown_future_field":{"nested":[1,2]}}`,
 	}
 	for _, data := range good {
-		if _, err := checkedConfigJSON([]byte(data), true); err != nil {
+		if err := checkedConfigJSON([]byte(data), false); err != nil {
 			t.Errorf("unexpected error for %s: %v", data, err)
 		}
 	}

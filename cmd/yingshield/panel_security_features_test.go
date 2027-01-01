@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mc-yzy15/YingShield/decoyplugin"
 	"github.com/mc-yzy15/YingShield/internal/config"
 	"github.com/mc-yzy15/YingShield/internal/decoy"
 	"github.com/mc-yzy15/YingShield/internal/statefile"
@@ -19,22 +21,22 @@ func TestDecoyPanelLiveConfigurationAndCanaryLifecycle(t *testing.T) {
 	t.Run("custom", func(t *testing.T) { testDecoyPanelLifecycle(t, true) })
 }
 
-func testDecoyPanelLifecycle(t *testing.T, overrides bool) {
+func testDecoyPanelLifecycle(t *testing.T, injected bool) {
 	t.Helper()
-	transport := `"tls_listen":"127.0.0.1:8443","tls_files":{"cert_file":"cert.pem","key_file":"key.pem"},`
-	if overrides {
-		useTestDecoyLicense(t)
-		transport = ""
+	var provider decoyplugin.DecoyTuningProvider
+	if injected {
+		provider = testDecoyTuning{}
 	}
 	path := writeCanaryConfig(t, `{
-	  "listen":"127.0.0.1:8080", `+transport+` "ruleset":"off", "panel_token":"`+decoyTestToken+`",
+	  "listen":"127.0.0.1:8080", "tls_listen":"127.0.0.1:8443","tls_files":{"cert_file":"cert.pem","key_file":"key.pem"},
+	  "ruleset":"off", "panel_token":"`+decoyTestToken+`",
 	  "ai_defense":{"mode":"off","endpoint_discovery":true,"unknown_api_policy":"score"},
 	  "zones":[{"zone":"example.com","sites":[
 	    {"host":"example.com","locations":[{"path":"/business","modifier":"=","return":{"code":200,"text":"origin"}}]},
 	    {"host":"receiver.example.com","locations":[{"path":"/health","modifier":"=","return":{"code":200}}]}
 	  ]}]
 	}`)
-	cfg, err := config.LoadWithLicense(path, runtimeLicense)
+	cfg, err := config.LoadWithDecoyTuning(path, provider)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,49 +90,87 @@ func testDecoyPanelLifecycle(t *testing.T, overrides bool) {
 	}
 	const base = `{"zone":"example.com","host":"example.com",`
 	page := dashboard()
-	for _, field := range []string{`name="path"`, `name="template_id"`, `name="kind"`, `name="tls_terminated"`} {
-		if strings.Contains(page, field) != overrides {
+	for _, field := range []string{`Fixture site editor`, `Fixture receiver editor`, `data-extension-json`} {
+		if strings.Contains(page, field) != injected {
 			t.Errorf("unexpected control visibility for %s", field)
 		}
 	}
-	if strings.Contains(page, `name="preset"`) == overrides {
+	if !strings.Contains(page, `name="preset"`) || strings.Contains(page, `name="template_id"`) || strings.Contains(page, `name="tls_terminated"`) {
 		t.Fatal("unexpected preset selector visibility")
 	}
-	if !overrides {
+	const scriptPath = "/api/decoys/extension.js"
+	script := request("GET", scriptPath, "", "")
+	if strings.Contains(page, scriptPath) != injected || (script.Code == 200) != injected ||
+		strings.Contains(script.Body.String(), "fixture-extension") != injected {
+		t.Fatalf("unexpected extension script: %d %s", script.Code, script.Body)
+	}
+	if !injected {
 		post(base+`"action":"configure","mode":"active","confirmed":true}`, 200, `"OK"`)
 		if response := decoyRequest(proxyHandler, "GET", "/api/ai-tools", "192.0.2.4"); response.Code != http.StatusOK ||
 			!strings.Contains(response.Body.String(), `"assistant-tool-registry"`) || strings.Contains(response.Body.String(), decoy.CanaryPrefix) {
 			t.Fatalf("standard preset did not serve a static response: %d %q", response.Code, response.Body)
 		}
 	}
-	template := `,"preset":"canary","entries":{"ignored":null}}`
-	if overrides {
-		template = `,"entries":[{"path":"/catalog","template_id":"ai-tools-v1","kind":"canary"}]}`
+	template := `,"preset":"canary"}`
+	entryPath, templateID := "/catalog", "ai-tools-v1"
+	const receiver = `{"zone":"example.com","host":"receiver.example.com","action":"receiver","enabled":true,"confirmed":true`
+	if injected {
+		template = `,"preset":"standard","entries":[{"path":"/plugin-catalog","kind":"canary"}]}`
+		entryPath, templateID = "/plugin-catalog", "test-canary"
+		post(base+`"action":"configure","mode":"observe","entries":null}`, 422, "INVALID")
+		post(receiver+`,"path":"/my-receiver","port":8443}`, 200, `"OK"`)
+	} else {
+		post(receiver+`,"path":"/my-receiver"}`, 422, "Smith 定版")
+		post(receiver+`}`, 200, `"OK"`)
 	}
 	post(base+`"action":"configure","mode":"observe"`+template, 200, `"OK"`)
-	if observed := decoyRequest(proxyHandler, "GET", "/catalog", "192.0.2.5"); observed.Code != http.StatusNotFound {
+	if observed := decoyRequest(proxyHandler, "GET", entryPath, "192.0.2.5"); observed.Code != http.StatusNotFound {
 		t.Fatalf("observe took over a route: %d %q", observed.Code, observed.Body)
 	}
 	if !strings.Contains(dashboard(), "would_match") {
 		t.Fatal("host event missing from the dashboard")
 	}
-	post(`{"zone":"example.com","host":"receiver.example.com","action":"receiver","enabled":true,"path":"/my-receiver","tls_terminated":true,"confirmed":true}`, 200, `"OK"`)
 	post(base+`"action":"configure","mode":"active","confirmed":true`+template, 200, `"OK"`)
-	active := decoyRequest(proxyHandler, "GET", "/catalog", "192.0.2.6")
+	active := decoyRequest(proxyHandler, "GET", entryPath, "192.0.2.6")
 	if active.Code != http.StatusOK || !strings.Contains(active.Body.String(), decoy.CanaryPrefix) {
 		t.Fatalf("active route did not serve a canary template: %d", active.Code)
 	}
-	if strings.Contains(active.Body.String(), "/my-receiver") != overrides {
-		t.Fatal("unexpected receiver path in issued Canary URL")
+	if strings.Contains(active.Body.String(), "https://receiver.example.com:8443/my-receiver") != injected ||
+		strings.Contains(active.Body.String(), `"fixture":"plugin-template"`) != injected {
+		t.Fatal("unexpected template or advertised receiver URL")
+	}
+	if injected {
+		var document struct {
+			Canary struct {
+				Key string `json:"api_key"`
+				URL string `json:"endpoint"`
+			} `json:"canary"`
+		}
+		if err := json.Unmarshal(active.Body.Bytes(), &document); err != nil || document.Canary.Key == "" {
+			t.Fatal("plugin route did not issue a valid Canary response")
+		}
+		callback := httptest.NewRequest(http.MethodPost, document.Canary.URL, nil)
+		callback.Header.Set("Authorization", "Bearer "+document.Canary.Key)
+		response := httptest.NewRecorder()
+		proxyHandler.ServeHTTP(response, callback)
+		if state.observability.canaryAlerts.Load() != 0 {
+			t.Fatal("plugin receiver ignored the injected transport policy")
+		}
+		callback.RemoteAddr = "192.0.2.44:12345"
+		response = httptest.NewRecorder()
+		proxyHandler.ServeHTTP(response, callback)
+		if response.Code != http.StatusUnauthorized || state.observability.canaryAlerts.Load() != 1 {
+			t.Fatalf("plugin receiver route did not handle the callback: %d", response.Code)
+		}
 	}
 	before, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if overrides {
+	if injected {
 		post(base+`"action":"configure","mode":"active","confirmed":true,"entries":[{"path":"/business","template_id":"ai-tools-v1"}]}`, 409, "ROUTE_CONFLICT")
 	} else {
-		post(base+`"action":"configure","mode":"active","confirmed":true,"preset":"canary","entries":[{"path":"/business","template_id":"unrecognized"}]}`, 200, `"OK"`)
+		post(base+`"action":"configure","mode":"active","confirmed":true,"preset":"canary","entries":[{"path":"/business","template_id":"unrecognized"}]}`, 422, "DECOY_COMMERCIAL_REQUIRED")
 		if bytes.Contains(before, []byte(`"entries"`)) || bytes.Contains(before, []byte("/my-receiver")) {
 			t.Fatal("unexpected persisted override")
 		}
@@ -142,10 +182,14 @@ func testDecoyPanelLifecycle(t *testing.T, overrides bool) {
 	if _, err := store.ReloadConfig(); err != nil {
 		t.Fatal(err)
 	}
+	if response := decoyRequest(proxyHandler, "GET", entryPath, "192.0.2.9"); response.Code != http.StatusOK ||
+		!strings.Contains(response.Body.String(), decoy.CanaryPrefix) {
+		t.Fatalf("reload lost the resolved route: %d %s", response.Code, response.Body)
+	}
 	if response := decoyRequest(proxyHandler, "GET", "/business", "192.0.2.7"); response.Body.String() != "origin" {
 		t.Fatal("decoy changed real route")
 	}
-	post(base+`"action":"rotate","template":"ai-tools-v1","confirmed":true}`, 200, `"OK"`)
+	post(base+`"action":"rotate","template":"`+templateID+`","confirmed":true}`, 200, `"OK"`)
 	var current, grace string
 	for _, batch := range state.canaries.Status(time.Now()) {
 		switch batch.State {
@@ -165,7 +209,7 @@ func testDecoyPanelLifecycle(t *testing.T, overrides bool) {
 	}
 	post(base+`"action":"configure","mode":"off"`+template, 200, `"OK"`)
 	post(`{"zone":"example.com","host":"receiver.example.com","action":"receiver","enabled":false}`, 200, `"OK"`)
-	if response := decoyRequest(proxyHandler, "GET", "/catalog", "192.0.2.8"); response.Code != http.StatusNotFound {
+	if response := decoyRequest(proxyHandler, "GET", entryPath, "192.0.2.8"); response.Code != http.StatusNotFound {
 		t.Fatal("off did not stop decoy handling")
 	}
 }
