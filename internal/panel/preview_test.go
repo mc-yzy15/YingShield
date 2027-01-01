@@ -72,55 +72,61 @@ func TestGeneratePreview(t *testing.T) {
 	h := &handler{deps: Deps{
 		Stats:  fakeStats{Stats{TotalRequests: 128430, Allowed: 105312, Blocked: 14120, Challenged: 6420, RateLimited: 2578, Logged: 0, UniqueIPs: 8934}},
 		Events: &fakeEvents{events: events},
-		AI: fakeAI{AIStatus{
-			Enabled: true, Mode: "local", Provider: "local heuristic fallback",
-			Model: "classifier", Degraded: true,
-			DegradedReason:   "local heuristic fallback (BERT engine not yet wired)",
-			FailMode:         "fail_challenge",
-			UnknownAPIPolicy: "challenge",
-			EndpointCount:    42, ShadowEndpointCount: 3,
-			ResourceSummary: "Estimated resource use (local classifier): ~439 MB one-time model download, ~700 MB memory while loaded, capped at 1 CPU core (estimate).",
-			Triggered:       3210, Calls: 1980, CacheHits: 1230, BudgetRejected: 12,
-			Errors: 4, Timeouts: 2, Blocks: 640, Challenges: 890,
-		}},
-		Series: fakeSeries{buckets},
-		Geo: fakeGeo{GeoSnapshot{
-			Source:      "offline GeoIP database (sample)",
-			ServerKnown: true, ServerLabel: "样例服务器 · 北京",
-			ServerLat: 39.9, ServerLon: 116.4, UnknownCount: 137,
-			Origins: []GeoOrigin{
-				{Country: "United States", CountryCode: "US", Lat: 39.8, Lon: -98.6, Count: 4210},
-				{Country: "Russia", CountryCode: "RU", Lat: 60.0, Lon: 90.0, Count: 2980},
-				{Country: "Netherlands", CountryCode: "NL", Lat: 52.2, Lon: 5.3, Count: 1875},
-				{Country: "Germany", CountryCode: "DE", Lat: 51.1, Lon: 10.4, Count: 1240},
-				{Country: "Vietnam", CountryCode: "VN", Lat: 14.1, Lon: 108.3, Count: 860},
-				{Country: "Brazil", CountryCode: "BR", Lat: -14.2, Lon: -51.9, Count: 540},
-				{Country: "India", CountryCode: "IN", Lat: 21.1, Lon: 78.4, Count: 430},
+		Runtime: fakeRuntime{RuntimeSnapshot{
+			AI: AIStatus{
+				Enabled: true, Mode: "local", Provider: "local heuristic fallback",
+				Model: "classifier", Degraded: true,
+				DegradedReason:   "local heuristic fallback (BERT engine not yet wired)",
+				FailMode:         "fail_challenge",
+				UnknownAPIPolicy: "challenge",
+				EndpointCount:    42, ShadowEndpointCount: 3,
+				ResourceSummary: "Estimated resource use (local classifier): ~439 MB one-time model download, ~700 MB memory while loaded, capped at 1 CPU core (estimate).",
+				Triggered:       3210, Calls: 1980, CacheHits: 1230, BudgetRejected: 12,
+				Errors: 4, Timeouts: 2, Blocks: 640, Challenges: 890,
+			},
+			Series:      buckets,
+			SeriesWired: true,
+			Geo: GeoSnapshot{
+				Configured:  true,
+				Source:      "offline GeoIP database (sample)",
+				ServerKnown: true, ServerLabel: "样例服务器 · 北京",
+				ServerLat: 39.9, ServerLon: 116.4, UnknownCount: 137,
+				Origins: []GeoOrigin{
+					{Country: "United States", CountryCode: "US", Lat: 39.8, Lon: -98.6, Count: 4210},
+					{Country: "Russia", CountryCode: "RU", Lat: 60.0, Lon: 90.0, Count: 2980},
+					{Country: "Netherlands", CountryCode: "NL", Lat: 52.2, Lon: 5.3, Count: 1875},
+					{Country: "Germany", CountryCode: "DE", Lat: 51.1, Lon: 10.4, Count: 1240},
+					{Country: "Vietnam", CountryCode: "VN", Lat: 14.1, Lon: 108.3, Count: 860},
+					{Country: "Brazil", CountryCode: "BR", Lat: -14.2, Lon: -51.9, Count: 540},
+					{Country: "India", CountryCode: "IN", Lat: 21.1, Lon: 78.4, Count: 430},
+				},
+			},
+			System: SystemStatus{
+				Version: "v0.1.0-preview", UptimeSeconds: 3*86400 + 5*3600,
+				Listen: ":8080", PanelListen: "127.0.0.1:8081",
+				Ruleset: "filtered", OwnRuleCount: 38, CRSRuleCount: 124, CRSVersion: crsVersion,
+				RateLimitPerWindow: 300, RateWindowSeconds: 60, ChallengeDifficulty: 18,
+				EventCapacity: 10000, EventRetained: 6420, EventDropped: 0,
 			},
 		}},
-		Endpoints: fakeEndpoints{EndpointSnapshot{
-			Endpoints: []EndpointView{
-				{Method: "GET", Path: "/api/products", Source: "openapi", Observations: 5210, LastSeen: now},
-				{Method: "POST", Path: "/api/orders", Source: "learned", Observations: 1830, LastSeen: now},
-				{Method: "POST", Path: "/api/login", Source: "openapi", Observations: 940, LastSeen: now},
+		Inventory: fakeInventory{InventorySnapshot{
+			Endpoints: EndpointSnapshot{
+				Endpoints: []EndpointView{
+					{Method: "GET", Path: "/api/products", Source: "openapi", Observations: 5210, LastSeen: now},
+					{Method: "POST", Path: "/api/orders", Source: "learned", Observations: 1830, LastSeen: now},
+					{Method: "POST", Path: "/api/login", Source: "openapi", Observations: 940, LastSeen: now},
+				},
+				Candidates: []CandidateView{
+					{Method: "GET", Path: "/api/internal/metrics", Count: 17, Sources: 2, LastSeen: now},
+				},
 			},
-			Candidates: []CandidateView{
-				{Method: "GET", Path: "/api/internal/metrics", Count: 17, Sources: 2, LastSeen: now},
-			},
+			Certificates: CertificateSnapshot{Configured: true, Certificates: []CertificateView{
+				{Domains: []string{"example.com", "www.example.com"}, Issuer: "Sample CA", Source: "acme",
+					NotBefore: now.Add(-30 * 24 * time.Hour), NotAfter: now.Add(60 * 24 * time.Hour)},
+				{Domains: []string{"api.example.com"}, Issuer: "Sample CA", Source: "acme",
+					NotBefore: now.Add(-80 * 24 * time.Hour), NotAfter: now.Add(10 * 24 * time.Hour)},
+			}},
 		}},
-		System: fakeSystem{SystemStatus{
-			Version: "v0.1.0-preview", UptimeSeconds: 3*86400 + 5*3600,
-			Listen: ":8080", PanelListen: "127.0.0.1:8081",
-			Ruleset: "filtered", OwnRuleCount: 38, CRSRuleCount: 124, CRSVersion: crsVersion,
-			RateLimitPerWindow: 300, RateWindowSeconds: 60, ChallengeDifficulty: 18,
-			EventCapacity: 10000, EventRetained: 6420, EventDropped: 0,
-		}},
-		Certificates: fakeCertificates{CertificateSnapshot{Certificates: []CertificateView{
-			{Domains: []string{"example.com", "www.example.com"}, Issuer: "Sample CA", Source: "acme",
-				NotBefore: now.Add(-30 * 24 * time.Hour), NotAfter: now.Add(60 * 24 * time.Hour)},
-			{Domains: []string{"api.example.com"}, Issuer: "Sample CA", Source: "acme",
-				NotBefore: now.Add(-80 * 24 * time.Hour), NotAfter: now.Add(10 * 24 * time.Hour)},
-		}}},
 		Config:  store,
 		Zone:    "example.com",
 		Level:   "medium",
@@ -164,22 +170,6 @@ func TestGeneratePreview(t *testing.T) {
 		t.Logf("wrote %s (%d bytes)", path, len(out))
 	}
 }
-
-type fakeSeries struct{ buckets []SeriesBucket }
-
-func (f fakeSeries) Series() []SeriesBucket { return f.buckets }
-
-type fakeEndpoints struct{ snap EndpointSnapshot }
-
-func (f fakeEndpoints) EndpointSnapshot() EndpointSnapshot { return f.snap }
-
-type fakeCertificates struct{ snap CertificateSnapshot }
-
-func (f fakeCertificates) CertificateSnapshot() CertificateSnapshot { return f.snap }
-
-type fakeSystem struct{ status SystemStatus }
-
-func (f fakeSystem) SystemStatus() SystemStatus { return f.status }
 
 // inlinePreview makes the page self-contained and forces a theme.
 // Light: drop the dark media blocks. Dark: unwrap the dark token

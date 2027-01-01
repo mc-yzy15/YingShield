@@ -16,6 +16,9 @@ type fakeCertManager struct {
 }
 
 func (f *fakeCertManager) CertificateSnapshot() CertificateSnapshot { return f.snap }
+func (f *fakeCertManager) Inventory() InventorySnapshot {
+	return InventorySnapshot{Certificates: f.snap}
+}
 func (f *fakeCertManager) ObtainCertificate(host string) error {
 	if f.err != nil {
 		return f.err
@@ -26,7 +29,7 @@ func (f *fakeCertManager) ObtainCertificate(host string) error {
 
 func certPanelHandler(mgr *fakeCertManager) http.Handler {
 	return New(Deps{
-		Certificates: mgr,
+		Inventory: mgr,
 		Config: &fakeConfig{snap: ConfigSnapshot{
 			Configured: true, Zone: "example.com", MaxSites: MaxSites,
 			Sites: []SiteView{{Host: "www.example.com", Upstream: "http://127.0.0.1:8080"}},
@@ -51,6 +54,7 @@ func postObtain(t *testing.T, h http.Handler, body, csrf string) *httptest.Respo
 
 func TestCertificateObtainEndpoint(t *testing.T) {
 	mgr := &fakeCertManager{snap: CertificateSnapshot{
+		Configured:   true,
 		Certificates: []CertificateView{},
 		ACME: &ACMEStatus{
 			Enabled: true, CA: "letsencrypt", Challenge: "http-01",
@@ -92,6 +96,7 @@ func TestCertificateObtainNotWired(t *testing.T) {
 
 func TestCertificateSnapshotSanitizesACME(t *testing.T) {
 	mgr := &fakeCertManager{snap: CertificateSnapshot{
+		Configured: true,
 		Certificates: []CertificateView{{
 			Domains: []string{"WWW.Example.com"}, Issuer: "Test CA",
 			NotAfter: time.Now().Add(60 * 24 * time.Hour), Source: "acme:letsencrypt",
@@ -104,7 +109,7 @@ func TestCertificateSnapshotSanitizesACME(t *testing.T) {
 			}},
 		},
 	}}
-	h := &handler{deps: Deps{Certificates: mgr}}
+	h := &handler{deps: Deps{Inventory: mgr}}
 	snap := h.certificateSnapshot()
 	if !snap.Configured || snap.ACME == nil || !snap.ACME.CanObtain {
 		t.Fatalf("snapshot = %+v, want configured with can_obtain derived from wiring", snap)

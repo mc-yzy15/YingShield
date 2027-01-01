@@ -163,7 +163,14 @@ func (a endpointAdapter) EndpointSnapshot() panel.EndpointSnapshot {
 
 // ---- Certificate inventory / issuance ----
 
-// certAdapter bridges certmgr.Manager to panel.CertificateManager:
+// certificateSource supplies the certificate inventory to the
+// panel's inventory adapter. cmd owns this seam: certAdapter adds
+// the obtain trigger, fileCertificate only reports the loaded leaf.
+type certificateSource interface {
+	CertificateSnapshot() panel.CertificateSnapshot
+}
+
+// certAdapter bridges certmgr.Manager into the panel's inventory:
 // the stored-certificate inventory (public metadata only — private
 // keys never leave the cache directory) plus per-host issuance
 // state, and the panel's obtain trigger.
@@ -207,13 +214,77 @@ func (a certAdapter) ObtainCertificate(host string) error {
 	return a.manager.ObtainAsync(host)
 }
 
+// ---- Cohesive panel runtime / inventory adapters ----
+
+// runtimeAdapter assembles the panel's runtime snapshot from the
+// already-built cmd adapters. geo may be nil when the attack map is
+// off; the adapter then reports it unconfigured instead of inventing
+// points. Trend buckets stay unwired on purpose: there is no
+// persistent time-series store, so the panel derives labelled hourly
+// buckets from the recent-events sample.
+type runtimeAdapter struct {
+	system systemAdapter
+	ai     aiStatusAdapter
+	geo    geoSource
+}
+
+func (a runtimeAdapter) Runtime() panel.RuntimeSnapshot {
+	rt := panel.RuntimeSnapshot{
+		System: a.system.SystemStatus(),
+		AI:     a.ai.AIStatus(),
+		Geo:    panel.GeoSnapshot{Configured: false, Origins: []panel.GeoOrigin{}, WindowHours: 24},
+	}
+	if a.geo != nil {
+		geo := a.geo.GeoSnapshot()
+		// The provider is wired: report it configured even if the
+		// underlying aggregator snapshot left the flag at its zero
+		// value.
+		geo.Configured = true
+		rt.Geo = geo
+	}
+	return rt
+}
+
+// inventoryAdapter assembles the panel's inventory snapshot from the
+// endpoint registry and the optional certificate source.
+type inventoryAdapter struct {
+	endpoints    endpointAdapter
+	certificates certificateSource
+}
+
+func (a inventoryAdapter) Inventory() panel.InventorySnapshot {
+	snap := panel.InventorySnapshot{
+		Endpoints: a.endpoints.EndpointSnapshot(),
+	}
+	if a.certificates != nil {
+		snap.Certificates = a.certificates.CertificateSnapshot()
+	} else {
+		snap.Certificates = panel.CertificateSnapshot{
+			Configured:   false,
+			Certificates: []panel.CertificateView{},
+		}
+	}
+	return snap
+}
+
+// obtainableInventoryAdapter adds the panel's certificate-obtain
+// trigger when the wired certificate source supports issuance.
+type obtainableInventoryAdapter struct {
+	inventoryAdapter
+	obtainer panel.CertificateObtainer
+}
+
+func (a obtainableInventoryAdapter) ObtainCertificate(host string) error {
+	return a.obtainer.ObtainCertificate(host)
+}
+
 // ---- Coarse configuration store ----
 
 type configStore struct {
 	mu      sync.Mutex
 	path    string
 	cfg     *config.Config
-	prepare func(current, next *config.Config) (commit func(), err error)
+	prepare func(next *config.Config) (commit func(), err error)
 }
 
 func newConfigStore(path string, cfg *config.Config) *configStore {
@@ -226,56 +297,7 @@ func newConfigStore(path string, cfg *config.Config) *configStore {
 func (s *configStore) Config() panel.ConfigSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return snapshotConfig(s.cfg)
-}
-
-// snapshotConfig renders the coarse, secret-free panel view of cfg,
-// filling the same defaults config.normalize would, so an
-// unvalidated zero field never displays as a plausible preset.
-func snapshotConfig(cfg *config.Config) panel.ConfigSnapshot {
-	snap := panel.ConfigSnapshot{
-		Configured:           true,
-		Level:                string(cfg.Level),
-		Ruleset:              string(cfg.Ruleset),
-		Sites:                []panel.SiteView{},
-		MaxSites:             config.MaxSites,
-		AIEnabled:            cfg.AIDefense.Enabled,
-		AIMode:               string(cfg.AIDefense.Mode),
-		AIModelTier:          string(cfg.AIDefense.ModelTier),
-		EndpointDiscovery:    cfg.AIDefense.EndpointDiscovery,
-		UnknownAPIPolicy:     string(cfg.AIDefense.UnknownAPIPolicy),
-		BodyInspectLimitKB:   cfg.BodyInspectLimitBytes() / 1024,
-		StrictBodyInspection: cfg.StrictBodyInspection,
-		GeoProvider:          geoProviderName(cfg),
-		TrustProxy:           cfg.TrustProxy,
-		TrustedProxyHops:     cfg.TrustedProxyHops,
-		Warnings:             append([]string(nil), cfg.Warnings...),
-	}
-	if snap.Level == "" {
-		snap.Level = string(core.LevelMedium)
-	}
-	if snap.Ruleset == "" {
-		snap.Ruleset = string(config.RulesetFiltered)
-	}
-	if snap.AIMode == "" {
-		snap.AIMode = string(config.AIModeLocal)
-	}
-	if snap.AIModelTier == "" {
-		snap.AIModelTier = string(config.AIModelClassifier)
-	}
-	if snap.UnknownAPIPolicy == "" {
-		snap.UnknownAPIPolicy = string(config.UnknownAPIChallenge)
-	}
-	if snap.TrustProxy && snap.TrustedProxyHops == 0 {
-		snap.TrustedProxyHops = config.DefaultTrustedProxyHops
-	}
-	if len(cfg.Zones) > 0 {
-		snap.Zone = cfg.Zones[0].Zone
-		for _, site := range cfg.Zones[0].Sites {
-			snap.Sites = append(snap.Sites, panel.SiteView{Host: site.Host, Upstream: site.Upstream})
-		}
-	}
-	return snap
+	return config.PanelView(s.cfg)
 }
 
 func (s *configStore) ApplyConfig(patch panel.ConfigPatch) (panel.ConfigApplyResult, error) {
@@ -284,45 +306,30 @@ func (s *configStore) ApplyConfig(patch panel.ConfigPatch) (panel.ConfigApplyRes
 	if strings.TrimSpace(s.path) == "" {
 		return panel.ConfigApplyResult{}, fmt.Errorf("no config file path is configured; the panel is read-only")
 	}
-	merged := *s.cfg
-	zones, err := json.Marshal(merged.Zones)
-	if err != nil {
-		return panel.ConfigApplyResult{}, fmt.Errorf("cannot copy configured zones")
-	}
-	merged.Zones = nil
-	if err := json.Unmarshal(zones, &merged.Zones); err != nil {
-		return panel.ConfigApplyResult{}, fmt.Errorf("cannot copy configured zones")
-	}
-	// Load-time warnings described entries dropped from the old
-	// file; the written file contains only the merged config, so
-	// they do not carry over.
-	merged.Warnings = nil
-	if err := mergePatch(&merged, patch); err != nil {
-		return panel.ConfigApplyResult{}, err
-	}
-	if err := merged.Validate(); err != nil {
-		return panel.ConfigApplyResult{}, err
-	}
-	commit, err := s.prepareConfig(&merged)
+	merged, err := config.ApplyPatch(s.cfg, patch)
 	if err != nil {
 		return panel.ConfigApplyResult{}, err
 	}
-	if err := writeConfigAtomic(s.path, &merged); err != nil {
+	commit, err := s.prepareConfig(merged)
+	if err != nil {
 		return panel.ConfigApplyResult{}, err
 	}
-	s.cfg = &merged
+	if err := writeConfigAtomic(s.path, merged); err != nil {
+		return panel.ConfigApplyResult{}, err
+	}
+	s.cfg = merged
 	if commit == nil {
-		return panel.ConfigApplyResult{RestartRequired: true, Message: "configuration saved; restart YingShield", Config: snapshotConfig(s.cfg)}, nil
+		return panel.ConfigApplyResult{RestartRequired: true, Message: "configuration saved; restart YingShield", Config: config.PanelView(s.cfg)}, nil
 	}
 	commit()
-	return panel.ConfigApplyResult{Config: snapshotConfig(s.cfg)}, nil
+	return panel.ConfigApplyResult{Config: config.PanelView(s.cfg)}, nil
 }
 
 func (s *configStore) prepareConfig(next *config.Config) (func(), error) {
 	if s.prepare == nil {
 		return nil, nil
 	}
-	return s.prepare(s.cfg, next)
+	return s.prepare(next)
 }
 
 func (s *configStore) ReloadConfig() (panel.ConfigApplyResult, error) {
@@ -338,112 +345,13 @@ func (s *configStore) ReloadConfig() (panel.ConfigApplyResult, error) {
 	if len(next.Warnings) != 0 {
 		return panel.ConfigApplyResult{}, fmt.Errorf("config reload rejected: %s", next.Warnings[0])
 	}
-	commit, err := s.prepare(s.cfg, next)
+	commit, err := s.prepare(next)
 	if err != nil {
 		return panel.ConfigApplyResult{}, err
 	}
 	s.cfg = next
 	commit()
-	return panel.ConfigApplyResult{Config: snapshotConfig(next)}, nil
-}
-
-// mergePatch applies the coarse panel patch to cfg in place. Only
-// fields the patch carries change; everything else (listen
-// addresses, secrets, panel token) is preserved untouched.
-func mergePatch(cfg *config.Config, patch panel.ConfigPatch) error {
-	if patch.Level != nil {
-		cfg.Level = core.ProtectionLevel(*patch.Level)
-	}
-	if patch.Ruleset != nil {
-		cfg.Ruleset = config.RulesetPreset(*patch.Ruleset)
-	}
-	if patch.Zone != nil || patch.Sites != nil {
-		if err := mergeZoneSites(cfg, patch); err != nil {
-			return err
-		}
-	}
-	if patch.AIEnabled != nil {
-		cfg.AIDefense.Enabled = *patch.AIEnabled
-	}
-	if patch.AIMode != nil {
-		cfg.AIDefense.Mode = config.AIMode(*patch.AIMode)
-	}
-	if patch.AIModelTier != nil {
-		cfg.AIDefense.ModelTier = config.AIModelTier(*patch.AIModelTier)
-	}
-	if patch.EndpointDiscovery != nil {
-		cfg.AIDefense.EndpointDiscovery = *patch.EndpointDiscovery
-	}
-	if patch.UnknownAPIPolicy != nil {
-		cfg.AIDefense.UnknownAPIPolicy = config.UnknownAPIPolicy(*patch.UnknownAPIPolicy)
-	}
-	if patch.BodyInspectLimitKB != nil {
-		cfg.BodyInspectLimitKB = *patch.BodyInspectLimitKB
-	}
-	if patch.StrictBodyInspection != nil {
-		cfg.StrictBodyInspection = *patch.StrictBodyInspection
-	}
-	if patch.TrustProxy != nil && !*patch.TrustProxy {
-		// Turning trust off is the operator's explicit intent; a
-		// hop count carried along by the form is stale, and
-		// config.Validate would reject hops>0 with trust off as a
-		// silently ignored setting. Zero it so the saved file says
-		// exactly what will run. (A hops-only patch while trust is
-		// already off still fails Validate, honestly.)
-		cfg.TrustProxy = false
-		cfg.TrustedProxyHops = 0
-	} else {
-		if patch.TrustProxy != nil {
-			cfg.TrustProxy = *patch.TrustProxy
-		}
-		if patch.TrustedProxyHops != nil {
-			cfg.TrustedProxyHops = *patch.TrustedProxyHops
-		}
-	}
-	return nil
-}
-
-// mergeZoneSites handles the zone/hostname part of a patch.
-// Community Edition has exactly one zone, so the patch addresses
-// that zone: renaming it keeps its sites (Validate then rejects
-// hosts that fall outside the new zone), a sites list replaces the
-// zone's hostnames wholesale (the panel always sends the full
-// list), and clearing the zone together with an empty sites list
-// removes protection for the zone entirely.
-func mergeZoneSites(cfg *config.Config, patch panel.ConfigPatch) error {
-	zone := ""
-	if len(cfg.Zones) > 0 {
-		zone = cfg.Zones[0].Zone
-	}
-	if patch.Zone != nil {
-		zone = strings.TrimSpace(*patch.Zone)
-	}
-	var sites []core.Site
-	if patch.Sites != nil {
-		existing := make(map[string]core.Site)
-		if len(cfg.Zones) > 0 {
-			for _, site := range cfg.Zones[0].Sites {
-				existing[site.Host] = site
-			}
-		}
-		sites = make([]core.Site, 0, len(*patch.Sites))
-		for _, s := range *patch.Sites {
-			site := existing[strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s.Host)), ".")]
-			site.Host, site.Upstream = s.Host, s.Upstream
-			sites = append(sites, site)
-		}
-	} else if len(cfg.Zones) > 0 {
-		sites = cfg.Zones[0].Sites
-	}
-	if zone == "" {
-		if len(sites) > 0 {
-			return fmt.Errorf("set a zone before adding sites: hostnames must belong to the protected zone")
-		}
-		cfg.Zones = nil
-		return nil
-	}
-	cfg.Zones = []core.ZoneConfig{{Zone: zone, Sites: sites}}
-	return nil
+	return panel.ConfigApplyResult{Config: config.PanelView(next)}, nil
 }
 
 // writeConfigAtomic persists cfg as JSON to path atomically: write
@@ -499,13 +407,4 @@ func writeConfigAtomic(path string, cfg *config.Config) error {
 		_ = d.Close()
 	}
 	return nil
-}
-
-// geoProviderName renders the configured geo preset for the panel
-// snapshot (never the API key).
-func geoProviderName(cfg *config.Config) string {
-	if cfg.Geo.Provider == "" {
-		return string(config.GeoProviderOffline)
-	}
-	return string(cfg.Geo.Provider)
 }

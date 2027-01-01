@@ -10,10 +10,6 @@ import (
 	"time"
 )
 
-type fakeGeo struct{ snap GeoSnapshot }
-
-func (f fakeGeo) GeoSnapshot() GeoSnapshot { return f.snap }
-
 type fakeConfig struct {
 	snap    ConfigSnapshot
 	applied []ConfigPatch
@@ -169,7 +165,8 @@ func TestConfigNotWiredIsReadOnly(t *testing.T) {
 }
 
 func TestGeoSnapshotSanitization(t *testing.T) {
-	h := New(Deps{Geo: fakeGeo{GeoSnapshot{
+	h := New(Deps{Runtime: fakeRuntime{RuntimeSnapshot{Geo: GeoSnapshot{
+		Configured:  true,
 		Source:      "离线数据库 DB-IP Lite（本地解析）",
 		Attribution: "IP Geolocation by DB-IP", AttributionURL: "https://db-ip.com",
 		ServerKnown: true, ServerLabel: "Beijing", ServerLat: 39.9, ServerLon: 116.4,
@@ -180,7 +177,7 @@ func TestGeoSnapshotSanitization(t *testing.T) {
 			{Country: "<script>", Lat: 10, Lon: 10, Count: 3}, // escaped on render
 		},
 		UnknownCount: 5,
-	}}})
+	}}}})
 	body := get(t, h, "/").Body.String()
 	for _, want := range []string{"攻击地图", "United States", "离线解析，IP 不离开本机", "IP Geolocation by DB-IP", "https://db-ip.com", "地理未知"} {
 		if !strings.Contains(body, want) {

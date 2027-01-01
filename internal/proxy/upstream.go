@@ -341,52 +341,6 @@ func maxTime(first, second time.Time) time.Time {
 	return second
 }
 
-// --- per-attempt state ---
-
-type attemptContextKey struct{}
-
-// attemptState carries one upstream attempt's outcome from the
-// ReverseProxy hooks back to the dispatch loop, which decides
-// whether proxy_next_upstream retries another server.
-type attemptState struct {
-	vars   *varContext
-	eff    *compiledOptions
-	server *poolServer
-
-	allowRetry    bool // another attempt may follow; suppress the error response
-	failed        bool
-	err           error
-	status        int
-	accelRedirect string
-	revalidated   bool
-
-	cacheKey        string
-	revalidate      *cacheEntry
-	staleEntry      *cacheEntry
-	useStale        bool
-	noStore         bool
-	cacheUses       int
-	headConvert     bool
-	errorSuppressed bool
-	bodyTracker     *bodyLimitTracker
-	cacheCapturing  bool
-	started         time.Time
-}
-
-var (
-	errNextUpstream    = errors.New("proxy: next upstream")
-	errAccelRedirect   = errors.New("proxy: X-Accel-Redirect")
-	errCacheRevalidate = errors.New("proxy: cache revalidated")
-)
-
-func attemptFromContext(ctx context.Context) *attemptState {
-	if ctx == nil {
-		return nil
-	}
-	a, _ := ctx.Value(attemptContextKey{}).(*attemptState)
-	return a
-}
-
 // nextUpstreamAllows reports whether the configured
 // proxy_next_upstream list permits a retry for this outcome.
 // Default (empty list) is nginx's default: error timeout.

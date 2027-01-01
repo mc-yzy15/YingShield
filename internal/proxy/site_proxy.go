@@ -15,15 +15,12 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"os"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/mc-yzy15/YingShield/internal/core"
 )
-
-var errUseStale = errors.New("proxy: cache use stale")
 
 // bodyLimitTracker records whether the streaming body cap tripped,
 // so the attempt loop can answer 413 instead of 502.
@@ -43,14 +40,14 @@ func (b *trackingBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (h *siteHandler) serveProxy(w http.ResponseWriter, r *http.Request, rc *core.RequestContext, vars *varContext, eff *compiledOptions) {
+func (h *siteHandler) serveProxy(w http.ResponseWriter, r *http.Request, rc *core.RequestContext, vars *varContext, out *requestOutcome, eff *compiledOptions, cache *responseCache) {
 	p := eff.proxyOptions()
 	cacheEnabled := boolVal(p.Cache, false) && !isUpgradeRequest(r)
 
 	if cacheEnabled && p.CachePurgeMethod != "" && r.Method == p.CachePurgeMethod {
 		key := cacheKeyFor(eff, vars)
-		if h.cache.purge(key) {
-			vars.cacheStatus = "PURGE"
+		if cache.purge(key) {
+			out.cacheStatus = "PURGE"
 			w.WriteHeader(http.StatusOK)
 		} else {
 			reject(w, "not found", http.StatusNotFound)
@@ -66,34 +63,36 @@ func (h *siteHandler) serveProxy(w http.ResponseWriter, r *http.Request, rc *cor
 		noStore     bool
 		releaseLock func()
 	)
-	if cacheEnabled && cacheableRequest(eff, r, vars) {
+	if cacheEnabled && cacheableRequest(eff, r, vars, out) {
 		cacheKey = cacheKeyFor(eff, vars)
 		if len(cacheKey) > maxCacheKeyBytes {
 			cacheKey = ""
-			vars.cacheStatus = "BYPASS"
+			out.cacheStatus = "BYPASS"
 		}
 	}
 	if cacheKey != "" {
 		if p.CacheMinUses > 1 {
-			cacheUses = h.cache.noteUse(cacheKey)
+			cacheUses = cache.noteUse(cacheKey)
 		}
 		for _, cond := range p.CacheNoCache {
 			if vars.truthy(cond) {
 				noStore = true
 			}
 		}
-		if entry := h.cache.get(cacheKey); entry != nil {
-			if entry.fresh(time.Now()) && !vars.cacheRefresh {
-				vars.fromUpstream = true
-				serveCacheEntry(w, r, entry, "HIT", vars)
+		if entry := cache.get(cacheKey); entry != nil {
+			if entry.fresh(time.Now()) && !out.cacheRefresh {
+				out.fromUpstream = true
+				serveCacheEntry(w, r, entry, "HIT", vars, out)
 				return
 			}
 			staleEntry = entry
-			if boolVal(p.CacheBackgroundUpdate, false) && useStaleHas(p, "updating") && !vars.cacheRefresh {
-				vars.fromUpstream = true
-				serveCacheEntry(w, r, entry, "UPDATING", vars)
-				if h.cache.beginUpdate(cacheKey) {
+			if boolVal(p.CacheBackgroundUpdate, false) && useStaleHas(p, "updating") && !out.cacheRefresh {
+				out.fromUpstream = true
+				serveCacheEntry(w, r, entry, "UPDATING", vars, out)
+				if cache.beginUpdate(cacheKey) {
 					refreshVars := *vars
+					refreshOut := *out
+					refreshVars.out = &refreshOut
 					refreshVars.req = r.Clone(context.Background())
 					refreshVars.req.Body = nil
 					refreshVars.req.GetBody = nil
@@ -102,7 +101,7 @@ func (h *siteHandler) serveProxy(w http.ResponseWriter, r *http.Request, rc *cor
 					refreshRC.Body = nil
 					refreshRC.Decisions = nil
 					refreshVars.rc = &refreshRC
-					go h.refreshCache(refreshVars, eff, cacheKey)
+					go h.refreshCache(refreshVars, eff, cacheKey, cache)
 				}
 				return
 			}
@@ -110,29 +109,29 @@ func (h *siteHandler) serveProxy(w http.ResponseWriter, r *http.Request, rc *cor
 				revalidate = entry
 			}
 		}
-		if boolVal(p.CacheLock, false) && staleEntry == nil && !vars.cacheRefresh {
+		if boolVal(p.CacheLock, false) && staleEntry == nil && !out.cacheRefresh {
 			var waited bool
-			releaseLock, waited = h.cache.lock(cacheKey, 5*time.Second)
+			releaseLock, waited = cache.lock(cacheKey, 5*time.Second)
 			defer releaseLock()
 			if waited {
-				if entry := h.cache.get(cacheKey); entry != nil && entry.fresh(time.Now()) {
-					vars.fromUpstream = true
-					serveCacheEntry(w, r, entry, "HIT", vars)
+				if entry := cache.get(cacheKey); entry != nil && entry.fresh(time.Now()) {
+					out.fromUpstream = true
+					serveCacheEntry(w, r, entry, "HIT", vars, out)
 					return
 				}
 			}
 		}
-		if vars.cacheStatus == "-" || vars.cacheStatus == "" {
+		if out.cacheStatus == "-" || out.cacheStatus == "" {
 			if staleEntry != nil {
-				vars.cacheStatus = "EXPIRED"
+				out.cacheStatus = "EXPIRED"
 			} else {
-				vars.cacheStatus = "MISS"
+				out.cacheStatus = "MISS"
 			}
 		}
 	}
 
-	vars.headConvert = cacheKey != "" && r.Method == http.MethodHead
-	replayable, tracker, cleanup, prepStatus := h.prepareProxyRequest(w, r, vars, eff)
+	out.headConvert = cacheKey != "" && r.Method == http.MethodHead
+	replayable, tracker, cleanup, prepStatus := h.prepareProxyRequest(w, r, vars, out, eff)
 	defer cleanup()
 	if prepStatus != 0 {
 		if prepStatus == http.StatusRequestEntityTooLarge {
@@ -159,7 +158,7 @@ func (h *siteHandler) serveProxy(w http.ResponseWriter, r *http.Request, rc *cor
 	}
 	idempotent := isIdempotentMethod(r.Method)
 	exclude := make(map[*poolServer]bool)
-	var lastAttempt *attemptState
+	var lastAttempt *proxyAttempt
 	for attemptNo := 0; attemptNo < tries; attemptNo++ {
 		var body io.ReadCloser
 		if r.GetBody != nil {
@@ -167,7 +166,7 @@ func (h *siteHandler) serveProxy(w http.ResponseWriter, r *http.Request, rc *cor
 			body, err = r.GetBody()
 			if err != nil {
 				slog.Warn("yingshield: replaying request body failed", "host", vars.rc.Host, "error", err)
-				lastAttempt = &attemptState{vars: vars, err: err, errorSuppressed: true}
+				lastAttempt = &proxyAttempt{vars: vars, out: out, err: err, errorSuppressed: true}
 				break
 			}
 		}
@@ -179,12 +178,12 @@ func (h *siteHandler) serveProxy(w http.ResponseWriter, r *http.Request, rc *cor
 			break
 		}
 		exclude[srv] = true
-		attempt := &attemptState{
-			vars: vars, eff: eff, server: srv,
+		attempt := &proxyAttempt{
+			vars: vars, out: out, eff: eff, server: srv, cache: cache,
 			cacheKey: cacheKey, revalidate: revalidate,
 			staleEntry: staleEntry, noStore: noStore,
 			cacheUses: cacheUses, bodyTracker: tracker,
-			headConvert: vars.headConvert,
+			headConvert: out.headConvert,
 			started:     time.Now(),
 		}
 		moreCandidates := pool.size() > len(exclude)
@@ -198,19 +197,21 @@ func (h *siteHandler) serveProxy(w http.ResponseWriter, r *http.Request, rc *cor
 			defer pool.end(srv)
 			defer func() {
 				if attempt.cacheCapturing {
-					h.cache.endCapture()
+					cache.endCapture()
 				}
 			}()
 			eff.proxies[srv].ServeHTTP(w, reqClone)
 		}()
-		vars.upstreamAddr = srv.addr()
-		vars.upstreamTime += time.Since(attempt.started)
+		out.upstreamAddr = srv.addr()
+		out.upstreamTime += time.Since(attempt.started)
 		healthSuccess := !attempt.failed &&
 			!nextUpstreamAllows(p.NextUpstream, nil, attempt.status)
 		pool.record(srv, healthSuccess)
 		lastAttempt = attempt
 
-		if attempt.revalidated && revalidate != nil {
+		outcome := attempt.outcome(p)
+		switch outcome {
+		case attemptRevalidated:
 			// Refresh freshness and serve the stored response.
 			ttl := time.Duration(p.CacheValidSeconds) * time.Second
 			if ttl <= 0 {
@@ -219,21 +220,18 @@ func (h *siteHandler) serveProxy(w http.ResponseWriter, r *http.Request, rc *cor
 			refreshed := *revalidate
 			refreshed.storedAt = time.Now()
 			refreshed.expiresAt = refreshed.storedAt.Add(ttl)
-			h.cache.store(cacheKey, &refreshed, p.CacheMaxEntries)
-			vars.fromUpstream = true
-			serveCacheEntry(w, r, &refreshed, "REVALIDATED", vars)
+			cache.store(cacheKey, &refreshed, p.CacheMaxEntries)
+			out.fromUpstream = true
+			serveCacheEntry(w, r, &refreshed, "REVALIDATED", vars, out)
 			return
-		}
-		if attempt.accelRedirect != "" {
-			h.serveAccelRedirect(w, r, rc, vars, attempt.accelRedirect)
+		case attemptAccelRedirect:
+			h.serveAccelRedirect(w, r, rc, vars, out, attempt.accelRedirect)
 			return
-		}
-		if attempt.useStale && staleEntry != nil {
-			vars.fromUpstream = true
-			serveCacheEntry(w, r, staleEntry, "STALE", vars)
+		case attemptUseStale:
+			out.fromUpstream = true
+			serveCacheEntry(w, r, staleEntry, "STALE", vars, out)
 			return
-		}
-		if !attempt.failed {
+		case attemptDelivered:
 			return // response written
 		}
 		if tracker != nil && tracker.overflow.Load() {
@@ -243,27 +241,25 @@ func (h *siteHandler) serveProxy(w http.ResponseWriter, r *http.Request, rc *cor
 			}
 			return
 		}
-		canRetry := attempt.allowRetry &&
-			nextUpstreamAllows(p.NextUpstream, attempt.err, attempt.status) &&
-			(deadline.IsZero() || time.Now().Before(deadline))
-		if !canRetry {
-			if staleEntry != nil && useStaleMatches(p, attempt) {
-				vars.fromUpstream = true
-				serveCacheEntry(w, r, staleEntry, "STALE", vars)
-				return
-			}
-			if attempt.errorSuppressed {
-				reject(w, "bad gateway", http.StatusBadGateway)
-			}
+		if outcome == attemptRetry && (deadline.IsZero() || time.Now().Before(deadline)) {
+			// Retry the next server (primary or backup tier).
+			continue
+		}
+		if staleEntry != nil && attempt.staleMatches(p) {
+			out.fromUpstream = true
+			serveCacheEntry(w, r, staleEntry, "STALE", vars, out)
 			return
 		}
-		// Retry the next server (primary or backup tier).
+		if attempt.errorSuppressed {
+			reject(w, "bad gateway", http.StatusBadGateway)
+		}
+		return
 	}
 	// No server available or tries exhausted with every error
 	// suppressed for a retry that never came.
-	if staleEntry != nil && lastAttempt != nil && useStaleMatches(p, lastAttempt) {
-		vars.fromUpstream = true
-		serveCacheEntry(w, r, staleEntry, "STALE", vars)
+	if staleEntry != nil && lastAttempt != nil && lastAttempt.staleMatches(p) {
+		out.fromUpstream = true
+		serveCacheEntry(w, r, staleEntry, "STALE", vars, out)
 		return
 	}
 	if lastAttempt == nil || lastAttempt.errorSuppressed {
@@ -271,42 +267,33 @@ func (h *siteHandler) serveProxy(w http.ResponseWriter, r *http.Request, rc *cor
 	}
 }
 
-func (h *siteHandler) serveAccelRedirect(w http.ResponseWriter, r *http.Request, rc *core.RequestContext, vars *varContext, uri string) {
+func (h *siteHandler) serveAccelRedirect(w http.ResponseWriter, r *http.Request, rc *core.RequestContext, vars *varContext, out *requestOutcome, uri string) {
 	if i := strings.Index(uri, "?"); i >= 0 {
 		r.URL.RawQuery = uri[i+1:]
 		uri = uri[:i]
 	}
-	vars.uri = uri
+	out.uri = uri
 	r.URL.Path = uri
-	vars.fromUpstream = false
-	pageEff, _ := h.selectLocation(vars)
-	h.dispatch(w, r, rc, vars, pageEff, true)
+	out.fromUpstream = false
+	pageEff, _ := h.selectLocation(out)
+	h.dispatch(w, r, rc, vars, out, pageEff, true)
 }
 
 // refreshCache is the proxy_cache_background_update worker: fetch
 // through the normal proxy path into a discard writer; the cache
 // store happens in ModifyResponse.
-func (h *siteHandler) refreshCache(vars varContext, eff *compiledOptions, key string) {
-	defer h.cache.endUpdate(key)
+func (h *siteHandler) refreshCache(vars varContext, eff *compiledOptions, key string, cache *responseCache) {
+	defer cache.endUpdate(key)
 	defer func() { _ = recover() }()
-	vars.cacheRefresh = true
-	vars.cacheStatus = "UPDATING"
+	out := vars.out
+	out.cacheRefresh = true
+	out.cacheStatus = "UPDATING"
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	req := vars.req.Clone(ctx)
 	req.ContentLength = 0
-	h.serveProxy(&discardWriter{header: make(http.Header)}, req, vars.rc, &vars, eff)
+	h.serveProxy(newDiscardWriter(), req, vars.rc, &vars, out, eff, cache)
 }
-
-type discardWriter struct {
-	header http.Header
-	status int
-}
-
-func (d *discardWriter) Header() http.Header         { return d.header }
-func (d *discardWriter) Write(p []byte) (int, error) { return len(p), nil }
-func (d *discardWriter) WriteHeader(status int)      { d.status = status }
-func (d *discardWriter) Flush()                      {}
 
 func isIdempotentMethod(method string) bool {
 	switch method {
@@ -326,47 +313,21 @@ func useStaleHas(p *core.ProxyOptions, what string) bool {
 	return false
 }
 
-func useStaleMatches(p *core.ProxyOptions, attempt *attemptState) bool {
-	for _, v := range p.CacheUseStale {
-		switch v {
-		case "error":
-			if attempt.err != nil && !isTimeoutErr(attempt.err) {
-				return true
-			}
-		case "timeout":
-			if attempt.err != nil && isTimeoutErr(attempt.err) {
-				return true
-			}
-		case "updating":
-			if !attempt.vars.cacheRefresh {
-				return true
-			}
-		default:
-			if strings.HasPrefix(v, "http_") && attempt.status != 0 {
-				if code, err := strconv.Atoi(v[len("http_"):]); err == nil && code == attempt.status {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
 // prepareProxyRequest applies proxy_method, proxy_set_body,
 // proxy_pass_request_body, proxy_cache_convert_head,
 // proxy_request_buffering and the streaming client_max_body_size
 // cap. It reports whether the body can be replayed for
 // next_upstream retries.
-func (h *siteHandler) prepareProxyRequest(w http.ResponseWriter, r *http.Request, vars *varContext, eff *compiledOptions) (replayable bool, tracker *bodyLimitTracker, cleanup func(), status int) {
+func (h *siteHandler) prepareProxyRequest(w http.ResponseWriter, r *http.Request, vars *varContext, out *requestOutcome, eff *compiledOptions) (replayable bool, tracker *bodyLimitTracker, cleanup func(), status int) {
 	p := eff.proxyOptions()
 	cleanup = func() {}
-	vars.origMethod = r.Method
+	out.origMethod = r.Method
 	if p.Method != "" {
 		r.Method = p.Method
 	}
 	// proxy_cache_convert_head: fetch as GET, discard the body
 	// after caching (handled in ModifyResponse).
-	if vars.headConvert {
+	if out.headConvert {
 		r.Method = http.MethodGet
 	}
 	if p.SetBody != nil {
@@ -508,261 +469,15 @@ func buildReverseProxy(eff *compiledOptions, srv *poolServer) *httputil.ReverseP
 		Transport:     eff.transport,
 		FlushInterval: flushInterval,
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetURL(srv.target)
-			attempt := attemptFromContext(pr.In.Context())
-			var vars *varContext
-			if attempt != nil {
-				vars = attempt.vars
-			}
-			if p.PassRequestHeaders != nil && !*p.PassRequestHeaders {
-				pr.Out.Header = make(http.Header)
-			} else {
-				// ReverseProxy deletes forwarding headers from
-				// the outbound request before Rewrite. Restore
-				// the values sanitiseInbound derived from
-				// observed addresses — not SetXForwarded, which
-				// would trust inbound values.
-				for _, name := range []string{
-					"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto",
-				} {
-					if value := pr.In.Header.Get(name); value != "" {
-						pr.Out.Header.Set(name, value)
-					}
-				}
-			}
-			pr.Out.Host = pr.In.Host
-			for _, kv := range eff.opts.ProxySetHeaders {
-				value := kv.Value
-				if vars != nil {
-					value = vars.expand(value)
-				}
-				name := http.CanonicalHeaderKey(kv.Name)
-				switch {
-				case name == "Host":
-					pr.Out.Host = value
-				case value == "":
-					pr.Out.Header.Del(name)
-				default:
-					pr.Out.Header.Set(name, value)
-				}
-			}
-			switch p.HTTPVersion {
-			case "1.0":
-				pr.Out.Proto = "HTTP/1.0"
-				pr.Out.ProtoMajor, pr.Out.ProtoMinor = 1, 0
-				pr.Out.Close = true
-			case "1.1":
-				pr.Out.Proto = "HTTP/1.1"
-				pr.Out.ProtoMajor, pr.Out.ProtoMinor = 1, 1
-			case "2":
-				pr.Out.Proto = "HTTP/2.0"
-				pr.Out.ProtoMajor, pr.Out.ProtoMinor = 2, 0
-			}
-			if boolVal(p.IgnoreClientAbort, false) && (vars == nil || !vars.cacheRefresh) {
-				pr.Out = pr.Out.WithContext(context.WithoutCancel(pr.Out.Context()))
-			}
-			if attempt != nil && attempt.revalidate != nil {
-				if attempt.revalidate.etag != "" {
-					pr.Out.Header.Set("If-None-Match", attempt.revalidate.etag)
-				}
-				if attempt.revalidate.lastMod != "" {
-					pr.Out.Header.Set("If-Modified-Since", attempt.revalidate.lastMod)
-				}
-			}
+			attemptFromContext(pr.In.Context()).rewrite(pr, eff, srv)
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			return modifyUpstreamResponse(eff, srv, resp)
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			attempt := attemptFromContext(r.Context())
-			if attempt != nil && attempt.bodyTracker != nil && attempt.bodyTracker.overflow.Load() {
-				attempt.failed = true
-				attempt.err = err
-				w.Header().Set("Connection", "close")
-				reject(w, "request entity too large", http.StatusRequestEntityTooLarge)
-				return
-			}
-			if attempt != nil {
-				attempt.failed = true
-				attempt.err = err
-				switch {
-				case errors.Is(err, errAccelRedirect),
-					errors.Is(err, errCacheRevalidate),
-					errors.Is(err, errUseStale):
-					attempt.errorSuppressed = true
-					return
-				case attempt.allowRetry || attempt.staleEntry != nil:
-					// The dispatch loop decides: retry, stale,
-					// or its own 502.
-					attempt.errorSuppressed = true
-					return
-				}
-			}
-			slog.Warn("yingshield: upstream request failed",
-				"host", r.Host, "method", r.Method, "error", err)
-			reject(w, "bad gateway", http.StatusBadGateway)
+			attemptFromContext(r.Context()).handleError(w, r, err)
 		},
 	}
-}
-
-// modifyUpstreamResponse is the ModifyResponse hook: retry/stale/
-// accel interception, header processing, cache capture and
-// response buffering.
-func modifyUpstreamResponse(eff *compiledOptions, srv *poolServer, resp *http.Response) error {
-	p := eff.proxyOptions()
-	var attempt *attemptState
-	if resp.Request != nil {
-		attempt = attemptFromContext(resp.Request.Context())
-	}
-	if attempt != nil {
-		attempt.status = resp.StatusCode
-		attempt.vars.fromUpstream = true
-		attempt.vars.upstreamStatus = resp.StatusCode
-		attempt.vars.upstreamAddr = srv.addr()
-	}
-	if attempt != nil && attempt.revalidate != nil &&
-		resp.StatusCode == http.StatusNotModified {
-		attempt.revalidated = true
-		return errCacheRevalidate
-	}
-	// X-Accel-Redirect: internal redirect, unless ignored.
-	if attempt != nil && !headerIgnored(p, "X-Accel-Redirect") {
-		if uri := resp.Header.Get("X-Accel-Redirect"); uri != "" &&
-			strings.HasPrefix(uri, "/") {
-			attempt.accelRedirect = uri
-			return errAccelRedirect
-		}
-	}
-	// proxy_cache_use_stale for error statuses: serve stale
-	// instead of passing the error through.
-	if attempt != nil && attempt.staleEntry != nil &&
-		useStaleMatches(p, attempt) {
-		attempt.useStale = true
-		attempt.failed = true
-		return errUseStale
-	}
-	// proxy_next_upstream on status: only intercepted when a
-	// retry is actually possible; the last server's error
-	// response passes through to the client.
-	if attempt != nil && attempt.allowRetry &&
-		nextUpstreamAllows(p.NextUpstream, nil, resp.StatusCode) {
-		attempt.failed = true
-		return errNextUpstream
-	}
-
-	if resp.Body == nil || resp.StatusCode == http.StatusSwitchingProtocols {
-		processResponseHeaders(eff, srv, resp, attempt)
-		return nil
-	}
-	// Response idle timeout (proxy_read_timeout between reads, or
-	// the built-in streaming bound) wraps the raw body first, so
-	// the buffering read below is bounded too.
-	idle := responseIdleTimeout
-	if eff.opts.ProxyTimeouts.ReadSeconds > 0 {
-		idle = time.Duration(eff.opts.ProxyTimeouts.ReadSeconds) * time.Second
-	}
-	resp.Body = newIdleTimeoutReader(resp.Body, idle)
-
-	// Decide cache storage before body handling.
-	var storeTTL time.Duration
-	store := false
-	if attempt != nil && attempt.cacheKey != "" && !attempt.noStore && attempt.vars != nil && attempt.vars.cache != nil &&
-		resp.Request != nil {
-		if ttl, ok := cacheStoreAllowed(eff, resp); ok {
-			minUses := p.CacheMinUses
-			if (minUses <= 1 || attempt.cacheUses >= minUses) && attempt.vars.cache.beginCapture() {
-				store, storeTTL = true, ttl
-				attempt.cacheCapturing = true
-			}
-		}
-	}
-	processResponseHeaders(eff, srv, resp, attempt)
-	if store && !headerIgnored(p, "X-Accel-Expires") {
-		if secs, err := strconv.Atoi(resp.Header.Get("X-Accel-Expires")); err == nil && secs > 0 {
-			storeTTL = time.Duration(secs) * time.Second
-		}
-	}
-	var headerSnapshot http.Header
-	if store {
-		headerSnapshot = resp.Header.Clone()
-	}
-	storeEntry := func(body []byte) {
-		if attempt == nil || attempt.vars == nil {
-			return
-		}
-		// The cache lives on the site handler; reach it through
-		// the attempt's vars back-reference.
-		cache := attempt.vars.cache
-		if cache == nil {
-			return
-		}
-		now := time.Now()
-		cache.store(attempt.cacheKey, &cacheEntry{
-			status:    resp.StatusCode,
-			header:    headerSnapshot,
-			body:      append([]byte(nil), body...),
-			storedAt:  now,
-			expiresAt: now.Add(storeTTL),
-			etag:      headerSnapshot.Get("ETag"),
-			lastMod:   headerSnapshot.Get("Last-Modified"),
-		}, p.CacheMaxEntries)
-	}
-
-	buffering := boolVal(p.Buffering, false)
-	headConvert := attempt != nil && attempt.headConvert
-	maxEntry := p.CacheMaxEntryBytes
-	if maxEntry <= 0 {
-		maxEntry = defaultCacheMaxEntryBytes
-	}
-	maxEntry = min(maxEntry, maxCacheBytes/maxCacheCaptures)
-
-	if buffering || headConvert {
-		limit := p.BufferBytes
-		if limit <= 0 {
-			limit = 64 << 10
-		}
-		if p.BusyBuffersBytes > 0 && p.BusyBuffersBytes < limit {
-			limit = p.BusyBuffersBytes
-		}
-		if headConvert && store && maxEntry > limit {
-			limit = maxEntry
-		}
-		body, complete, err := readUpTo(resp.Body, limit)
-		if err != nil {
-			return err
-		}
-		if complete {
-			if store && int64(len(body)) <= maxEntry {
-				storeEntry(body)
-			}
-			resp.ContentLength = int64(len(body))
-			resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
-			if headConvert {
-				resp.Body = http.NoBody
-			} else {
-				resp.Body = io.NopCloser(bytes.NewReader(body))
-			}
-			return nil
-		}
-		// Over the buffer cap: stream the rest, teeing into the
-		// cache capture when storing.
-		rest := io.MultiReader(bytes.NewReader(body), resp.Body)
-		resp.Body = &multiReadCloser{Reader: rest, closer: resp.Body}
-		if store {
-			resp.Body = &captureReader{
-				ReadCloser: resp.Body, cap: maxEntry, onStore: storeEntry,
-			}
-		}
-		if headConvert {
-			resp.Body = &discardReadCloser{ReadCloser: resp.Body}
-		}
-	} else if store {
-		resp.Body = &captureReader{
-			ReadCloser: resp.Body, cap: maxEntry, onStore: storeEntry,
-		}
-	}
-
-	return nil
 }
 
 type multiReadCloser struct {
@@ -810,7 +525,7 @@ func headerIgnored(p *core.ProxyOptions, name string) bool {
 // processResponseHeaders applies proxy_hide_header/pass_header,
 // proxy_cookie_* and proxy_redirect, and strips YingShield's own
 // signals so an upstream cannot spoof them.
-func processResponseHeaders(eff *compiledOptions, srv *poolServer, resp *http.Response, attempt *attemptState) {
+func processResponseHeaders(eff *compiledOptions, srv *poolServer, resp *http.Response, attempt *proxyAttempt) {
 	p := eff.proxyOptions()
 	resp.Header.Del("X-YingShield-Request-ID")
 	resp.Header.Del("X-YingShield-Challenge")
@@ -843,7 +558,7 @@ func processResponseHeaders(eff *compiledOptions, srv *poolServer, resp *http.Re
 				rewriteSetCookie(cookie, eff.cookiePath, eff.cookieDomain, eff.cookieFlags))
 		}
 	}
-	if location := resp.Header.Get("Location"); location != "" && attempt != nil {
+	if location := resp.Header.Get("Location"); location != "" && attempt != nil && attempt.vars != nil {
 		resp.Header.Set("Location", rewriteRedirect(location, eff.redirects,
 			&urlParts{prefix: srv.target.Scheme + "://" + srv.target.Host},
 			attempt.vars.scheme(), attempt.vars.req.Host))

@@ -138,12 +138,6 @@ type AIStatus struct {
 	CacheEntries    int    `json:"cache_entries"`
 }
 
-// AIStatusProvider supplies the AI-defense snapshot.
-// Implementations must be safe for concurrent use.
-type AIStatusProvider interface {
-	AIStatus() AIStatus
-}
-
 // Deps wires the panel to the rest of the system. Stats and Events
 // may be nil; the panel then serves zero values instead of failing,
 // which keeps first-boot (no traffic yet) and tests simple.
@@ -151,27 +145,17 @@ type Deps struct {
 	Stats   StatsProvider
 	Events  EventLister
 	Metrics http.Handler
-	// AI supplies AI-defense status. Nil is shown explicitly as
-	// "not wired" rather than as a healthy zero: the operator must
-	// be able to tell "AI off / not integrated" from "AI running".
-	AI AIStatusProvider
-	// Series supplies trend buckets; nil derives labelled hourly
-	// buckets from the recent-events sample.
-	Series SeriesProvider
-	// Geo supplies the 24h attack-map aggregation; nil renders
-	// the basemap with an explicit not-wired note and no points.
-	Geo GeoProvider
-	// Endpoints supplies the API endpoint inventory; nil is
-	// shown as not wired.
-	Endpoints     EndpointProvider
+	// Runtime supplies the surface's runtime sections (system, AI
+	// defense, attack map, trend buckets) as one cohesive snapshot.
+	// Nil reports every section explicitly as not wired instead of
+	// presenting healthy-looking zeros.
+	Runtime RuntimeProvider
+	// Inventory supplies the API endpoint and TLS certificate
+	// inventories as one cohesive snapshot. Nil reports both as not
+	// wired (no invented rows).
+	Inventory     InventoryProvider
 	ImportOpenAPI func(io.Reader) (int, error)
 	Models        ModelManager
-	// System supplies runtime/module status; nil is shown as
-	// not wired.
-	System SystemProvider
-	// Certificates supplies the TLS certificate inventory; nil is
-	// shown as not wired (no invented certificate rows).
-	Certificates CertificateProvider
 	// MigrationPreview parses an nginx configuration tree on the
 	// host and returns the migration preview report (read-only;
 	// includes confined to the import root). Nil disables the
@@ -180,9 +164,9 @@ type Deps struct {
 	// Config is the coarse-configuration store. Nil makes the
 	// panel read-only: configuration forms are disabled and
 	// POST /api/config refuses, rather than pretending a change
-	// took effect.
-	Config       ConfigStore
-	ReloadConfig func() (ConfigApplyResult, error)
+	// took effect. When it also implements ConfigReloader, the
+	// panel exposes POST /api/config/reload.
+	Config ConfigStore
 	// Zone is the protected registrable domain, shown on the dashboard.
 	Zone string
 	// Level is the current coarse protection level.
@@ -199,6 +183,13 @@ type Deps struct {
 	// (authentication is the gate); when empty and no token is set,
 	// only loopback Hosts from loopback sources are accepted.
 	AllowedHosts []string
+}
+
+// canReloadConfig reports whether the wired ConfigStore also
+// supports live reload.
+func (h *handler) canReloadConfig() bool {
+	_, ok := h.deps.Config.(ConfigReloader)
+	return ok
 }
 
 type handler struct {
@@ -243,7 +234,7 @@ func New(deps Deps) http.Handler {
 	}
 	mux.HandleFunc("GET /api/config", h.apiConfig)
 	mux.HandleFunc("POST /api/config", h.apiConfigApply)
-	if deps.ReloadConfig != nil {
+	if h.canReloadConfig() {
 		mux.HandleFunc("POST /api/config/reload", h.apiConfigReload)
 	}
 	mux.HandleFunc("GET /api/endpoints", h.apiEndpoints)
@@ -412,40 +403,6 @@ func (h *handler) stats() Stats {
 	s.RateLimited = max(s.RateLimited, 0)
 	s.Logged = max(s.Logged, 0)
 	s.UniqueIPs = max(s.UniqueIPs, 0)
-	return s
-}
-
-// aiStatus returns the sanitized AI-defense snapshot. With no
-// provider wired it reports Configured=false / State="not_wired"
-// so the dashboard and API say so explicitly instead of presenting
-// healthy-looking zeros.
-func (h *handler) aiStatus() AIStatus {
-	if h.deps.AI == nil {
-		return AIStatus{Configured: false, State: "not_wired", Mode: "unknown"}
-	}
-	s := h.deps.AI.AIStatus()
-	s.Configured = true
-	s.Mode = strings.ToLower(cleanField(s.Mode, 16))
-	if s.Mode == "" {
-		s.Mode = "unknown"
-	}
-	s.Provider = cleanRedacted(s.Provider, 128)
-	s.Model = cleanRedacted(s.Model, 128)
-	s.DegradedReason = cleanRedacted(s.DegradedReason, 256)
-	s.FailMode = cleanField(s.FailMode, 32)
-	s.UnknownAPIPolicy = cleanField(s.UnknownAPIPolicy, 32)
-	s.ResourceSummary = cleanRedacted(s.ResourceSummary, 512)
-	s.EndpointCount = max(s.EndpointCount, 0)
-	s.ShadowEndpointCount = max(s.ShadowEndpointCount, 0)
-	s.CacheEntries = max(s.CacheEntries, 0)
-	switch {
-	case !s.Enabled || s.Mode == "off":
-		s.State = "off"
-	case s.Degraded:
-		s.State = "degraded"
-	default:
-		s.State = "running"
-	}
 	return s
 }
 
@@ -883,7 +840,7 @@ func (h *handler) data() pageData {
 		CSRFToken:       h.csrfToken,
 		ModelManagement: h.deps.Models != nil,
 		OpenAPIImport:   h.deps.ImportOpenAPI != nil,
-		CanReloadConfig: h.deps.ReloadConfig != nil,
+		CanReloadConfig: h.canReloadConfig(),
 	}
 }
 

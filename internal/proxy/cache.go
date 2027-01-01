@@ -197,7 +197,7 @@ func cacheKeyFor(eff *compiledOptions, vars *varContext) string {
 
 // cacheableRequest reports whether this request may be served from
 // or stored into the cache at all.
-func cacheableRequest(eff *compiledOptions, r *http.Request, vars *varContext) bool {
+func cacheableRequest(eff *compiledOptions, r *http.Request, vars *varContext, out *requestOutcome) bool {
 	p := eff.opts.Proxy
 	if p == nil || !boolVal(p.Cache, false) {
 		return false
@@ -211,18 +211,18 @@ func cacheableRequest(eff *compiledOptions, r *http.Request, vars *varContext) b
 		len(r.Header.Values("Authorization")) != 0 || len(r.Header.Values("Cookie")) != 0 ||
 		len(r.Header.Values("X-API-Key")) != 0 ||
 		(p.Method != "" && p.Method != http.MethodGet) {
-		vars.cacheStatus = "BYPASS"
+		out.cacheStatus = "BYPASS"
 		return false
 	}
 	for _, cond := range p.CacheBypass {
 		if vars.truthy(cond) {
-			vars.cacheStatus = "BYPASS"
+			out.cacheStatus = "BYPASS"
 			return false
 		}
 	}
 	cc := cacheControl(r.Header)
 	if strings.Contains(cc, "no-cache") || strings.Contains(cc, "no-store") {
-		vars.cacheStatus = "BYPASS"
+		out.cacheStatus = "BYPASS"
 		return false
 	}
 	return true
@@ -347,9 +347,9 @@ func (c *captureReader) Close() error { return c.ReadCloser.Close() }
 
 // serveCacheEntry writes a cached response. HEAD gets headers
 // only. Age is set like a shared cache.
-func serveCacheEntry(w http.ResponseWriter, r *http.Request, entry *cacheEntry, status string, vars *varContext) {
-	vars.cacheStatus = status
-	vars.upstreamStatus = entry.status
+func serveCacheEntry(w http.ResponseWriter, r *http.Request, entry *cacheEntry, status string, vars *varContext, out *requestOutcome) {
+	out.cacheStatus = status
+	out.upstreamStatus = entry.status
 	for name, values := range entry.header {
 		if strings.EqualFold(name, "Content-Length") {
 			continue

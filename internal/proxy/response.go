@@ -33,6 +33,7 @@ type injectorWriter struct {
 	http.ResponseWriter
 	eff         *compiledOptions
 	vars        *varContext
+	out         *requestOutcome
 	wroteHeader bool
 	hijacked    bool
 }
@@ -66,7 +67,7 @@ func (w *injectorWriter) WriteHeader(status int) {
 	}
 	if !w.wroteHeader {
 		w.wroteHeader = true
-		w.vars.status = status
+		w.out.status = status
 		w.inject()
 	}
 	w.ResponseWriter.WriteHeader(status)
@@ -95,7 +96,7 @@ func (w *injectorWriter) Flush() {
 	if !w.wroteHeader {
 		w.WriteHeader(http.StatusOK)
 	}
-	_ = http.NewResponseController(w.ResponseWriter).Flush()
+	flushResponseWriter(w.ResponseWriter)
 }
 
 func (w *injectorWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
@@ -103,11 +104,11 @@ func (w *injectorWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		// WebSocket upgrade: the reverse proxy writes the 101
 		// response itself from this header map, so inject first.
 		w.wroteHeader = true
-		w.vars.status = http.StatusSwitchingProtocols
+		w.out.status = http.StatusSwitchingProtocols
 		w.inject()
 	}
 	w.hijacked = true
-	return http.NewResponseController(w.ResponseWriter).Hijack()
+	return hijackResponseWriter(w.ResponseWriter)
 }
 
 func (w *injectorWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -130,7 +131,10 @@ func applyExpires(h http.Header, expires string, vars *varContext) {
 	if expires == "" || expires == "off" {
 		return
 	}
-	status := vars.status
+	status := 0
+	if vars.out != nil {
+		status = vars.out.status
+	}
 	switch status {
 	case 200, 201, 204, 206, 301, 302, 303, 304, 307, 308:
 	default:
@@ -279,6 +283,7 @@ type gzipResponseWriter struct {
 	http.ResponseWriter
 	eff  *compiledOptions
 	vars *varContext
+	out  *requestOutcome
 	req  *http.Request
 
 	status        int
@@ -292,8 +297,8 @@ type gzipResponseWriter struct {
 	finished      bool
 }
 
-func newGzipWriter(next http.ResponseWriter, eff *compiledOptions, vars *varContext, req *http.Request) *gzipResponseWriter {
-	return &gzipResponseWriter{ResponseWriter: next, eff: eff, vars: vars, req: req}
+func newGzipWriter(next http.ResponseWriter, eff *compiledOptions, vars *varContext, out *requestOutcome, req *http.Request) *gzipResponseWriter {
+	return &gzipResponseWriter{ResponseWriter: next, eff: eff, vars: vars, out: out, req: req}
 }
 
 func (w *gzipResponseWriter) minLength() int64 {
@@ -492,13 +497,13 @@ func (w *gzipResponseWriter) Flush() {
 	if w.compress && w.gz != nil {
 		_ = w.gz.Flush()
 	}
-	_ = http.NewResponseController(w.ResponseWriter).Flush()
+	flushResponseWriter(w.ResponseWriter)
 }
 
 func (w *gzipResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	w.hijacked = true
 	w.decided = true
-	return http.NewResponseController(w.ResponseWriter).Hijack()
+	return hijackResponseWriter(w.ResponseWriter)
 }
 
 func (w *gzipResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -525,7 +530,7 @@ func (w *gzipResponseWriter) finish() {
 			// $gzip_ratio is approximate here (compressed size is
 			// counted by the capture writer below); serve()
 			// refines it after finish.
-			w.vars.gzipRatio = ""
+			w.out.gzipRatio = ""
 		}
 	}
 }
@@ -643,7 +648,7 @@ func (w *errorBufferWriter) Flush() {
 	if !w.committed {
 		w.commit()
 	}
-	_ = http.NewResponseController(w.next).Flush()
+	flushResponseWriter(w.next)
 }
 
 func (w *errorBufferWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
@@ -655,7 +660,7 @@ func (w *errorBufferWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	}
 	w.committed = true
 	w.hijacked = true
-	return http.NewResponseController(w.next).Hijack()
+	return hijackResponseWriter(w.next)
 }
 
 func (w *errorBufferWriter) Unwrap() http.ResponseWriter { return w.next }

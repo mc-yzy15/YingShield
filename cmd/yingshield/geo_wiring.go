@@ -17,6 +17,13 @@ import (
 	"github.com/mc-yzy15/YingShield/internal/panel"
 )
 
+// geoSource is the local seam the panel wiring consumes for the
+// attack-map snapshot. cmd adapters implement it, and the panel's
+// RuntimeProvider is assembled from it.
+type geoSource interface {
+	GeoSnapshot() panel.GeoSnapshot
+}
+
 type geoAdapter struct{ agg *geo.Aggregator }
 
 func (a geoAdapter) GeoSnapshot() panel.GeoSnapshot {
@@ -50,7 +57,7 @@ func (a geoAdapter) GeoSnapshot() panel.GeoSnapshot {
 // configured-but-unreadable offline database fails startup: the
 // operator asked for a map, silently serving without one would
 // hide the mistake.
-func buildGeo(cfg *config.Config, store *events.MemoryStore) (panel.GeoProvider, error) {
+func buildGeo(cfg *config.Config, store *events.MemoryStore) (geoSource, error) {
 	var resolver geo.Resolver
 	switch cfg.Geo.Provider {
 	case config.GeoProviderOff:

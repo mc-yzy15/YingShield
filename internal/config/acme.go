@@ -3,7 +3,7 @@ package config
 import (
 	"fmt"
 	"net/mail"
-	"strings"
+	"reflect"
 )
 
 // ACME certificate automation (Let's Encrypt / ZeroSSL).
@@ -83,10 +83,10 @@ type ACMEConfig struct {
 	// wired.
 	Enabled bool `json:"enabled"`
 	// CA is letsencrypt (default), letsencrypt-staging or zerossl.
-	CA ACMECA `json:"ca"`
+	CA ACMECA `json:"ca" config:"normalize=trim,lower;default=letsencrypt;fill;oneof=letsencrypt,letsencrypt-staging,zerossl"`
 	// Email is the ACME account contact (expiry notices from the
 	// CA). Required when enabled.
-	Email string `json:"email"`
+	Email string `json:"email" config:"normalize=trim"`
 	// AcceptTerms records the operator's explicit agreement to the
 	// CA's terms of service / subscriber agreement. Required true
 	// when enabled; YingShield never agrees on the operator's
@@ -94,49 +94,32 @@ type ACMEConfig struct {
 	AcceptTerms bool `json:"accept_terms"`
 	// CacheDir stores certificates, private keys and the account
 	// key (0700 dir, 0600 files). Empty means DefaultACMECacheDir.
-	CacheDir string `json:"cache_dir"`
+	CacheDir string `json:"cache_dir" config:"normalize=trim;default=yingshield-certs;fill"`
 	// Challenge is http-01 (default) or dns-01.
-	Challenge ACMEChallenge `json:"challenge"`
+	Challenge ACMEChallenge `json:"challenge" config:"normalize=trim,lower;default=http-01;fill;oneof=http-01,dns-01"`
 	DNS       ACMEDNSConfig `json:"dns,omitempty"`
 	// EABKeyID / EABHMACKey are the External Account Binding
 	// credentials ZeroSSL requires. The HMAC key is a secret and
 	// is never rendered in the panel or logs. Setting them for a
 	// CA that does not use EAB is an error, not a silent no-op.
-	EABKeyID   string `json:"eab_key_id"`
-	EABHMACKey string `json:"eab_hmac_key"`
+	EABKeyID   string `json:"eab_key_id" config:"normalize=trim;secret"`
+	EABHMACKey string `json:"eab_hmac_key" config:"normalize=trim;secret"`
 	// RenewBeforeDays starts renewal this many days before expiry.
 	// Zero means the default (30); range 1-60.
-	RenewBeforeDays int `json:"renew_before_days"`
+	RenewBeforeDays int `json:"renew_before_days" config:"default=30;fill;min=1;max=60"`
 }
 
 type ACMEDNSConfig struct {
 	Provider       string `json:"provider,omitempty"`
-	WebhookURL     string `json:"webhook_url,omitempty"`
-	WebhookToken   string `json:"webhook_token,omitempty"`
+	WebhookURL     string `json:"webhook_url,omitempty" config:"secret"`
+	WebhookToken   string `json:"webhook_token,omitempty" config:"secret"`
 	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
 }
 
 // normalize fills defaults for omitted fields. It never flips
 // Enabled or AcceptTerms on.
 func (a *ACMEConfig) normalize() {
-	a.CA = ACMECA(strings.ToLower(strings.TrimSpace(string(a.CA))))
-	if a.CA == "" {
-		a.CA = ACMELetsEncrypt
-	}
-	a.Email = strings.TrimSpace(a.Email)
-	a.CacheDir = strings.TrimSpace(a.CacheDir)
-	if a.CacheDir == "" {
-		a.CacheDir = DefaultACMECacheDir
-	}
-	a.Challenge = ACMEChallenge(strings.ToLower(strings.TrimSpace(string(a.Challenge))))
-	if a.Challenge == "" {
-		a.Challenge = ACMEChallengeHTTP01
-	}
-	a.EABKeyID = strings.TrimSpace(a.EABKeyID)
-	a.EABHMACKey = strings.TrimSpace(a.EABHMACKey)
-	if a.RenewBeforeDays == 0 {
-		a.RenewBeforeDays = DefaultACMERenewBeforeDays
-	}
+	schemaNormalizeFields(reflect.ValueOf(a), schemaNodeForType(reflect.TypeOf(ACMEConfig{})), false)
 }
 
 // Validate checks the ACME preset. A disabled preset still has its
@@ -144,9 +127,8 @@ func (a *ACMEConfig) normalize() {
 // at the moment the operator flips enabled on. Errors never echo
 // the EAB HMAC key.
 func (a *ACMEConfig) Validate() error {
-	a.normalize()
-	if a.CA.DirectoryURL() == "" {
-		return fmt.Errorf("config: invalid acme.ca %q (want letsencrypt, letsencrypt-staging or zerossl)", a.CA)
+	if err := schemaNormalizeAndValidate(reflect.ValueOf(a), schemaNodeForType(reflect.TypeOf(ACMEConfig{})), "acme"); err != nil {
+		return err
 	}
 	switch a.Challenge {
 	case ACMEChallengeHTTP01:

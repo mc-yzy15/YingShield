@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"syscall"
 )
@@ -35,15 +36,15 @@ func (c CertificateFiles) validate(name, listen string) error {
 }
 
 type AlertConfig struct {
-	Threshold     int    `json:"threshold,omitempty"`
-	WindowSeconds int    `json:"window_seconds,omitempty"`
-	WebhookURL    string `json:"webhook_url,omitempty"`
-	WebhookToken  string `json:"webhook_token,omitempty"`
+	Threshold     int    `json:"threshold,omitempty" config:"min=0"`
+	WindowSeconds int    `json:"window_seconds,omitempty" config:"min=0;max=86400"`
+	WebhookURL    string `json:"webhook_url,omitempty" config:"secret"`
+	WebhookToken  string `json:"webhook_token,omitempty" config:"secret"`
 }
 
 func (a *AlertConfig) validate() error {
-	if a.Threshold < 0 || a.WindowSeconds < 0 || a.WindowSeconds > 86400 {
-		return fmt.Errorf("config: alerts threshold must be non-negative and window_seconds must be 0–86400")
+	if err := schemaValidateFields(reflect.ValueOf(a), schemaNodeForType(reflect.TypeOf(AlertConfig{})), "alerts"); err != nil {
+		return err
 	}
 	if a.Threshold == 0 && (a.WebhookURL != "" || a.WebhookToken != "") {
 		return fmt.Errorf("config: alerts webhook requires a positive threshold")
@@ -76,18 +77,7 @@ func validBearer(token string) bool {
 }
 
 func (c *Config) secretFields() map[string]*string {
-	return map[string]*string{
-		"challenge_secret":         &c.ChallengeSecret,
-		"panel_token":              &c.PanelToken,
-		"ai_defense.cloud_api_key": &c.AIDefense.CloudAPIKey,
-		"geo.api_key":              &c.Geo.APIKey,
-		"acme.eab_key_id":          &c.ACME.EABKeyID,
-		"acme.eab_hmac_key":        &c.ACME.EABHMACKey,
-		"acme.dns.webhook_token":   &c.ACME.DNS.WebhookToken,
-		"acme.dns.webhook_url":     &c.ACME.DNS.WebhookURL,
-		"alerts.webhook_token":     &c.Alerts.WebhookToken,
-		"alerts.webhook_url":       &c.Alerts.WebhookURL,
-	}
+	return c.secretFieldTargets()
 }
 
 func (c *Config) resolveSecrets() error {

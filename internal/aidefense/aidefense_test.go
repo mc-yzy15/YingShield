@@ -32,8 +32,18 @@ func TestModule(t *testing.T) {
 	}
 	off := config.DefaultAIDefense()
 	off.Enabled = false
-	if New(off) != nil {
-		t.Error("disabled should return nil")
+	mOff := New(off)
+	if mOff == nil {
+		t.Fatal("disabled module should still be wired for classification and inventory")
+	}
+	if mOff.ProviderName() != "" || mOff.AIStats().Triggered != 0 {
+		t.Errorf("disabled module has AI stage: provider=%q stats=%+v", mOff.ProviderName(), mOff.AIStats())
+	}
+	if d := mOff.Inspect(context.Background(), rc("GET", "/.env", "curl/8")); d.Action != core.ActionBlock {
+		t.Errorf("disabled module deterministic block: %v", d)
+	}
+	if d := mOff.Inspect(context.Background(), rc("GET", "/api/admin/users", "curl/8")); d.Action != core.ActionChallenge {
+		t.Errorf("disabled module unknown API policy: %v", d)
 	}
 }
 

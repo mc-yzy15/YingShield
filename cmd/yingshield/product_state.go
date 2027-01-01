@@ -83,9 +83,6 @@ func (state *runtimeState) limiter(level core.ProtectionLevel) *ratelimit.Limite
 }
 
 func (state *runtimeState) aiModule(cfg config.AIDefenseConfig) (*aidefense.Module, error) {
-	if !cfg.Active() {
-		return nil, nil
-	}
 	if state.ai != nil && state.aiConfig == cfg {
 		return state.ai, nil
 	}

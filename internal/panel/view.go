@@ -42,21 +42,8 @@ const (
 // series returns trend buckets: the wired provider's, or hourly
 // buckets derived from the events sample over the last 24h.
 func (h *handler) series(sample []Event) ([]SeriesBucket, string) {
-	if h.deps.Series != nil {
-		buckets := h.deps.Series.Series()
-		if len(buckets) > 96 {
-			buckets = buckets[len(buckets)-96:]
-		}
-		out := make([]SeriesBucket, len(buckets))
-		for i, b := range buckets {
-			b.Total = max(b.Total, 0)
-			b.Allowed = max(b.Allowed, 0)
-			b.Blocked = max(b.Blocked, 0)
-			b.Challenged = max(b.Challenged, 0)
-			b.RateLimited = max(b.RateLimited, 0)
-			out[i] = b
-		}
-		return out, "全部流量"
+	if rt := h.runtimeStatus(); rt.SeriesWired {
+		return rt.Series, "全部流量"
 	}
 	now := time.Now().UTC().Truncate(time.Hour)
 	buckets := make([]SeriesBucket, 24)
