@@ -34,6 +34,7 @@ import (
 	"github.com/mc-yzy15/YingShield/internal/events"
 	"github.com/mc-yzy15/YingShield/internal/modtrust"
 	"github.com/mc-yzy15/YingShield/internal/panel"
+	"github.com/mc-yzy15/YingShield/internal/plugin"
 	"github.com/mc-yzy15/YingShield/internal/proxy"
 	"github.com/mc-yzy15/YingShield/internal/rules"
 	"github.com/mc-yzy15/YingShield/internal/statefile"
@@ -41,6 +42,8 @@ import (
 
 // version is overridden at release time via -ldflags -X main.version=...
 var version = "0.1.0-dev"
+
+var runtimeLicense plugin.License
 
 const defaultConfigPath = "yingshield.json"
 
@@ -387,7 +390,7 @@ func serveServers(ctx context.Context, stop context.CancelFunc, servers ...*http
 }
 
 func loadConfig(path string, explicit bool) (*config.Config, error) {
-	cfg, err := config.Load(path)
+	cfg, err := config.LoadWithLicense(path, runtimeLicense)
 	if err != nil {
 		if !explicit && errors.Is(err, os.ErrNotExist) {
 			slog.Warn("no config file, using defaults with no protected zone", "path", path)

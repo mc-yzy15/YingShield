@@ -43,6 +43,7 @@ type schemaField struct {
 }
 
 type schemaNode struct {
+	typ     reflect.Type
 	kind    reflect.Kind
 	fields  map[string]*schemaField
 	folded  map[string]*schemaField
@@ -132,7 +133,7 @@ func buildSchemaNode(t reflect.Type) *schemaNode {
 	if n, ok := schemaCache[t]; ok {
 		return n
 	}
-	n := &schemaNode{kind: t.Kind()}
+	n := &schemaNode{typ: t, kind: t.Kind()}
 	schemaCache[t] = n
 	switch t.Kind() {
 	case reflect.Struct:

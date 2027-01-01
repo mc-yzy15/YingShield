@@ -16,7 +16,7 @@ import (
 // vector on a 1 MiB file of opening brackets.
 const maxJSONDepth = 100
 
-// scanStrictJSON walks the raw config once at token level and rejects
+// checkedConfigJSON walks the raw config once at token level and rejects
 // the shapes the standard decoder would otherwise silently absorb:
 //
 //   - a top-level value that is not an object (a file containing just
@@ -32,29 +32,39 @@ const maxJSONDepth = 100
 //     writing null for a variable it failed to fill produced a
 //     silently unprotected process instead of an error.
 //
-// It runs before the real decode, which still enforces unknown-field
-// rejection and field types. The set of known keys and object shapes
-// comes from configSchema, the same reflection-derived schema that
-// drives normalization, validation and panel projection.
-func scanStrictJSON(data []byte) error {
+// It substitutes neutral values for unused data before typed decoding.
+// The decoder still enforces unknown-field rejection and field types.
+func checkedConfigJSON(data []byte, presets bool) ([]byte, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	scan := configJSONScan{Decoder: dec, data: data, presets: presets}
 	tok, err := dec.Token()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if d, ok := tok.(json.Delim); !ok || d != '{' {
-		return fmt.Errorf("top-level value must be a JSON object, got %s", describeToken(tok))
+		return nil, fmt.Errorf("top-level value must be a JSON object, got %s", describeToken(tok))
 	}
-	if err := scanObjectBody(dec, "$", 1, configSchema); err != nil {
-		return err
+	if err := scan.scanObjectBody("$", 1, configSchema); err != nil {
+		return nil, err
 	}
 	if _, err := dec.Token(); err != io.EOF {
 		if err == nil {
-			return fmt.Errorf("trailing data after JSON value")
+			return nil, fmt.Errorf("trailing data after JSON value")
 		}
-		return err
+		return nil, err
 	}
-	return nil
+	if scan.projected != nil {
+		return append(scan.projected, data[scan.last:]...), nil
+	}
+	return data, nil
+}
+
+type configJSONScan struct {
+	*json.Decoder
+	data, projected []byte
+	last            int
+	presets         bool
 }
 
 func describeToken(tok json.Token) string {
@@ -65,7 +75,7 @@ func describeToken(tok json.Token) string {
 		return fmt.Sprintf("%q", string(tok.(json.Delim)))
 	case string:
 		return "a string"
-	case float64:
+	case json.Number:
 		return "a number"
 	case bool:
 		return "a boolean"
@@ -80,7 +90,7 @@ func describeToken(tok json.Token) string {
 // exact field spellings, a map allows arbitrary keys, and nil (an
 // unknown key or a type mismatch the decoder will reject later)
 // only enforces the duplicate/null rules.
-func scanObjectBody(dec *json.Decoder, path string, depth int, node *schemaNode) error {
+func (dec *configJSONScan) scanObjectBody(path string, depth int, node *schemaNode) error {
 	seen := make(map[string]string)
 	for dec.More() {
 		keyTok, err := dec.Token()
@@ -92,6 +102,12 @@ func scanObjectBody(dec *json.Decoder, path string, depth int, node *schemaNode)
 			return fmt.Errorf("object key at %s is not a string", path)
 		}
 		folded := strings.ToLower(key)
+		if dec.presets && ignoreDecoyField(node, folded) {
+			if err := dec.discardValue(depth + 1); err != nil {
+				return err
+			}
+			continue
+		}
 		if first, dup := seen[folded]; dup {
 			if first == key {
 				return fmt.Errorf("duplicate key %q at %s (the later value would silently overwrite the earlier one)", key, path)
@@ -111,7 +127,7 @@ func scanObjectBody(dec *json.Decoder, path string, depth int, node *schemaNode)
 		} else if node != nil && node.isMap {
 			child = node.elem
 		}
-		if err := scanValue(dec, path+"."+key, depth+1, child); err != nil {
+		if err := dec.scanValue(path+"."+key, depth+1, child); err != nil {
 			return err
 		}
 	}
@@ -119,9 +135,38 @@ func scanObjectBody(dec *json.Decoder, path string, depth int, node *schemaNode)
 	return err
 }
 
+func (dec *configJSONScan) discardValue(depth int) error {
+	start := int(dec.InputOffset())
+	for start < len(dec.data) && strings.ContainsRune(" :\t\r\n", rune(dec.data[start])) {
+		start++
+	}
+	for nesting := 0; ; {
+		if depth+nesting > maxJSONDepth {
+			return fmt.Errorf("JSON nesting deeper than %d levels", maxJSONDepth)
+		}
+		token, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		switch token {
+		case json.Delim('{'), json.Delim('['):
+			nesting++
+		case json.Delim('}'), json.Delim(']'):
+			nesting--
+		}
+		if nesting == 0 {
+			break
+		}
+	}
+	dec.projected = append(dec.projected, dec.data[dec.last:start]...)
+	dec.projected = append(dec.projected, "null"...)
+	dec.last = int(dec.InputOffset())
+	return nil
+}
+
 // scanValue consumes one JSON value, rejecting nulls and recursing
 // into objects and arrays.
-func scanValue(dec *json.Decoder, path string, depth int, node *schemaNode) error {
+func (dec *configJSONScan) scanValue(path string, depth int, node *schemaNode) error {
 	if depth > maxJSONDepth {
 		return fmt.Errorf("JSON nesting deeper than %d levels at %s", maxJSONDepth, path)
 	}
@@ -135,14 +180,14 @@ func scanValue(dec *json.Decoder, path string, depth int, node *schemaNode) erro
 	case json.Delim:
 		switch v {
 		case '{':
-			return scanObjectBody(dec, path, depth, node)
+			return dec.scanObjectBody(path, depth, node)
 		case '[':
 			var elem *schemaNode
 			if node != nil && (node.kind == reflect.Slice || node.kind == reflect.Array) {
 				elem = node.elem
 			}
 			for i := 0; dec.More(); i++ {
-				if err := scanValue(dec, fmt.Sprintf("%s[%d]", path, i), depth+1, elem); err != nil {
+				if err := dec.scanValue(fmt.Sprintf("%s[%d]", path, i), depth+1, elem); err != nil {
 					return err
 				}
 			}

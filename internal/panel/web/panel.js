@@ -227,16 +227,17 @@ function initPanel() {
         body = { action, zone, host };
         if (action === "configure") {
           body.mode = values.get("mode");
-          body.entries = Array.from(form.querySelectorAll("[data-decoy-entry]")).map((entry) => ({
-            path: entry.querySelector('[name="entry_path"]').value.trim(),
-            template_id: entry.querySelector('[name="template_id"]').value,
-            kind: entry.querySelector('[name="kind"]').value,
-          })).filter((entry) => entry.path);
+          if (values.has("preset")) body.preset = values.get("preset");
+          const group = form.querySelector("[data-entry-group]");
+          if (group) body[group.dataset.entryGroup] = Array.from(group.querySelectorAll("[data-entry]"))
+            .filter((entry) => entry.querySelector("[data-entry-key]").value.trim())
+            .map((entry) => Object.fromEntries(Array.from(entry.querySelectorAll("[name]"),
+              (field) => [field.name, field.value.trim()])));
           if (body.mode === "active") confirmation = "将对该主机的指定空闲路径返回合成响应；Canary 模板还会签发凭证。真实路由冲突会阻止保存。继续吗？";
         } else if (action === "receiver") {
-          body.enabled = values.has("enabled");
-          body.path = values.get("path").trim();
-          body.tls_terminated = values.has("tls_terminated");
+          for (const field of form.elements) {
+            if (field.name) body[field.name] = field.type === "checkbox" ? field.checked : field.value.trim();
+          }
           if (body.enabled) confirmation = "将在此主机保留一个 HTTPS 路径接收 Canary 提交；接收事件可能触发告警。真实路由冲突会阻止保存。继续吗？";
         } else if (action === "rotate") body.template = form.dataset.template;
         else if (action === "revoke") body.batch = form.dataset.batch;

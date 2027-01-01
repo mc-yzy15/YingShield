@@ -147,7 +147,7 @@ Geo、AI 及 nginx 风格站点选项。
 | 管理面板 | ✅ | 令牌鉴权；指标、JSONL 导出、粗粒度热切换、申请证书和 nginx 迁移预览 |
 | 保护范围限制（1 zone / 10 主机名） | ✅ | 超限新创建逐个拒绝并警告，存量保护不受影响 |
 | Zone 主机名路由 | ✅ | 仅保护和转发 `sites` 逐个列出的 Host；未列出返回 404，社区版无通配路由 |
-| 粗粒度开关 | ✅ | 保护等级预设、`ruleset` 与面板粗粒度编辑已实现；无逐规则精细开关 |
+| 防护设置 | ✅ | 面板支持保护等级预设和 `ruleset` 选择 |
 | TLS / ACME | ✅ | HTTP-01 或 DNS-01（手工/webhook）；自带服务端证书、可选面板 TLS |
 | TLS 策略 | ✅ | 所有 HTTPS 站点默认 **TLS 1.3 + X25519MLKEM768 后量子混合**密钥交换与 **HSTS**；自签名/过期/域名不匹配证书默认拒绝（放行自签名需显式确认文案） |
 | nginx 迁移 | ✅ | CLI 先预览再生成配置，面板支持预览；990 条指令矩阵标出需人工处理的替代方案和不支持项，原配置不动。见[迁移指南](docs/NGINX-MIGRATION.md) |
@@ -163,7 +163,7 @@ Geo、AI 及 nginx 风格站点选项。
 
 ## 许可证与致谢
 
-本项目以 **AGPL-3.0** 开源，见 [LICENSE](LICENSE)。
+本项目以 **AGPL-3.0** 开源，见 [LICENSE](LICENSE) 与[许可补充条款](docs/LICENSE-ADDITIONAL.md)（版本分档、商标、禁止闭源利用）。
 
 设计上参照了优秀的开源项目；规则集以 OWASP CRS（Apache-2.0）
 为底座。明细见 [docs/CREDITS.md](docs/CREDITS.md) 与

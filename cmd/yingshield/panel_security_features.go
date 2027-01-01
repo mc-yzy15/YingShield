@@ -105,9 +105,12 @@ func (adapter securityPanel) mutateModules(action string, operation func(modstat
 	return err
 }
 
+func (adapter securityPanel) DecoyOverrides() bool { return adapter.cfg.DecoyOverrides() }
+
 func (adapter securityPanel) DecoyStatus() panel.DecoysView {
 	canaryWritable := adapter.canaries.Writable()
 	view := panel.DecoysView{Wired: true, Writable: adapter.config != nil,
+		Overrides:        adapter.cfg.DecoyOverrides(),
 		ReceiverWritable: adapter.config != nil && adapter.runtime.state.lease != nil,
 		CanaryReady:      adapter.config != nil && canaryWritable && adapter.runtime.state.lease != nil}
 	receiver := adapter.cfg.DecoyReceiver()
@@ -122,9 +125,12 @@ func (adapter securityPanel) DecoyStatus() panel.DecoysView {
 	events := adapter.runtime.state.decoyEvents.Query(0)
 	for _, zone := range adapter.cfg.Zones {
 		for _, site := range zone.Sites {
-			row := panel.DecoyHostView{Zone: zone.Zone, Host: site.Host, Mode: decoy.Off, RouteStatus: "未启用", ReceiverStatus: "off（未开启）"}
+			row := panel.DecoyHostView{Zone: zone.Zone, Host: site.Host, Mode: decoy.Off, Preset: decoy.StandardPreset, RouteStatus: "未启用", ReceiverStatus: "off（未开启）"}
 			if site.Decoy != nil {
 				row.Entries = site.Decoy.Entries
+				if site.Decoy.Preset != "" {
+					row.Preset = site.Decoy.Preset
+				}
 				if site.Decoy.Mode != "" {
 					row.Mode = site.Decoy.Mode
 				}
@@ -197,7 +203,13 @@ func (adapter securityPanel) ChangeDecoy(change panel.DecoyChange) error {
 	switch change.Action {
 	case "configure":
 		site := decoySite(next, change.Zone, change.Host)
-		site.Decoy = &decoy.Config{Mode: change.Mode, Entries: change.Entries, Confirmed: change.Mode == decoy.Active && change.Confirmed}
+		site.Decoy = &decoy.Config{Mode: change.Mode, Confirmed: change.Mode == decoy.Active && change.Confirmed}
+		if next.DecoyOverrides() {
+			site.Decoy.Entries = change.Entries
+		}
+		if len(site.Decoy.Entries) == 0 {
+			site.Decoy.Preset = change.Preset
+		}
 	case "receiver":
 		receiver := next.DecoyReceiver()
 		if receiver.Enabled && receiver.Host != change.Host {
@@ -207,7 +219,15 @@ func (adapter securityPanel) ChangeDecoy(change panel.DecoyChange) error {
 			return panel.FeatureReadOnly
 		}
 		receiver.Enabled, receiver.Confirmed, receiver.Host = change.Enabled, change.Enabled && change.Confirmed, change.Host
-		receiver.Path, receiver.TLSTerminated = change.Path, change.TLSTerminated
+		if next.DecoyOverrides() {
+			receiver.Path, receiver.TLSTerminated = change.Path, change.TLSTerminated
+			if change.Port != nil {
+				receiver.Port = *change.Port
+			}
+			if change.Exposure != nil {
+				receiver.Exposure = *change.Exposure
+			}
+		}
 		next.Decoy = &decoy.InstanceConfig{SchemaVersion: 1, Receiver: receiver}
 	default:
 		return panel.FeatureInvalid

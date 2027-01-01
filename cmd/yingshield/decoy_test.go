@@ -16,13 +16,28 @@ import (
 	"github.com/mc-yzy15/YingShield/internal/decoy"
 	"github.com/mc-yzy15/YingShield/internal/endpoint"
 	"github.com/mc-yzy15/YingShield/internal/panel"
+	"github.com/mc-yzy15/YingShield/internal/plugin"
 )
 
 const decoyTestPath = "/api/assistant/tools"
 const decoyTestToken = "decoy-panel-test-token-1234567890"
 
+type testDecoyLicense struct{}
+
+func (testDecoyLicense) Valid() bool             { return true }
+func (testDecoyLicense) Edition() plugin.Edition { return plugin.EditionCommercial }
+func (testDecoyLicense) Zones() int              { return 1 }
+
+func useTestDecoyLicense(t *testing.T) {
+	t.Helper()
+	previous := runtimeLicense
+	runtimeLicense = testDecoyLicense{}
+	t.Cleanup(func() { runtimeLicense = previous })
+}
+
 func startDecoyRuntime(t *testing.T, mode decoy.Mode) (http.Handler, http.Handler, *runtimeState, func(decoy.Mode, string) error) {
 	t.Helper()
+	useTestDecoyLicense(t)
 	file := filepath.Join(t.TempDir(), "yingshield.json")
 	write := func(mode decoy.Mode, entryPath string) {
 		t.Helper()
@@ -35,7 +50,7 @@ func startDecoyRuntime(t *testing.T, mode decoy.Mode) (http.Handler, http.Handle
 		}
 	}
 	write(mode, decoyTestPath)
-	cfg, err := config.Load(file)
+	cfg, err := config.LoadWithLicense(file, runtimeLicense)
 	if err != nil {
 		t.Fatal(err)
 	}

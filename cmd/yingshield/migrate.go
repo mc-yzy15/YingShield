@@ -77,7 +77,7 @@ func runMigrate(args []string, stdout io.Writer) error {
 	cfg := config.Defaults()
 	if *into != "" {
 		target = *into
-		existing, err := config.Load(*into)
+		existing, err := config.LoadWithLicense(*into, runtimeLicense)
 		if err != nil {
 			return fmt.Errorf("migrate nginx: load existing config: %w", err)
 		}

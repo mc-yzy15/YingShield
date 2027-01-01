@@ -165,7 +165,7 @@ Early development (v0.1 skeleton), not production-ready yet.
 | Management panel | ✅ | Token auth; metrics, JSONL export, live coarse settings, certificate requests, and nginx migration previews |
 | Scope limits (1 zone / 10 hostnames) | ✅ | Over-limit creations rejected individually with a warning; existing protection unaffected |
 | Zone hostname routing | ✅ | Only exact hosts listed in `sites` are protected and forwarded; unlisted hosts get 404, no Community wildcard routing |
-| Coarse switches | ✅ | Protection-level presets, `ruleset` and coarse panel edits; fine-grained rule controls are not available |
+| Protection settings | ✅ | Protection-level presets and `ruleset` selection in the panel |
 | TLS / ACME | ✅ | HTTP-01 or DNS-01 (manual/webhook); operator-supplied serving certificates and optional panel TLS |
 | TLS policy | ✅ | Every HTTPS site: **TLS 1.3 + X25519MLKEM768 post-quantum hybrid** key exchange and **HSTS** by default; self-signed/expired/hostname-mismatched certificates refused (explicit acknowledgement required to allow self-signed) |
 | nginx migration | ✅ | CLI preview and config generation, plus panel preview. The 990-directive matrix flags workarounds and unsupported directives for manual review; nginx config is unchanged. See [migration guide](docs/NGINX-MIGRATION.md) |
@@ -181,7 +181,7 @@ Early development (v0.1 skeleton), not production-ready yet.
 
 ## License and credits
 
-YingShield is licensed under **AGPL-3.0**; see [LICENSE](LICENSE).
+YingShield is licensed under **AGPL-3.0**; see [LICENSE](LICENSE) and the [additional terms](docs/LICENSE-ADDITIONAL.md) (edition tiers, trademark, prohibited closed-source use).
 
 Design references excellent open-source projects; the ruleset is
 based on the OWASP CRS (Apache-2.0). See

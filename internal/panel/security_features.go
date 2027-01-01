@@ -54,11 +54,13 @@ type installedModule struct {
 
 type DecoyManager interface {
 	DecoyStatus() DecoysView
+	DecoyOverrides() bool
 	ChangeDecoy(DecoyChange) error
 }
 
 type DecoysView struct {
 	Wired, Writable, CanaryReady, ReceiverWritable bool
+	Overrides                                      bool
 	ReceiverHost                                   string
 	Hosts                                          []DecoyHostView
 }
@@ -66,6 +68,7 @@ type DecoysView struct {
 type DecoyHostView struct {
 	Zone, Host                                string
 	Mode                                      decoy.Mode
+	Preset                                    decoy.Preset
 	Entries                                   []decoy.Entry
 	Batches                                   []decoy.BatchStatus
 	Events                                    []Event
@@ -97,11 +100,14 @@ type DecoyChange struct {
 	Host          string        `json:"host"`
 	Confirmed     bool          `json:"confirmed"`
 	Mode          decoy.Mode    `json:"mode"`
+	Preset        decoy.Preset  `json:"preset"`
 	Entries       []decoy.Entry `json:"entries"`
 	Template      string        `json:"template"`
 	Batch         string        `json:"batch"`
 	Enabled       bool          `json:"enabled"`
 	Path          string        `json:"path"`
+	Port          *int          `json:"port"`
+	Exposure      *string       `json:"exposure"`
 	TLSTerminated bool          `json:"tls_terminated"`
 }
 
@@ -279,7 +285,18 @@ func (h *handler) apiDecoyChange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var change DecoyChange
-	if !decodeFeatureMutation(w, r, &change) {
+	var target any = &change
+	if !h.deps.Decoys.DecoyOverrides() {
+		target = &struct {
+			*DecoyChange
+			Entries       json.RawMessage `json:"entries"`
+			Path          json.RawMessage `json:"path"`
+			Port          json.RawMessage `json:"port"`
+			Exposure      json.RawMessage `json:"exposure"`
+			TLSTerminated json.RawMessage `json:"tls_terminated"`
+		}{DecoyChange: &change}
+	}
+	if !decodeFeatureMutation(w, r, target) {
 		return
 	}
 	message := "变更已生效。"

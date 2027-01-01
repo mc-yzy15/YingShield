@@ -20,8 +20,27 @@ const (
 
 var ErrConflict = errors.New("decoy path conflicts with real routing")
 
+type Preset string
+
+const (
+	StandardPreset Preset = "standard"
+	CanaryPreset   Preset = "canary"
+)
+
+func (preset Preset) Entries() []Entry {
+	switch preset {
+	case "", StandardPreset:
+		return []Entry{{Path: "/api/ai-tools", TemplateID: "ai-tools-v1"}}
+	case CanaryPreset:
+		return []Entry{{Path: "/catalog", TemplateID: "ai-tools-v1", Kind: CanaryKind}}
+	default:
+		return nil
+	}
+}
+
 type Config struct {
 	Mode      Mode    `json:"mode,omitempty"`
+	Preset    Preset  `json:"preset,omitempty"`
 	Confirmed bool    `json:"confirmed,omitempty"`
 	Entries   []Entry `json:"entries,omitempty"`
 }
@@ -83,6 +102,9 @@ func (cfg ReceiverConfig) URL(receiverPath string) string {
 func (cfg Config) Enabled() bool { return cfg.Mode == Observe || cfg.Mode == Active }
 
 func (cfg Config) Validate() error {
+	if cfg.Preset != "" && cfg.Preset != StandardPreset && cfg.Preset != CanaryPreset {
+		return errors.New("invalid decoy preset")
+	}
 	switch cfg.Mode {
 	case "", Off, Observe, Active:
 	default:

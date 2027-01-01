@@ -40,6 +40,7 @@ func writeCanaryConfig(test *testing.T, content string) string {
 }
 
 func TestDecoyCLIStateAndWriterLock(test *testing.T) {
+	useTestDecoyLicense(test)
 	var output bytes.Buffer
 	off := writeCanaryConfig(test, `{}`)
 	if err := run([]string{"decoy", "receiver", "status", "-config", off}, &output); err != nil ||
@@ -88,8 +89,9 @@ func TestDecoyCLIStateAndWriterLock(test *testing.T) {
 }
 
 func TestDecoyRuntimeAlertsWithoutBusinessDecision(test *testing.T) {
+	useTestDecoyLicense(test)
 	path := writeCanaryConfig(test, canaryConfig)
-	cfg, err := config.Load(path)
+	cfg, err := config.LoadWithLicense(path, runtimeLicense)
 	if err != nil {
 		test.Fatal(err)
 	}
@@ -173,7 +175,7 @@ func TestDecoyReceiverConfigRejectsUnsafeDeployment(test *testing.T) {
 	} {
 		test.Run(name, func(subtest *testing.T) {
 			path := writeCanaryConfig(subtest, strings.Replace(canaryConfig, replacement[0], replacement[1], 1))
-			if _, err := config.Load(path); err == nil {
+			if _, err := config.LoadWithLicense(path, testDecoyLicense{}); err == nil {
 				subtest.Fatal("unsafe receiver configuration was accepted")
 			}
 		})

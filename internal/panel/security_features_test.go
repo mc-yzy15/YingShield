@@ -23,6 +23,7 @@ type featureFixture struct {
 
 func (fixture *featureFixture) ModuleStatus() SignedModulesView { return fixture.modules }
 func (fixture *featureFixture) DecoyStatus() DecoysView         { return fixture.decoys }
+func (fixture *featureFixture) DecoyOverrides() bool            { return fixture.decoys.Overrides }
 func (fixture *featureFixture) ImportModule(pack, policy io.Reader) error {
 	fixture.calls++
 	return fixture.err

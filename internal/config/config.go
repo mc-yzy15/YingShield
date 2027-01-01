@@ -21,6 +21,7 @@ import (
 
 	"github.com/mc-yzy15/YingShield/internal/core"
 	"github.com/mc-yzy15/YingShield/internal/decoy"
+	"github.com/mc-yzy15/YingShield/internal/plugin"
 	zonepkg "github.com/mc-yzy15/YingShield/internal/zone"
 )
 
@@ -159,6 +160,7 @@ type Config struct {
 	secretReferences map[string]string
 	psl              *zonepkg.PSL
 	pslPath          string
+	decoyOverrides   bool
 }
 
 // Defaults returns the default configuration: proxy on :8080, panel on
@@ -190,6 +192,10 @@ func (c *Config) BodyInspectLimitBytes() int {
 // Community Edition limits. Unknown fields are rejected so typos in
 // setting names fail loudly instead of being silently ignored.
 func Load(path string) (*Config, error) {
+	return LoadWithLicense(path, nil)
+}
+
+func LoadWithLicense(path string, license plugin.License) (*Config, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("config: path is empty")
 	}
@@ -209,10 +215,13 @@ func Load(path string) (*Config, error) {
 	// keys (incl. case/escape variants), case-variant spellings of
 	// known keys, explicit nulls and a non-object top level are all
 	// rejected instead of silently absorbed (see strict_json.go).
-	if err := scanStrictJSON(data); err != nil {
+	allowOverrides := license != nil && license.Edition() == plugin.EditionCommercial && license.Valid()
+	data, err = checkedConfigJSON(data, !allowOverrides)
+	if err != nil {
 		return nil, fmt.Errorf("config: parse %s: %w", path, err)
 	}
 	cfg := Defaults()
+	cfg.decoyOverrides = allowOverrides
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(cfg); err != nil {
@@ -386,6 +395,7 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("config: nil config")
 	}
 	c.normalize()
+	c.applyDecoyPresets()
 	if c.pslPath != c.PSLFile {
 		if err := c.loadPSL("."); err != nil {
 			return err
