@@ -197,7 +197,7 @@ func validateSiteNginx(s core.Site, listenHost string, listenPort int, panelHost
 	if !siteHasAction && !locationHasAction {
 		return fmt.Errorf("config: site %q has no action: set at least one of upstream, upstreams, root or return (on the site or on a location)", s.Host)
 	}
-	return nil
+	return s.ValidateDecoy()
 }
 
 func noteLimitZones(note func(kind, zone, sig string) error, o *core.SiteOptions) error {

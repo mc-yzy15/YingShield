@@ -1,6 +1,6 @@
 # YingShield-瀛盾 AI 诱饵模块：产品与工程规格
 
-**状态：设计提案，未实现。** 本文中的接口接线、配置字段、阈值、资源预算和验收指标均为拟议规格；标为「已定」的内容来自产品约束。第 11 节列出需要产品负责人拍板的事项。
+**状态：引擎首切片已接线，见 §7.1 下方示例。** 其余接口、阈值、资源预算和验收指标仍为拟议规格；标为「已定」的内容来自产品约束。第 11 节列出需要产品负责人拍板的事项。
 
 **与现有设计的关系：** 诱饵为端点清单、行为链和 AI 检查提供额外证据，不是第四套独立裁决系统。`docs/THREAT-MODEL.md` 旧表将蜜罐路径列为商业增强，`docs/AI-DEFENSE.md` 还有 Enterprise 提案；本规格按已定产品决策执行：三种诱饵的基本保护面向 CE，不设 Enterprise，不销售威胁情报。
 
@@ -157,6 +157,23 @@
 | `zones[].sites[].decoy.canary` | `watermark_scope` 为 `batch`（默认）或 `decoy_session`；`rotation_hours` 整数 `1..168`、默认 `24`；`retired_hours` 整数 `0..168`、默认 `48`；`capture_on_business` 布尔、默认 `false`。无有效接收器不得启用凭证型模板；业务捕获须有明确 host 授权。 |
 | `zones[].sites[].decoy.authorized_tests[]` | 每 host 最多 32 个登记窗口：`id`、`path_scope`（限本站诱饵）、`start_at` / `end_at`（UTC，最长 24 小时）、`identity_ref`（受信运行标识引用，禁止明文密钥）、`change_ref`（变更/授权记录号）；只抑制诱饵增量。 |
 | `zones[].sites[].decoy.disposition` | `notify`（默认）/ `conservative`；后者允许第 4 节有佐证的增量处置。无论档位都不可配置负分、绕过既有规则、诱饵单因子硬拦或 IP 封禁。 |
+
+**首切片可用配置：** `decoy` 放在 `zones[].sites[]` 下；例如，一个只对 `/health` 声明真实路由的专用站点：
+
+```json
+{
+  "host": "preview.example.com",
+  "locations": [{"path": "/health", "modifier": "=", "return": {"code": 200}}],
+  "decoy": {
+    "mode": "observe",
+    "entries": [{"path": "/api/assistant/tools", "template_id": "ai-tools-v1"}]
+  }
+}
+```
+
+省略该段或设置 `mode: off` 不接管。观察不会改变原响应；核对路由所有权后，在同一站点设置 `mode: active` 和 `confirmed: true`，再使用现有配置重载。配置冲突拒绝应用，运行中的代保持不变；若要新增与诱饵重叠的真实路由，请在同次变更先停用该诱饵。站点级回源只允许观察，不能靠一次 404 证明可激活。真实精确/前缀/正则路由和端点清单优先；CE 端点清单当前不按 hostname 分区，因此清单冲突按实例保守判断。已知端点或学习候选后续占用激活路径时，运行中的代停止接管并记录冲突。
+
+内置模板只返回无凭据、无外链的静态 JSON，GET/HEAD 支持本地响应，其他方法不回源。预算按来源、zone 和实例隔离于业务；事件进入现有事件查询与导出，但存放在独立的有界内存分区。影子分最高 1，只用于告警，不参与 WAF 阈值。超预算时不保证逐条记录，业务统计不计入本地诱饵请求。未实现接收器、凭据、落盘留存或运营 UI。
 
 ### 7.2 事件和留存
 

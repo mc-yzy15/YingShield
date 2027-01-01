@@ -17,6 +17,7 @@ import (
 	"github.com/mc-yzy15/YingShield/internal/challenge"
 	"github.com/mc-yzy15/YingShield/internal/config"
 	"github.com/mc-yzy15/YingShield/internal/core"
+	"github.com/mc-yzy15/YingShield/internal/decoy"
 	"github.com/mc-yzy15/YingShield/internal/detect"
 	"github.com/mc-yzy15/YingShield/internal/endpoint"
 	"github.com/mc-yzy15/YingShield/internal/events"
@@ -30,6 +31,8 @@ type runtimeState struct {
 	lifecycle     context.Context
 	registry      *endpoint.Registry
 	events        *events.MemoryStore
+	decoyEvents   *events.DecoyStore
+	decoyBudget   *decoy.Budget
 	challenge     *challenge.Challenger
 	startedAt     time.Time
 	observability *observability
@@ -69,6 +72,8 @@ func newRuntimeState(cfg *config.Config, secret []byte, dir string) *runtimeStat
 		state.challenge = challenge.NewPersistent(secret, difficulty, dir)
 	}
 	state.observability = &observability{store: state.events}
+	state.decoyBudget = decoy.NewBudget()
+	state.decoyEvents = &events.DecoyStore{}
 	return state
 }
 

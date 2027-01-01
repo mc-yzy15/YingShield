@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -65,7 +66,10 @@ func presetFor(level core.ProtectionLevel) levelPreset {
 }
 
 // panelAdapter bridges events.MemoryStore to panel's small interfaces.
-type panelAdapter struct{ store *events.MemoryStore }
+type panelAdapter struct {
+	store  *events.MemoryStore
+	decoys *events.DecoyStore
+}
 
 func (a panelAdapter) Stats() panel.Stats {
 	s := a.store.Stats()
@@ -81,16 +85,32 @@ func (a panelAdapter) Stats() panel.Stats {
 
 func (a panelAdapter) Events(limit int) []panel.Event {
 	evts := a.store.Query(events.Filter{Limit: limit})
-	out := make([]panel.Event, 0, len(evts))
-	for i := len(evts) - 1; i >= 0; i-- { // newest first for the panel
-		e := evts[i]
-		out = append(out, panel.Event{
-			Time: e.Time, RequestID: e.RequestID, Zone: e.Zone, Host: e.Host, ClientIP: e.IP, Method: e.Method,
-			Path: e.Path, Action: e.Action.String(), Module: e.Module,
-			RuleID: e.Rule, Reason: e.Reason, Score: e.Score,
-		})
+	decoys := a.decoys.Query(limit)
+	out := make([]panel.Event, 0, len(evts)+len(decoys))
+	for index := len(evts) - 1; index >= 0; index-- {
+		out = append(out, panelEvent(evts[index]))
+	}
+	for index := len(decoys) - 1; index >= 0; index-- {
+		event := decoys[index]
+		item := panelEvent(event.Event)
+		item.Template, item.Source, item.ShadowScore = event.Template, event.Source, event.ShadowScore
+		out = append(out, item)
+	}
+	if len(decoys) > 0 {
+		slices.SortStableFunc(out, func(first, second panel.Event) int { return second.Time.Compare(first.Time) })
+		if limit > 0 && len(out) > limit {
+			out = out[:limit]
+		}
 	}
 	return out
+}
+
+func panelEvent(event events.Event) panel.Event {
+	return panel.Event{
+		Time: event.Time, RequestID: event.RequestID, Zone: event.Zone, Host: event.Host, ClientIP: event.IP,
+		Method: event.Method, Path: event.Path, Action: event.Action.String(), Module: event.Module,
+		RuleID: event.Rule, Reason: event.Reason, Score: event.Score,
+	}
 }
 
 // aiStatusAdapter bridges the AI-defense module plus its config

@@ -66,18 +66,21 @@ type Stats struct {
 
 // Event is one recorded request decision, for the recent-events list.
 type Event struct {
-	Time      time.Time `json:"time"`
-	RequestID string    `json:"request_id,omitempty"`
-	Zone      string    `json:"zone,omitempty"`
-	Host      string    `json:"host"`
-	ClientIP  string    `json:"client_ip"`
-	Method    string    `json:"method"`
-	Path      string    `json:"path"`
-	Action    string    `json:"action"`
-	Module    string    `json:"module,omitempty"`
-	RuleID    string    `json:"rule_id,omitempty"`
-	Reason    string    `json:"reason,omitempty"`
-	Score     int       `json:"score,omitempty"`
+	Time        time.Time `json:"time"`
+	RequestID   string    `json:"request_id,omitempty"`
+	Zone        string    `json:"zone,omitempty"`
+	Host        string    `json:"host"`
+	ClientIP    string    `json:"client_ip"`
+	Method      string    `json:"method"`
+	Path        string    `json:"path"`
+	Action      string    `json:"action"`
+	Module      string    `json:"module,omitempty"`
+	RuleID      string    `json:"rule_id,omitempty"`
+	Reason      string    `json:"reason,omitempty"`
+	Score       int       `json:"score,omitempty"`
+	Template    string    `json:"template,omitempty"`
+	Source      string    `json:"source,omitempty"`
+	ShadowScore int       `json:"shadow_score,omitempty"`
 	// StatusCode is the upstream response status when recorded;
 	// zero means not recorded (the response-status distribution
 	// is then honestly absent rather than synthesized).
@@ -442,6 +445,9 @@ func sanitizeEvent(e Event) Event {
 	e.RuleID = cleanField(e.RuleID, 64)
 	e.Reason = cleanRedacted(e.Reason, 256)
 	e.Score = min(max(e.Score, 0), 100)
+	e.Template = cleanField(e.Template, 64)
+	e.Source = cleanField(e.Source, 16)
+	e.ShadowScore = min(max(e.ShadowScore, 0), 20)
 	if e.StatusCode < 100 || e.StatusCode > 599 {
 		e.StatusCode = 0
 	}

@@ -214,7 +214,18 @@ func (r *runtime) build(cfg *config.Config) (*generation, *certmgr.Manager, erro
 		proxyOpts = append(proxyOpts, proxy.WithStrictBodyInspection(true))
 	}
 	proxyOpts = append(proxyOpts, proxy.WithUpstreamDialGuard(ownListenerDialGuard(cfg)))
-	health := proxy.NewHandler(cfg.Zones, inspect, proxyOpts...)
+	localModules := append([]core.Module{ownRules, crsModule}, moduleRuntime.Modules...)
+	localPipe := pipeline.New(localModules...).WithOptions(pipeline.WithScoreThreshold(0))
+	health, err := proxy.NewHandlerWithDecoys(cfg.Zones, inspect, proxy.DecoyOptions{
+		Budget: state.decoyBudget, Occupied: state.registry.OccupiesPath, AddEvent: state.decoyEvents.Add,
+		Inspect: func(ctx context.Context, rc *core.RequestContext) core.Decision {
+			applyRuleExceptions(rc, exceptions)
+			return localPipe.Inspect(ctx, rc)
+		},
+	}, proxyOpts...)
+	if err != nil {
+		return nil, nil, err
+	}
 	proxyHandler := cfg.TLS.Policy().Middleware(health)
 	for _, warning := range cfg.TLS.Warnings() {
 		slog.Warn("tls policy weakened by configuration", "detail", warning)
@@ -252,7 +263,7 @@ func (r *runtime) build(cfg *config.Config) (*generation, *certmgr.Manager, erro
 	if len(cfg.Zones) > 0 {
 		zone = cfg.Zones[0].Zone
 	}
-	adapter := panelAdapter{store: store}
+	adapter := panelAdapter{store: store, decoys: state.decoyEvents}
 	ownCount, crsCount, crsVersion := ruleCounts(ownRules, crsModule)
 	if signedBaseline != nil {
 		crsCount, crsVersion = signedBaseline.RuleCount, signedBaseline.CRSVersion
@@ -344,10 +355,30 @@ func validateLiveChange(old, next *config.Config) error {
 		return fmt.Errorf("alerts configuration changes require a restart")
 	case old.AIDefense.LocalModelDir != next.AIDefense.LocalModelDir:
 		return fmt.Errorf("local model directory changes require a restart")
-	case !reflect.DeepEqual(old.Zones, next.Zones) && (len(old.Zones) != 0 || len(next.Zones) != 0) && (old.TLSListen != "" || old.ACME.Enabled):
+	case (old.TLSListen != "" || old.ACME.Enabled) && !sameBusinessSites(old.Zones, next.Zones):
 		return fmt.Errorf("site changes with TLS or ACME enabled require a restart")
 	case proxy.HTTPServerSettings(old.Zones) != proxy.HTTPServerSettings(next.Zones):
 		return fmt.Errorf("site changes that affect listener timeouts or header limits require a restart")
 	}
 	return nil
+}
+
+func sameBusinessSites(old, next []core.ZoneConfig) bool {
+	if len(old) != len(next) {
+		return false
+	}
+	for index, zone := range old {
+		other := next[index]
+		if zone.Zone != other.Zone || len(zone.Sites) != len(other.Sites) {
+			return false
+		}
+		for siteIndex, site := range zone.Sites {
+			nextSite := other.Sites[siteIndex]
+			site.Decoy, nextSite.Decoy = nil, nil
+			if !reflect.DeepEqual(site, nextSite) {
+				return false
+			}
+		}
+	}
+	return true
 }
