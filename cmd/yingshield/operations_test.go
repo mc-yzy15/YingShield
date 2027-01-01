@@ -59,7 +59,9 @@ func TestLiveConfigurationAndObservability(t *testing.T) {
 		if csrf != "" {
 			req.Header.Set("X-YingShield-CSRF", csrf)
 		}
-		req.Header.Set("Content-Type", "application/json")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
 		out := httptest.NewRecorder()
 		handler.ServeHTTP(out, req)
 		return out
@@ -80,7 +82,7 @@ func TestLiveConfigurationAndObservability(t *testing.T) {
 		return request(panelHandler, http.MethodPost, "http://localhost"+route, body, token, csrf())
 	}
 	probe := func() *httptest.ResponseRecorder {
-		return request(proxyHandler, http.MethodGet, "http://example.com/.env", "", "", "")
+		return request(proxyHandler, http.MethodGet, "http://example.com/page.css?q=%3Cscript", "", "", "")
 	}
 	if response := probe(); response.Code != http.StatusForbidden {
 		t.Fatalf("initial rules did not block: HTTP %d", response.Code)
@@ -93,7 +95,8 @@ func TestLiveConfigurationAndObservability(t *testing.T) {
 	if response := panelGET("/metrics", token); !strings.Contains(response.Body.String(), `yingshield_decisions_total{action="block"} 1`) {
 		t.Fatalf("missing block counter: %s", response.Body)
 	}
-	if response := panelGET("/api/events.jsonl?limit=1", token); response.Code != http.StatusOK || strings.Count(response.Body.String(), "\n") != 1 || !strings.Contains(response.Body.String(), `"action":"block"`) {
+	if response := panelGET("/api/events.jsonl?limit=1", token); response.Code != http.StatusOK || strings.Count(response.Body.String(), "\n") != 1 ||
+		!strings.Contains(response.Body.String(), `"action":"block"`) || !strings.Contains(response.Body.String(), `"rule_id":"YS-R-022"`) {
 		t.Fatalf("bad export: HTTP %d, %s", response.Code, response.Body)
 	}
 	if response := panelGET("/.well-known/security.txt", ""); response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "security/advisories/new") {
@@ -101,7 +104,7 @@ func TestLiveConfigurationAndObservability(t *testing.T) {
 	}
 	response := post("/api/config", `{"level":"high","ruleset":"off"}`)
 	var result panel.ConfigApplyResult
-	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &result) != nil || result.RestartRequired || result.Config.Level != "high" {
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &result) != nil || result.RestartRequired || result.Config.Level != "high" || result.Config.Ruleset != "off" {
 		t.Fatalf("live update did not succeed: HTTP %d, %s", response.Code, response.Body)
 	}
 	if response := probe(); response.Code != http.StatusOK || response.Body.String() != "origin" {

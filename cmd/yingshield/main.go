@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -31,6 +32,7 @@ import (
 	"github.com/mc-yzy15/YingShield/internal/core"
 	"github.com/mc-yzy15/YingShield/internal/crsdata"
 	"github.com/mc-yzy15/YingShield/internal/events"
+	"github.com/mc-yzy15/YingShield/internal/modtrust"
 	"github.com/mc-yzy15/YingShield/internal/panel"
 	"github.com/mc-yzy15/YingShield/internal/proxy"
 	"github.com/mc-yzy15/YingShield/internal/rules"
@@ -65,7 +67,10 @@ func presetFor(level core.ProtectionLevel) levelPreset {
 }
 
 // panelAdapter bridges events.MemoryStore to panel's small interfaces.
-type panelAdapter struct{ store *events.MemoryStore }
+type panelAdapter struct {
+	store  *events.MemoryStore
+	decoys *events.DecoyStore
+}
 
 func (a panelAdapter) Stats() panel.Stats {
 	s := a.store.Stats()
@@ -81,16 +86,34 @@ func (a panelAdapter) Stats() panel.Stats {
 
 func (a panelAdapter) Events(limit int) []panel.Event {
 	evts := a.store.Query(events.Filter{Limit: limit})
-	out := make([]panel.Event, 0, len(evts))
-	for i := len(evts) - 1; i >= 0; i-- { // newest first for the panel
-		e := evts[i]
-		out = append(out, panel.Event{
-			Time: e.Time, RequestID: e.RequestID, Zone: e.Zone, Host: e.Host, ClientIP: e.IP, Method: e.Method,
-			Path: e.Path, Action: e.Action.String(), Module: e.Module,
-			RuleID: e.Rule, Reason: e.Reason, Score: e.Score,
-		})
+	decoys := a.decoys.Query(limit)
+	out := make([]panel.Event, 0, len(evts)+len(decoys))
+	for index := len(evts) - 1; index >= 0; index-- {
+		out = append(out, panelEvent(evts[index]))
+	}
+	for index := len(decoys) - 1; index >= 0; index-- {
+		event := decoys[index]
+		item := panelEvent(event.Event)
+		item.Template, item.Source, item.ShadowScore = event.Template, event.Source, event.ShadowScore
+		item.Batch, item.Fingerprint = event.Batch, event.Fingerprint
+		item.Priority, item.PersistenceFailed = event.Priority, event.PersistenceFailed
+		out = append(out, item)
+	}
+	if len(decoys) > 0 {
+		slices.SortStableFunc(out, func(first, second panel.Event) int { return second.Time.Compare(first.Time) })
+		if limit > 0 && len(out) > limit {
+			out = out[:limit]
+		}
 	}
 	return out
+}
+
+func panelEvent(event events.Event) panel.Event {
+	return panel.Event{
+		Time: event.Time, RequestID: event.RequestID, Zone: event.Zone, Host: event.Host, ClientIP: event.IP,
+		Method: event.Method, Path: event.Path, Action: event.Action.String(), Module: event.Module,
+		RuleID: event.Rule, Reason: event.Reason, Score: event.Score,
+	}
 }
 
 // aiStatusAdapter bridges the AI-defense module plus its config
@@ -380,7 +403,7 @@ func run(args []string, stdout io.Writer) error {
 	if len(args) > 0 && args[0] == "migrate" {
 		return runMigrate(args[1:], stdout)
 	}
-	if len(args) > 0 && (args[0] == "model" || args[0] == "openapi" || args[0] == "rules") {
+	if len(args) > 0 && isProductCommand(args[0]) {
 		return runProductCommand(args, stdout)
 	}
 	fs := flag.NewFlagSet("yingshield", flag.ContinueOnError)
@@ -394,10 +417,17 @@ func run(args []string, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() > 0 {
-		if fs.Arg(0) == "model" || fs.Arg(0) == "openapi" || fs.Arg(0) == "rules" {
+		if isProductCommand(fs.Arg(0)) {
 			command := fs.Args()
-			if fs.NArg() >= 2 && *configPath != defaultConfigPath {
-				command = append([]string{fs.Arg(0), fs.Arg(1), "-config=" + *configPath}, command[2:]...)
+			optionIndex := 2
+			if fs.Arg(0) == "decoy" {
+				optionIndex = 3
+				if fs.Arg(1) == "receiver" && (len(command) == 2 || strings.HasPrefix(fs.Arg(2), "-")) {
+					command = append([]string{"decoy", "receiver", "status"}, command[2:]...)
+				}
+			}
+			if len(command) >= optionIndex && *configPath != defaultConfigPath {
+				command = slices.Insert(slices.Clone(command), optionIndex, "-config="+*configPath)
 			}
 			return runProductCommand(command, stdout)
 		}
@@ -432,12 +462,13 @@ func run(args []string, stdout io.Writer) error {
 	}
 
 	dir := resolveStateDir(cfg, *configPath)
+	var lease *statefile.Lease
 	if dir != "" {
-		lock, err := statefile.Lock(dir)
+		lease, err = statefile.Acquire(dir)
 		if err != nil {
 			return err
 		}
-		defer lock.Close()
+		defer lease.Close()
 	}
 	secret, err := challengeSecret(cfg, dir)
 	if err != nil {
@@ -447,6 +478,7 @@ func run(args []string, stdout io.Writer) error {
 		slog.Warn("challenge_secret is short; use at least 32 random characters — it signs verified cookies", "length", len(secret))
 	}
 	state := newRuntimeState(cfg, secret, dir)
+	state.lease = lease
 	state.panelToken, err = panelToken(cfg, dir)
 	if err != nil {
 		return err
@@ -508,6 +540,12 @@ func warnConfigPermissions(path string) {
 }
 
 func main() {
+	var err error
+	moduleTrustVerifier, err = modtrust.EmbeddedVerifier()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "yingshield:", err)
+		os.Exit(1)
+	}
 	if err := run(os.Args[1:], os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "yingshield:", err)
 		os.Exit(1)

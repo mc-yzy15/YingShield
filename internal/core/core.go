@@ -27,6 +27,8 @@ import (
 	"math"
 	"net/http"
 	"time"
+
+	"github.com/mc-yzy15/YingShield/internal/decoy"
 )
 
 // Action is the verdict a module returns for a request.
@@ -119,6 +121,7 @@ type Decision struct {
 	Module string
 	RuleID string
 	Reason string
+	Source string
 	// Score is the risk contribution, >= 0; 0 means none. Negative
 	// values are invalid and are ignored by TotalScore rather than
 	// subtracting risk accumulated by earlier modules.
@@ -589,6 +592,7 @@ type Location struct {
 // provides one.
 type Site struct {
 	Host        string               `json:"host"`
+	Decoy       *decoy.Config        `json:"decoy,omitempty"`
 	Upstream    string               `json:"upstream,omitempty"` // e.g. http://127.0.0.1:8080
 	Upstreams   []UpstreamServer     `json:"upstreams,omitempty"`
 	HealthCheck *UpstreamHealthCheck `json:"health_check,omitempty"`

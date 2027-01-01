@@ -1,0 +1,132 @@
+{{define "signedModules"}}
+<section class="page" id="page-modules">
+  <div class="page-head"><h1>签名模块</h1><p class="page-desc">管理本实例的外部模块。内置防护随构建交付，不受外部模块开关控制。验签通过不代表内容无害。</p></div>
+  <noscript><p class="note">写操作需要 JavaScript；禁用时仍可查看状态。</p></noscript>
+  <div class="card">
+    <div class="card-head"><h2>信任与策略</h2></div>
+    {{if eq (printf "%s" .Trust) "unwired"}}<p class="note"><strong>unwired</strong>：信任锚未注入，外部模块拒绝。</p>{{else}}
+    <dl class="kv-list">
+      <div class="kv"><dt>信任锚</dt><dd>wired（已注入）</dd></div>
+      <div class="kv"><dt>根 SPKI SHA-256</dt><dd class="mono feature-wrap">{{.RootSPKI}}</dd></div>
+      <div class="kv"><dt>引导中间 CA</dt><dd>{{range .Intermediates}}<div class="mono feature-wrap">{{.Role}} · {{.Certificate.DER}}{{if $.RevokedIntermediate .Certificate}} · 已吊销{{end}}</div>{{end}}</dd></div>
+      <div class="kv"><dt>已保存的策略序号</dt><dd>{{if .PolicySequence}}{{.PolicySequence}}{{else}}尚未导入{{end}}</dd></div>
+      <div class="kv"><dt>根签吊销 epoch</dt><dd>{{.RevocationEpoch}}</dd></div>
+      {{if .RevokedCertificates}}<div class="kv"><dt>根签吊销证书</dt><dd><details><summary>已吊销 {{len .RevokedCertificates}} 项</summary>{{range .RevokedCertificates}}<div class="mono feature-wrap">{{.DER}} · 签发者 {{.Identity.IssuerSPKI}} / {{.Identity.Serial}}</div>{{end}}</details></dd></div>{{end}}
+      <div class="kv"><dt>运行代载入的活动集</dt><dd>{{range .Running}}<div class="mono feature-wrap">{{.Exact}}</div>{{else}}仅核心防护{{end}}</dd></div>
+      <div class="kv"><dt>上一活动集</dt><dd>{{if .CanRollback}}{{range .Previous}}<div class="mono feature-wrap">{{.Exact}}</div>{{else}}仅核心防护{{end}}{{else}}无可回滚记录{{end}}</dd></div>
+    </dl>
+    {{if .Recovered}}<p class="note">degraded：校验未通过，已选择上一已知良好活动集。</p>{{end}}
+    {{if .Problem}}<p class="note" role="status">{{.Problem}}</p>{{end}}
+    {{if not .Writable}}<p class="note">模块状态只读：未接入本实例持有的持久状态锁。</p>{{end}}
+    {{if and .Writable .CanRollback}}
+    <form class="form" data-feature-form="module" data-action="rollback" data-confirm="恢复整个上一活动集；如果它不再受信，则停用外部模块、仅保留核心防护。继续吗？">
+      <div class="form-actions"><button class="btn-quiet" type="submit">回滚活动集</button><span class="form-msg" role="status"></span></div>
+    </form>{{end}}
+    {{end}}
+  </div>
+  <div class="card">
+    <div class="card-head"><h2>已安装模块</h2></div>
+    {{if .Staged}}
+    <div class="table-wrap"><table><thead><tr><th>ID / 版本</th><th>包 / 清单 SHA-256</th><th>状态</th><th>来源</th><th>操作</th></tr></thead><tbody>
+    {{range .Installed}}<tr>
+      <td class="mono feature-wrap">{{.ID}}<br>{{.Version}}</td>
+      <td class="mono feature-wrap">{{.Object}}<br>{{.Manifest}}</td>
+      <td>{{if .Revoked}}已吊销{{else if .Selected}}活动集{{else}}已暂存{{end}}</td><td>本地导入 · 外部签名包</td>
+      <td>{{if $.Writable}}<div class="feature-actions">
+        {{if and (not .Selected) (not .Revoked)}}<form data-feature-form="module" data-action="activate" data-target="{{.Exact}}" data-confirm="将此精确版本加入活动集并替换同 ID 版本；签名规则将影响适用的 Zone 或子域名。继续吗？"><button type="submit" class="btn-quiet">激活</button><span class="form-msg" role="status"></span></form>{{end}}
+        <form data-feature-form="module" data-action="remove" data-target="{{.ID}}" data-confirm="卸载此 ID 的全部版本；已启用的规则将停止，相关回滚记录可能不可用。继续吗？"><button type="submit" class="btn-quiet danger">卸载</button><span class="form-msg" role="status"></span></form>
+      </div>{{end}}</td>
+    </tr>{{end}}
+    </tbody></table></div>
+    {{else}}<p class="empty">没有可显示的外部模块。</p>{{end}}
+  </div>
+  {{if .Writable}}<div class="card">
+    <div class="card-head"><h2>导入已签名的模块</h2></div>
+    <form class="form" data-feature-form="import">
+      <label>模块包（.ysmod，最多 8 MiB）<input type="file" name="package" accept=".ysmod" required></label>
+      <label>签名策略文件（可选，最多 2 MiB）<input type="file" name="policy"></label>
+      <p class="note">模块仅暂存；新策略立即用于重新核验已有活动集，失去授权的模块会停用。</p>
+      <div class="form-actions"><button class="btn-primary" type="submit">验签并导入</button><span class="form-msg" role="status"></span></div>
+    </form>
+  </div>{{end}}
+  {{if .Writable}}<div class="card">
+    <div class="card-head"><h2>导入根签吊销包</h2></div>
+    <form class="form" data-feature-form="revocation" data-confirm="吊销一经导入永久生效，受影响的模块将停用。确认导入吗？">
+      <label>根签吊销包（JSON，最多 2 MiB）<input type="file" name="bundle" accept=".json,application/json" required></label>
+      <div class="form-actions"><button class="btn-primary danger" type="submit">验签并导入吊销包</button><span class="form-msg" role="status"></span></div>
+    </form>
+  </div>{{end}}
+  <div class="card"><div class="card-head"><h2>最近模块审计</h2><span class="card-note">最多 20 条已提交变更</span></div>
+    {{if .Audit}}<div class="table-wrap"><table><thead><tr><th>时间 (UTC)</th><th>操作者</th><th>操作</th><th>发行版</th><th>策略序号</th><th>吊销 epoch</th></tr></thead><tbody>
+      {{range .Audit}}<tr><td>{{.At.UTC.Format "2006-01-02 15:04:05"}}</td><td>{{if eq .Actor "panel: administrator credentials"}}管理员凭据操作{{else}}{{.Actor}}{{end}}</td><td>{{.Operation}}</td><td class="mono feature-wrap">{{if .Release.ID}}{{.Release.Exact}}{{else}}—{{end}}</td><td>{{.PolicySequence}}</td><td>{{if .RevocationEpoch}}{{.RevocationEpoch}}{{else}}—{{end}}</td></tr>{{end}}
+    </tbody></table></div>{{else}}<p class="empty">没有可显示的审计记录。</p>{{end}}
+  </div>
+</section>
+{{end}}
+
+{{define "decoyEntry"}}
+<div class="feature-entry" data-decoy-entry>
+  <label>精确路径<input name="entry_path" maxlength="256" placeholder="/example-decoy" value="{{.Path}}"></label>
+  <label>模板<select name="template_id"><option value="ai-tools-v1">ai-tools-v1 · 合成工具目录</option></select></label>
+  <label>用途<select name="kind"><option value="endpoint">端点诱饵</option><option value="canary" {{if eq .Kind "canary"}}selected{{end}}>Canary</option></select></label>
+</div>
+{{end}}
+
+{{define "decoyDetails"}}
+{{if not .Wired}}<div class="card"><div class="card-head"><h2>AI 诱饵</h2></div><p class="note">unwired：诱饵管理未接线。</p></div>{{end}}
+{{if .Hosts}}<noscript><p class="note">展开主机名查看诱饵状态；写操作需要 JavaScript。</p></noscript>{{end}}
+{{range .Hosts}}
+<details class="card feature-detail" data-decoy-host="{{.Host}}" data-decoy-zone="{{.Zone}}">
+  <summary><strong>{{.Host}} · AI 诱饵</strong><span class="note">{{.Mode}} · {{.RouteStatus}}</span></summary>
+  <div class="feature-stack">
+    <section>
+      <h2>模式与模板</h2>
+      <p class="note">observe 只记录，active 在无真实路由冲突时返回合成响应。不会调用模型。</p>
+      {{if not $.Writable}}<p class="note">配置只读。当前模板：{{range .Entries}}<span class="mono">{{.Path}} · {{.TemplateID}} {{.Kind}}</span> {{else}}未配置{{end}}</p>{{else}}
+      <form class="form feature-form" data-feature-form="decoy" data-action="configure">
+        <label>模式<select name="mode">
+          <option value="off" {{if eq (printf "%s" .Mode) "off"}}selected{{end}}>off · 关闭</option>
+          <option value="observe" {{if eq (printf "%s" .Mode) "observe"}}selected{{end}}>observe · 仅观察</option>
+          <option value="active" {{if eq (printf "%s" .Mode) "active"}}selected{{end}}>active · 启用响应</option>
+        </select></label>
+        <fieldset class="feature-fields"><legend>模板路径（最多 8 条）</legend>
+          <p class="note">清空路径即可移除该条。Canary 用途在激活前需要已开启的接收器。</p>
+          {{range .EntrySlots}}{{template "decoyEntry" .}}{{end}}
+        </fieldset>
+        <div class="form-actions"><button type="submit" class="btn-primary">保存模式与模板</button><span class="form-msg" role="status"></span></div>
+      </form>{{end}}
+    </section>
+    <section>
+      <h2>Canary 接收器</h2>
+      <p class="note">{{.ReceiverStatus}}{{if .ReceiverPath}} · <span class="mono feature-wrap">{{.ReceiverPath}}</span>{{end}}</p>
+      {{if and $.ReceiverHost (ne $.ReceiverHost .Host)}}<p class="note">实例接收器由 {{$.ReceiverHost}} 管理。此处不能更改其归属。</p>
+      {{else if $.ReceiverWritable}}
+      <form class="form feature-form" data-feature-form="decoy" data-action="receiver">
+        <label class="check"><input type="checkbox" name="enabled" {{if .ReceiverEnabled}}checked{{end}}> 在此主机开启 HTTPS 接收器</label>
+        <label>精确路径（留空使用持久化随机路径）<input name="path" maxlength="256" value="{{.ReceiverConfiguredPath}}"></label>
+        <label class="check"><input type="checkbox" name="tls_terminated" {{if .TLSTerminated}}checked{{end}}> 在可信本地代理终止 TLS（YingShield 必须仅监听回环地址）</label>
+        <div class="form-actions"><button type="submit" class="btn-quiet">保存接收器</button><span class="form-msg" role="status"></span></div>
+      </form>{{else}}<p class="note">无法更改接收器：未接入可写的持久状态。</p>{{end}}
+    </section>
+    <section>
+      <h2>Canary 批次</h2>
+      <p class="note">只显示批次标识和状态，不显示凭证。{{if not $.CanaryReady}}批次变更不可用（持久状态未就绪）。{{end}}</p>
+      {{if and $.CanaryReady (eq (printf "%s" .Mode) "active")}}
+      {{range .CanaryTemplates}}<form class="form" data-feature-form="decoy" data-action="rotate" data-template="{{.}}" data-confirm="立即开启新批次；旧批次进入宽限期，尚未立即失效。继续吗？">
+        <div class="form-actions"><button type="submit" class="btn-quiet">轮换 {{.}}</button><span class="form-msg" role="status"></span></div>
+      </form>{{end}}{{end}}
+      {{if .Batches}}<div class="table-wrap"><table><thead><tr><th>批次</th><th>模板</th><th>状态</th><th>操作</th></tr></thead><tbody>
+        {{range .Batches}}<tr><td class="mono">{{.Batch}}</td><td>{{.Scope.Template}}</td><td>{{.State}}</td><td>
+        {{if and $.CanaryReady (or (eq .State "active") (eq .State "grace"))}}<form data-feature-form="decoy" data-action="revoke" data-batch="{{.Batch}}" data-confirm="此批次所有 Canary 凭证立即失效，不能撤销。继续吗？"><button type="submit" class="btn-quiet danger">吊销</button><span class="form-msg" role="status"></span></form>{{end}}
+        </td></tr>{{end}}
+      </tbody></table></div>{{else}}<p class="empty">此主机没有已记录的批次。</p>{{end}}
+    </section>
+    <section><h2>最近命中事件</h2>{{if .Events}}
+      <div class="table-wrap"><table><thead><tr><th>时间 (UTC)</th><th>请求</th><th>事件 / 模板</th><th>原因</th></tr></thead><tbody>
+      {{range .Events}}<tr><td class="time">{{.Time.Format "2006-01-02 15:04:05"}}</td><td class="feature-wrap"><span class="mono">{{.Method}}</span> {{.Path}}</td><td>{{.RuleID}}<br>{{.Template}}</td><td>{{.Reason}}</td></tr>{{end}}
+      </tbody></table></div>{{else}}<p class="empty">此主机没有最近命中事件。</p>{{end}}
+    </section>
+  </div>
+</details>
+{{end}}
+{{end}}

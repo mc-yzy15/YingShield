@@ -314,6 +314,7 @@ type route struct {
 // concurrent use; the route table is immutable after New.
 type Handler struct {
 	routes            map[string]*route // normalised hostname -> route
+	decoys            *decoySnapshot
 	inspect           InspectFunc
 	trustProxy        bool
 	trustedHops       int
@@ -447,6 +448,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	if h.decoys != nil && h.decoys.serveReceiver(w, r) {
+		return
+	}
 	// CONNECT asks for a raw tunnel to an authority, not an HTTP
 	// resource on a protected site. Forwarding it would turn the
 	// upstream into an open relay and bypass path inspection.
@@ -493,6 +497,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	rc := h.requestContext(r, host, rt.zone, realClientIP)
 	verifying := h.challenge != nil && challenge.IsVerificationRequest(r)
+	if h.decoys != nil && !verifying && h.decoys.serve(w, r, rc) {
+		return
+	}
 	if h.postResponse != nil && !verifying {
 		// Wrap and defer immediately: every exit path below —
 		// proxied, blocked, challenged, rate-limited, body-read

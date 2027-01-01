@@ -27,7 +27,7 @@ function initPanel() {
   ]);
   const PAGE_TITLES = {
     overview: "概览", zones: "站点", system: "系统状态",
-    settings: "设置", "zone-overview": "概览", "zone-sites": "子域名",
+    settings: "设置", modules: "签名模块", "zone-overview": "概览", "zone-sites": "子域名",
     certificates: "证书管理", rules: "规则", ai: "AI 防御",
     endpoints: "端点清单", ratelimit: "限流", challenge: "人机验证",
     attacks: "攻击事件", logs: "日志", "zone-settings": "Zone 设置",
@@ -80,6 +80,19 @@ function initPanel() {
 
   function routeFromHash() {
     const id = window.location.hash.replace(/^#/, "");
+    if (id.startsWith("zone-sites/")) {
+      showPage("zone-sites");
+      let host;
+      try { host = decodeURIComponent(id.slice("zone-sites/".length)); } catch { return; }
+      const detail = Array.from(document.querySelectorAll("[data-decoy-host]"))
+        .find((node) => node.dataset.decoyHost === host);
+      if (detail) {
+        detail.open = true;
+        detail.querySelector("summary").focus();
+        detail.scrollIntoView({ block: "start" });
+      }
+      return;
+    }
     if (id) showPage(id);
   }
   window.addEventListener("hashchange", routeFromHash);
@@ -183,6 +196,80 @@ function initPanel() {
   // ---- Configuration changes ----
   const csrfMeta = document.querySelector('meta[name="yingshield-csrf"]');
   const csrfToken = csrfMeta ? csrfMeta.getAttribute("content") : "";
+
+  for (const form of document.querySelectorAll("[data-feature-form]")) {
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const button = form.querySelector("button[type=submit]");
+      const message = form.querySelector(".form-msg");
+      if (button.disabled) return;
+      const kind = form.dataset.featureForm;
+      const action = form.dataset.action;
+      const values = new FormData(form);
+      const headers = { "X-YingShield-CSRF": csrfToken };
+      let url, body, confirmation = form.dataset.confirm;
+      if (kind === "import") {
+        url = "/api/modules/import";
+        if (!values.get("policy").name) values.delete("policy");
+        body = values;
+      } else if (kind === "revocation") {
+        url = "/api/modules/revoke-import";
+        headers["Content-Type"] = "application/json";
+        headers["X-YingShield-Confirm-Revocation"] = "yes";
+        body = values.get("bundle");
+      } else if (kind === "module") {
+        url = "/api/modules/change";
+        body = { action, target: form.dataset.target || "" };
+      } else {
+        const detail = form.closest("[data-decoy-host]");
+        const { decoyZone: zone, decoyHost: host } = detail.dataset;
+        url = "/api/decoys/change";
+        body = { action, zone, host };
+        if (action === "configure") {
+          body.mode = values.get("mode");
+          body.entries = Array.from(form.querySelectorAll("[data-decoy-entry]")).map((entry) => ({
+            path: entry.querySelector('[name="entry_path"]').value.trim(),
+            template_id: entry.querySelector('[name="template_id"]').value,
+            kind: entry.querySelector('[name="kind"]').value,
+          })).filter((entry) => entry.path);
+          if (body.mode === "active") confirmation = "将对该主机的指定空闲路径返回合成响应；Canary 模板还会签发凭证。真实路由冲突会阻止保存。继续吗？";
+        } else if (action === "receiver") {
+          body.enabled = values.has("enabled");
+          body.path = values.get("path").trim();
+          body.tls_terminated = values.has("tls_terminated");
+          if (body.enabled) confirmation = "将在此主机保留一个 HTTPS 路径接收 Canary 提交；接收事件可能触发告警。真实路由冲突会阻止保存。继续吗？";
+        } else if (action === "rotate") body.template = form.dataset.template;
+        else if (action === "revoke") body.batch = form.dataset.batch;
+      }
+      if (confirmation && !window.confirm(confirmation)) return;
+      if (kind !== "import" && kind !== "revocation") {
+        body.confirmed = Boolean(confirmation);
+        headers["Content-Type"] = "application/json";
+        body = JSON.stringify(body);
+      }
+      button.disabled = true;
+      message.textContent = "处理中…";
+      message.classList.remove("error");
+      let success = false;
+      try {
+        const response = await fetch(url, { method: "POST", headers, body });
+        const result = await response.json();
+        success = response.ok;
+        message.classList.toggle("error", !success);
+        message.textContent = success ? result.message : (result.error || "操作失败。");
+        if (success) {
+          const detail = form.closest("[data-decoy-host]");
+          if (detail) history.replaceState(null, "", "#zone-sites/" + encodeURIComponent(detail.dataset.decoyHost));
+          window.setTimeout(() => window.location.reload(), 1400);
+        }
+      } catch {
+        message.classList.add("error");
+        message.textContent = "无法确认操作结果，请刷新状态后再试。";
+      } finally {
+        if (!success) button.disabled = false;
+      }
+    });
+  }
 
   const modelDownload = document.getElementById("model-download-btn");
   const modelStatus = document.getElementById("model-status-btn");

@@ -17,6 +17,7 @@ import (
 	"github.com/mc-yzy15/YingShield/internal/challenge"
 	"github.com/mc-yzy15/YingShield/internal/config"
 	"github.com/mc-yzy15/YingShield/internal/core"
+	"github.com/mc-yzy15/YingShield/internal/decoy"
 	"github.com/mc-yzy15/YingShield/internal/detect"
 	"github.com/mc-yzy15/YingShield/internal/endpoint"
 	"github.com/mc-yzy15/YingShield/internal/events"
@@ -26,19 +27,24 @@ import (
 )
 
 type runtimeState struct {
-	dir           string
-	lifecycle     context.Context
-	registry      *endpoint.Registry
-	events        *events.MemoryStore
-	challenge     *challenge.Challenger
-	startedAt     time.Time
-	observability *observability
-	panelToken    string
-	limits        map[core.ProtectionLevel]*ratelimit.Limiter
-	detector      core.Module
-	classifiers   map[config.AIModelTier]localmodel.Classifier
-	ai            *aidefense.Module
-	aiConfig      config.AIDefenseConfig
+	dir            string
+	lease          *statefile.Lease
+	lifecycle      context.Context
+	registry       *endpoint.Registry
+	events         *events.MemoryStore
+	decoyEvents    *events.DecoyStore
+	decoyBudget    *decoy.Budget
+	canaries       *decoy.Canaries
+	receiverBudget *decoy.Budget
+	challenge      *challenge.Challenger
+	startedAt      time.Time
+	observability  *observability
+	panelToken     string
+	limits         map[core.ProtectionLevel]*ratelimit.Limiter
+	detector       core.Module
+	classifiers    map[config.AIModelTier]localmodel.Classifier
+	ai             *aidefense.Module
+	aiConfig       config.AIDefenseConfig
 }
 
 func resolveStateDir(cfg *config.Config, configPath string) string {
@@ -69,6 +75,9 @@ func newRuntimeState(cfg *config.Config, secret []byte, dir string) *runtimeStat
 		state.challenge = challenge.NewPersistent(secret, difficulty, dir)
 	}
 	state.observability = &observability{store: state.events}
+	state.decoyBudget = decoy.NewBudget()
+	state.receiverBudget = decoy.NewBudget()
+	state.decoyEvents = &events.DecoyStore{}
 	return state
 }
 

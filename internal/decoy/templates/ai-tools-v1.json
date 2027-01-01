@@ -1,0 +1,10 @@
+{
+  "service": "assistant-tool-registry",
+  "environment": "preview",
+  "tools": [
+    {"name": "workspace_summary", "state": "catalog_only", "output_schema": "summary_v1"}
+  ],
+  "schemas": {
+    "summary_v1": {"fields": ["workspace_label", "document_count"], "sample": ["demo-workspace", 0]}
+  }
+}

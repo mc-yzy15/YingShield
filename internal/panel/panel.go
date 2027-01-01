@@ -66,18 +66,25 @@ type Stats struct {
 
 // Event is one recorded request decision, for the recent-events list.
 type Event struct {
-	Time      time.Time `json:"time"`
-	RequestID string    `json:"request_id,omitempty"`
-	Zone      string    `json:"zone,omitempty"`
-	Host      string    `json:"host"`
-	ClientIP  string    `json:"client_ip"`
-	Method    string    `json:"method"`
-	Path      string    `json:"path"`
-	Action    string    `json:"action"`
-	Module    string    `json:"module,omitempty"`
-	RuleID    string    `json:"rule_id,omitempty"`
-	Reason    string    `json:"reason,omitempty"`
-	Score     int       `json:"score,omitempty"`
+	Time              time.Time `json:"time"`
+	RequestID         string    `json:"request_id,omitempty"`
+	Zone              string    `json:"zone,omitempty"`
+	Host              string    `json:"host"`
+	ClientIP          string    `json:"client_ip"`
+	Method            string    `json:"method"`
+	Path              string    `json:"path"`
+	Action            string    `json:"action"`
+	Module            string    `json:"module,omitempty"`
+	RuleID            string    `json:"rule_id,omitempty"`
+	Reason            string    `json:"reason,omitempty"`
+	Score             int       `json:"score,omitempty"`
+	Template          string    `json:"template,omitempty"`
+	Source            string    `json:"source,omitempty"`
+	ShadowScore       int       `json:"shadow_score,omitempty"`
+	Batch             string    `json:"batch,omitempty"`
+	Fingerprint       string    `json:"fingerprint,omitempty"`
+	Priority          string    `json:"priority,omitempty"`
+	PersistenceFailed bool      `json:"persistence_failed,omitempty"`
 	// StatusCode is the upstream response status when recorded;
 	// zero means not recorded (the response-status distribution
 	// is then honestly absent rather than synthesized).
@@ -156,6 +163,8 @@ type Deps struct {
 	Inventory     InventoryProvider
 	ImportOpenAPI func(io.Reader) (int, error)
 	Models        ModelManager
+	SignedModules SignedModuleManager
+	Decoys        DecoyManager
 	// MigrationPreview parses an nginx configuration tree on the
 	// host and returns the migration preview report (read-only;
 	// includes confined to the import root). Nil disables the
@@ -241,6 +250,10 @@ func New(deps Deps) http.Handler {
 	mux.HandleFunc("POST /api/endpoints/import", h.apiOpenAPIImport)
 	mux.HandleFunc("GET /api/model/status", h.apiModelStatus)
 	mux.HandleFunc("POST /api/model/download", h.apiModelDownload)
+	mux.HandleFunc("POST /api/modules/import", h.apiModuleImport)
+	mux.HandleFunc("POST /api/modules/revoke-import", h.apiRevocationImport)
+	mux.HandleFunc("POST /api/modules/change", h.apiModuleChange)
+	mux.HandleFunc("POST /api/decoys/change", h.apiDecoyChange)
 	mux.HandleFunc("GET /api/certificates", h.apiCertificates)
 	mux.HandleFunc("POST /api/certificates/obtain", h.apiCertificateObtain)
 	mux.HandleFunc("POST /api/migrate/nginx/preview", h.apiMigrateNginxPreview)
@@ -265,7 +278,7 @@ func securityHeaders(next http.Handler) http.Handler {
 		// /static/ (see web.go); nothing inline, no external
 		// origins, no images/fonts/forms.
 		h.Set("Content-Security-Policy",
-			"default-src 'none'; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'")
+			"default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'")
 		h.Set("Cross-Origin-Resource-Policy", "same-origin")
 		h.Set("Cross-Origin-Opener-Policy", "same-origin")
 		h.Set("X-Permitted-Cross-Domain-Policies", "none")
@@ -442,6 +455,9 @@ func sanitizeEvent(e Event) Event {
 	e.RuleID = cleanField(e.RuleID, 64)
 	e.Reason = cleanRedacted(e.Reason, 256)
 	e.Score = min(max(e.Score, 0), 100)
+	e.Template = cleanField(e.Template, 64)
+	e.Source = cleanField(e.Source, 16)
+	e.ShadowScore = min(max(e.ShadowScore, 0), 20)
 	if e.StatusCode < 100 || e.StatusCode > 599 {
 		e.StatusCode = 0
 	}
@@ -793,6 +809,8 @@ type pageData struct {
 	ModelManagement bool
 	OpenAPIImport   bool
 	CanReloadConfig bool
+	SignedModules   SignedModulesView
+	Decoys          DecoysView
 	// SampleData marks preview renders with sample data so they
 	// can never be mistaken for live traffic. Always false in
 	// production rendering.
@@ -841,6 +859,8 @@ func (h *handler) data() pageData {
 		ModelManagement: h.deps.Models != nil,
 		OpenAPIImport:   h.deps.ImportOpenAPI != nil,
 		CanReloadConfig: h.canReloadConfig(),
+		SignedModules:   h.signedModulesView(),
+		Decoys:          h.decoysView(),
 	}
 }
 

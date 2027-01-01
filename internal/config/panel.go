@@ -234,22 +234,17 @@ func ApplyPatch(base *Config, patch PanelPatch) (*Config, error) {
 	if err := ValidatePatch(&patch); err != nil {
 		return nil, err
 	}
-	merged := *base
-	zones, err := json.Marshal(merged.Zones)
+	merged, err := base.CopyForEdit()
 	if err != nil {
-		return nil, fmt.Errorf("cannot copy configured zones")
-	}
-	merged.Zones = nil
-	if err := json.Unmarshal(zones, &merged.Zones); err != nil {
-		return nil, fmt.Errorf("cannot copy configured zones")
+		return nil, err
 	}
 	// Load-time warnings described entries dropped from the old
 	// file; the written file contains only the merged config, so
 	// they do not carry over.
 	merged.Warnings = nil
-	applyPanelPatch(reflect.ValueOf(&merged).Elem(), patch)
+	applyPanelPatch(reflect.ValueOf(merged).Elem(), patch)
 	if patch.Zone != nil || patch.Sites != nil {
-		if err := mergeZoneSites(&merged, patch); err != nil {
+		if err := mergeZoneSites(merged, patch); err != nil {
 			return nil, err
 		}
 	}
@@ -266,7 +261,20 @@ func ApplyPatch(base *Config, patch PanelPatch) (*Config, error) {
 	if err := merged.Validate(); err != nil {
 		return nil, err
 	}
-	return &merged, nil
+	return merged, nil
+}
+
+func (base *Config) CopyForEdit() (*Config, error) {
+	copy := *base
+	zones, err := json.Marshal(base.Zones)
+	if err != nil {
+		return nil, fmt.Errorf("cannot copy configured zones")
+	}
+	copy.Zones = nil
+	if err := json.Unmarshal(zones, &copy.Zones); err != nil {
+		return nil, fmt.Errorf("cannot copy configured zones")
+	}
+	return &copy, nil
 }
 
 // applyPanelPatch copies every non-nil scalar patch field into the

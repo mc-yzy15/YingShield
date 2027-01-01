@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/mc-yzy15/YingShield/internal/core"
+	"github.com/mc-yzy15/YingShield/internal/decoy"
 	"github.com/mc-yzy15/YingShield/internal/ratelimit"
 
 	"golang.org/x/crypto/bcrypt"
@@ -484,7 +485,7 @@ func (l *fileLogger) log(line string) {
 			}
 			l.f = f
 		}
-		if _, err := l.f.WriteString(logLineEscaper.Replace(line) + "\n"); err != nil {
+		if _, err := l.f.WriteString(logLineEscaper.Replace(decoy.RedactCanaries(line)) + "\n"); err != nil {
 			_ = l.f.Close()
 			l.f = nil
 			continue

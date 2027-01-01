@@ -620,6 +620,35 @@ func (r *Registry) Match(method, p string) *Endpoint {
 	return &ep
 }
 
+func (r *Registry) OccupiesPath(path string) bool {
+	segments := splitPath(cleanConcretePath(path))
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, known := range r.endpoints {
+		if templateMatches(known.segs, segments) {
+			return true
+		}
+	}
+	for _, candidate := range r.candidates {
+		if candidateMatchesPath(candidate.cand.Path, segments) {
+			return true
+		}
+	}
+	return false
+}
+
+func candidateMatchesPath(template string, segments []string) bool {
+	rest := strings.TrimPrefix(template, "/")
+	for _, segment := range segments {
+		part, tail, _ := strings.Cut(rest, "/")
+		if !segmentMatches(part, segment) {
+			return false
+		}
+		rest = tail
+	}
+	return rest == ""
+}
+
 // matchLocked finds the best matching entry; caller holds mu (read
 // or write).
 func (r *Registry) matchLocked(method string, segs []string) *entry {

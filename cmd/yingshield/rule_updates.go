@@ -10,6 +10,7 @@ import (
 	"github.com/mc-yzy15/YingShield/internal/config"
 	"github.com/mc-yzy15/YingShield/internal/core"
 	"github.com/mc-yzy15/YingShield/internal/crsdata"
+	"github.com/mc-yzy15/YingShield/internal/modtrust"
 	"github.com/mc-yzy15/YingShield/internal/panel"
 	"github.com/mc-yzy15/YingShield/internal/ruleupdate"
 	"github.com/mc-yzy15/YingShield/internal/statefile"
@@ -23,6 +24,9 @@ func ruleStore(cfg *config.Config, dir string) (ruleupdate.Store, error) {
 }
 
 func runRulesCommand(cfg *config.Config, path, operation string, args []string, output io.Writer) error {
+	if operation != "verify" && moduleTrustVerifier.Status() == modtrust.Wired {
+		return moduleCLIError(modtrust.Incompatible, "legacy rule installation is disabled in signed-module mode")
+	}
 	store, err := ruleStore(cfg, resolveStateDir(cfg, path))
 	if err != nil {
 		return err
@@ -75,6 +79,9 @@ func runRulesCommand(cfg *config.Config, path, operation string, args []string, 
 
 func runtimeRules(cfg *config.Config, dir string, embedded core.Module) (core.Module, panel.RuleUpdateStatus, *ruleupdate.Manifest) {
 	status := panel.RuleUpdateStatus{Status: "off"}
+	if moduleTrustVerifier.Status() == modtrust.Wired {
+		return embedded, status, nil
+	}
 	if cfg.RuleUpdates.PublicKey == "" {
 		return embedded, status, nil
 	}

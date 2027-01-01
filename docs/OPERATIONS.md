@@ -23,6 +23,73 @@
 
 省略 `panel_token` 时自动生成 `state_dir/panel-token`，权限严格为 `0600`，后续启动复用且不会在日志里输出其内容。浏览器用 `admin` 和该令牌登录。轮换时停服务，删除自动生成的令牌再启动，或改成显式的 `file:`/`env:` 引用；同步更新监控凭据。`state_dir: "-"` 必须显式配置令牌。
 
+## 自托管 Canary 接收器
+
+默认关闭，不新开监听器、不回源，也不会访问瀛光 AI、共享回调服务或任何第三方。先确认接收器和诱饵两条路由都不承载业务；建议另用一个已登记的接收器子域名，不为它配置兜底回源。以下片段与实例其余配置合并，原生 HTTPS 另按「自带证书与 DNS-01」配置 `tls_listen` 和证书：
+
+```json
+{
+  "decoy": {
+    "schema_version": 1,
+    "receiver": {"enabled": true, "confirmed": true, "host": "receiver.example.com"}
+  },
+  "zones": [{"zone": "example.com", "sites": [
+    {"host": "receiver.example.com", "locations": [{"path": "/health", "modifier": "=", "return": {"code": 200}}]},
+    {"host": "preview.example.com", "locations": [{"path": "/health", "modifier": "=", "return": {"code": 200}}],
+      "decoy": {"mode": "active", "confirmed": true,
+      "entries": [{"path": "/catalog", "kind": "canary", "template_id": "ai-tools-v1"}]
+    }}
+  ]}]
+}
+```
+
+- **路由与暴露：** 省略 `receiver.path` 时生成并持久化 `/_ys/canary/<随机标识>`；也可配置独占的精确路径。`receiver.port` 是对外 HTTPS 端口，默认 `443`，不改变监听端口。`exposure` 默认 `private`；它只是运维声明，不是防火墙。私有部署须在入口限制网络可达性；只有外部客户端实际访问运营者自托管的接收器时才能看到站外使用，`public` 也不会替运营者验证可达性。令牌被发往其他站点时不保证可见。
+- **反向代理：** 推荐 TLS 透传，或用 HTTPS 连接 YingShield 后端。若必须在同机代理终止 TLS，显式配置 `tls_terminated: true`，并将 YingShield 的 `listen` 绑定到回环地址。只代理已确认的精确 HTTPS 路径，保留 `Host`、方法与 `Authorization`，不要重写/重定向、缓存或记录该头、查询串和请求/响应体；投放页也不能缓存或记录响应体。不信任客户端自带的转发头，按直连对端限流；同一个反代会共享后端来源配额，仍应在公网入口添加自己的连接和速率限制。明文直连不会验证凭据。
+- **触发与告警：** 在受控测试中，对诱饵 JSON 的 `canary.endpoint` 发送无请求体的 HTTPS `POST`，仅用 `Authorization: Bearer` 提交 `canary.api_key`，勿将值复制到工单、URL、命令行历史或日志。有效、无效、过期、吊销均显示空 `401`；触发与否从本地日志、事件导出和 `/metrics` 的 `yingshield_canary_alerts_total` 核验。GET/HEAD 不触发，超限统一返回 `429`。接收器拒绝携带请求体的提交，每个令牌最多 256 字节，实例/zone 分别上限 128/16 次每秒、每个直连来源 10 次每分钟，独立于业务额度。仅首用产生高优先级本地告警，不增加 WAF 分数，不封禁；宽限期旧批次只留低优先级证据。本切片不配置 Canary Webhook。
+- **面板：** 站点 → Zone → 子域名 → AI 诱饵。优先设为 `observe` 核对事件，再确认 `active`。激活和开启接收器前均校验真实路由与端点清单；冲突时保留现有配置。接收器只有一个，在其归属主机设置；「已绑定」不表示从外部可达。面板仅显示脱敏事件及批次标识，不显示 Canary 凭证。
+- **轮换与急停：** 批次每 24 小时自动更换，退役后至多再观察 48 小时。运行时可在投放主机的诱饵区手动轮换或吊销；吊销立即生效。需离线写入时先停服务，再用 `yingshield decoy canary rotate [-config PATH] -host HOST -template ai-tools-v1` 或 `yingshield decoy canary revoke [-config PATH] -batch ID`。`yingshield decoy receiver status [-config PATH]` 检查配置开关和地址，`yingshield decoy canary status [-config PATH]` 检查磁盘上的批次。急停时先把活动 Canary 站点切换到 `observe` 或 `off`，再关闭接收器。停用后不要把旧路径指向业务源站；同步关闭反代入口。
+- **状态与恢复：** `state_dir/decoy/` 权限 `0700`、其中 `canary.json` 为 `0600`，包含独立 HMAC 签发材料但无明文诱饵值。保护备份目录和文件，不要回滚到可能包含已吊销批次的旧快照。原子更新投放/吊销和首用记录；事件分区仍在内存中，进程崩溃时可能丢失尚未输出的告警。状态写入不确定时停止签发和校验；`yingshield_canary_persistence_failures_total` 为未确认持久化的首用告警计数。不要把该告警视为已持久化的去重记录。
+
+## 离线签名规则模块
+
+- 面板的实例级「签名模块」可验签导入 `.ysmod`（最多 8 MiB）和可选签名策略（最多 2 MiB），并管理活动集、回滚和卸载。导入只暂存新包；如同时更新策略，运行实例会重新核验活动集。模块状态写入与离线 CLI 共用状态锁。若保存后无法切换运行代，外部模块停用、核心防护继续；检查日志后重读配置或重启。`unwired` 构建无导入或信任绕过入口。
+- `yingshield module status [-config PATH]` 显示根指纹、策略序号、吊销 epoch 和活动状态，`module list` 列出已导入的精确发行。正式构建嵌入生产信任锚，材料损坏时启动报错；配置不能指定模块信任根。
+- 停止实例后运行 `yingshield module import FILE.ysmod --policy POLICY.json`，再运行 `yingshield module activate ID@VERSION`。本地策略仍有效时可省略 `--policy`。策略封套是 JSON 对象，`payload`、`signature`、`leaf_der`、`intermediate_der` 均为标准 Base64；保留签名覆盖的原始策略字节。使用 `module rollback` 恢复上一合格集，或 `module remove ID` 卸载。没有浮动版本，也不会联网找依赖。
+- 激活批准模块声明的作用域类别下当前配置的 zone 或 hostname；之后新增对象不自动授权。MVP 复用 CRS `rules.json`，仅允许读取有界的请求方法和路径。分值接在核心检查之后，不产生独立放行或阻断。构建一旦注入模块信任锚，旧 `.yspack` 安装与运行入口不再启用。
+- 运行实例与离线写操作共用 `state_dir` 锁；保持该目录及其路径由受信任的系统账号控制。启动时重新校验策略与完整制品，当前集失败时仅尝试记录的上一集；状态或策略不可验证则只运行核心。策略过期后，已加载规则也停止贡献分值。过期前离线获取并导入新策略，保留当前状态备份和高水位；不要删除状态来解除拒绝。
+- MVP 只支持与制品同事务刷新策略。状态最多保留 128 份策略和 4096 条审计操作；到达上限时拒绝写入，不静默清除高水位或审计。卸载移除引用，不立即删除内容寻址对象。
+
+### 签发与应急吊销
+
+1. **Muse 在隔离签名机发布。** 路径必须显式指定，`--leaf` 和 `--intermediate` 各传一份 PEM 或 DER 证书。`pack` 从只含载荷的目录计算签名者字段和文件清单；输入使用严格清单 JSON，`signer` 可用空字符串字段占位，`files` 可填 `[]`，两者都会重算。策略的目录必须批准最终已签清单的 SHA-256，而不是草稿摘要；私钥匹配不等于发行获得运行时授权。
+
+   ```sh
+   yingshield module pack --input manifest.json --payload payload/ --key /secure/publisher.pem \
+     --leaf publisher-leaf.crt --intermediate publishing-intermediate.crt --output release.ysmod
+   tar -xOzf release.ysmod manifest.json | sha256sum
+   yingshield module sign-policy --input policy-unsigned.json --key /secure/policy.pem \
+     --leaf policy-leaf.crt --intermediate policy-intermediate.crt --output policy.json
+   ```
+
+2. **Smith 在离线根签名机吊销。** 核对目标证书的 DER SHA-256、签发者 SPKI SHA-256 和证书序列号，登记高于已发行值的新 epoch，按 `docs/MODULE-SYSTEM.md` 第 6.5 节填写 UTC 签发和 180 天到期时间。应急发布建议包含全部应保留的吊销项，覆盖未导入历史的实例。根密钥仅在 Smith 的设备使用，不发送给 Muse 或实例管理员。证书签发继续使用独立运维脚本，不使用额外的 YingShield 工具。
+
+   ```sh
+   yingshield module sign-revocation --input revocation-unsigned.json \
+     --key /offline/root-encrypted.pem --output revocation.json
+   ```
+
+   签名命令支持 PKCS#8 私钥（PEM 或 DER）。加密 PKCS#8 支持 PBES2 / PBKDF2-HMAC-SHA256 / AES-256-CBC；Linux 可在控制终端无回显输入，也可指定 `--passphrase-file /secure/passphrase`（单行；私钥和口令文件权限不开放给组或其他用户）。不接受命令行明文口令，不在磁盘写解密后的密钥，不覆盖现有输出文件。
+
+3. **实例管理员导入并核对。** 在线用已认证面板「签名模块 → 导入根签吊销包」，选文件并确认永久吊销；离线则停服务，使用同一 `state_dir` 导入后重启：
+
+   ```sh
+   yingshield module revoke-import revocation.json --config /etc/yingshield/yingshield.json
+   yingshield module status --config /etc/yingshield/yingshield.json
+   yingshield module list --config /etc/yingshield/yingshield.json
+   ```
+
+   确认 epoch 提升，被吊销项已标记且不在运行活动集，核心防护仍在线。若报告运行代待重载，先保持外置模块停用，查看日志再重读或重启。包过期后不能新导入，但已提交的吊销不失效；不要用更旧备份或删除状态清除吊销。信任链失陷时另外分发经可信发行渠道验证的 hot fix，以摘除失陷授权并引导替换证书；保留当前高水位与吊销集。审计或集合容量耗尽时保持外置模块停用，联系发行方迁移状态，不清空状态恢复服务。
+
 ## 自带证书与 DNS-01
 
 ```json

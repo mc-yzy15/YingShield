@@ -20,6 +20,7 @@ import (
 	"unicode"
 
 	"github.com/mc-yzy15/YingShield/internal/core"
+	"github.com/mc-yzy15/YingShield/internal/decoy"
 	zonepkg "github.com/mc-yzy15/YingShield/internal/zone"
 )
 
@@ -119,10 +120,11 @@ type Config struct {
 	// measurements). See AIDefenseConfig.ResourceSummary.
 	AIDefense AIDefenseConfig `json:"ai_defense"`
 	// TLSListen serves HTTPS with ACME or an operator-provided certificate.
-	TLSListen string           `json:"tls_listen" config:"normalize=trim"`
-	TLSFiles  CertificateFiles `json:"tls_files,omitempty"`
-	PanelTLS  CertificateFiles `json:"panel_tls,omitempty"`
-	Alerts    AlertConfig      `json:"alerts,omitempty"`
+	TLSListen string                `json:"tls_listen" config:"normalize=trim"`
+	TLSFiles  CertificateFiles      `json:"tls_files,omitempty"`
+	PanelTLS  CertificateFiles      `json:"panel_tls,omitempty"`
+	Alerts    AlertConfig           `json:"alerts,omitempty"`
+	Decoy     *decoy.InstanceConfig `json:"decoy,omitempty"`
 	// ACME is the certificate-automation preset (Let's Encrypt /
 	// ZeroSSL). Off by default; see ACMEConfig.
 	ACME ACMEConfig `json:"acme"`
@@ -330,6 +332,11 @@ func (c *Config) applyCommunityLimits() {
 // case-insensitive, so validation and later lookups see one form.
 func (c *Config) normalize() {
 	schemaNormalizeFields(reflect.ValueOf(c).Elem(), configSchema, false)
+	if c.Decoy != nil {
+		local := *c.Decoy
+		local.Receiver.Host = canonicalName(local.Receiver.Host)
+		c.Decoy = &local
+	}
 	// The trusted-proxy default lives here, not in callers: with
 	// trust_proxy on and no explicit hop count, exactly one proxy
 	// (the one directly in front) is trusted.
@@ -488,7 +495,7 @@ func (c *Config) Validate() error {
 			seenHosts[host] = true
 		}
 	}
-	return nil
+	return c.validateDecoyReceiver(listenHost)
 }
 
 // validateChallengeSecret checks a configured challenge_secret. The

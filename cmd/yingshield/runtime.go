@@ -20,6 +20,8 @@ import (
 	"github.com/mc-yzy15/YingShield/internal/config"
 	"github.com/mc-yzy15/YingShield/internal/core"
 	"github.com/mc-yzy15/YingShield/internal/crsdata"
+	"github.com/mc-yzy15/YingShield/internal/decoy"
+	"github.com/mc-yzy15/YingShield/internal/modstate"
 	"github.com/mc-yzy15/YingShield/internal/nginxmig"
 	"github.com/mc-yzy15/YingShield/internal/panel"
 	"github.com/mc-yzy15/YingShield/internal/pipeline"
@@ -36,6 +38,7 @@ type generation struct {
 	panel       http.Handler
 	health      *proxy.Handler
 	ruleUpdates panel.RuleUpdateStatus
+	modules     modstate.Runtime
 }
 
 // runtime owns generation assembly and the live-change rules. The
@@ -129,6 +132,20 @@ func (r *runtime) build(cfg *config.Config) (*generation, *certmgr.Manager, erro
 	certificates := r.files
 	preset := presetFor(cfg.Level)
 	store, challenger := state.events, state.challenge
+	receiver := cfg.DecoyReceiver()
+	if state.canaries == nil && state.dir != "" {
+		canaries, err := decoy.OpenCanaries(state.dir, receiver.Enabled)
+		if !receiver.Enabled && canaries != nil {
+			canaries, err = decoy.OpenCanaries(state.dir, true)
+		}
+		if receiver.Enabled && err != nil {
+			return nil, nil, err
+		}
+		if err != nil {
+			slog.Warn("Canary state unavailable", "error", err)
+		}
+		state.canaries = canaries
+	}
 
 	// Shared module instances: verified and unverified traffic draw
 	// from the same rate-limit buckets, so solving a challenge does
@@ -144,6 +161,11 @@ func (r *runtime) build(cfg *config.Config) (*generation, *certmgr.Manager, erro
 		return nil, nil, err
 	}
 	crsModule, ruleStatus, signedBaseline := runtimeRules(cfg, state.dir, crsModule)
+	moduleStore := signedModuleStore(cfg, state.dir)
+	moduleRuntime, moduleErr := moduleStore.Load()
+	if moduleErr != nil {
+		slog.Warn("signed module runtime degraded", "error", moduleErr, "recovered_previous", moduleRuntime.Status.Recovered)
+	}
 	limiter := state.limiter(cfg.Level)
 	ai, err := state.aiModule(cfg.AIDefense)
 	if err != nil {
@@ -161,6 +183,7 @@ func (r *runtime) build(cfg *config.Config) (*generation, *certmgr.Manager, erro
 		}
 	}
 	modules := assembleModules(ownRules, state.detector, limiter, crsModule, aiModule)
+	modules = append(modules, moduleRuntime.Modules...)
 	pipe := pipeline.New(modules...).WithOptions(pipeline.WithScoreThreshold(preset.scoreThreshold))
 	exceptions := ruleExceptionsByID(cfg.RuleExceptions)
 
@@ -208,7 +231,20 @@ func (r *runtime) build(cfg *config.Config) (*generation, *certmgr.Manager, erro
 		proxyOpts = append(proxyOpts, proxy.WithStrictBodyInspection(true))
 	}
 	proxyOpts = append(proxyOpts, proxy.WithUpstreamDialGuard(ownListenerDialGuard(cfg)))
-	health := proxy.NewHandler(cfg.Zones, inspect, proxyOpts...)
+	localModules := append([]core.Module{ownRules, crsModule}, moduleRuntime.Modules...)
+	localPipe := pipeline.New(localModules...).WithOptions(pipeline.WithScoreThreshold(0))
+	health, err := proxy.NewHandlerWithDecoys(cfg.Zones, inspect, proxy.DecoyOptions{
+		Budget: state.decoyBudget, Occupied: state.registry.OccupiesPath, AddEvent: state.decoyEvents.Add,
+		Canaries: state.canaries, Receiver: receiver, ReceiverBudget: state.receiverBudget,
+		AlertCanary: state.observability.alertCanary,
+		Inspect: func(ctx context.Context, rc *core.RequestContext) core.Decision {
+			applyRuleExceptions(rc, exceptions)
+			return localPipe.Inspect(ctx, rc)
+		},
+	}, proxyOpts...)
+	if err != nil {
+		return nil, nil, err
+	}
 	proxyHandler := cfg.TLS.Policy().Middleware(health)
 	for _, warning := range cfg.TLS.Warnings() {
 		slog.Warn("tls policy weakened by configuration", "detail", warning)
@@ -246,7 +282,7 @@ func (r *runtime) build(cfg *config.Config) (*generation, *certmgr.Manager, erro
 	if len(cfg.Zones) > 0 {
 		zone = cfg.Zones[0].Zone
 	}
-	adapter := panelAdapter{store: store}
+	adapter := panelAdapter{store: store, decoys: state.decoyEvents}
 	ownCount, crsCount, crsVersion := ruleCounts(ownRules, crsModule)
 	if signedBaseline != nil {
 		crsCount, crsVersion = signedBaseline.RuleCount, signedBaseline.CRSVersion
@@ -288,12 +324,17 @@ func (r *runtime) build(cfg *config.Config) (*generation, *certmgr.Manager, erro
 	if obtainer, ok := certificates.(panel.CertificateObtainer); ok {
 		inventoryProvider = obtainableInventoryAdapter{inventoryAdapter: inventory, obtainer: obtainer}
 	}
+	featureStore, _ := r.panelStore.(*configStore)
+	features := securityPanel{runtime: r, config: featureStore, cfg: cfg, health: health,
+		canaries: state.canaries, modules: moduleStore, running: moduleRuntime}
 	panelHandler := panel.New(panel.Deps{
 		Stats: adapter, Events: adapter, Metrics: state.observability,
 		Runtime:       panelRuntime,
 		Inventory:     inventoryProvider,
 		ImportOpenAPI: state.registry.ImportOpenAPI,
 		Models:        newPanelModels(cfg.AIDefense),
+		SignedModules: features,
+		Decoys:        features,
 		Config:        r.panelStore,
 		MigrationPreview: func(path string) (any, error) {
 			return nginxmig.ParseFileWithOptions(path, nginxmig.ParseOptions{ConfineToRoot: true, AllowSelfSigned: cfg.TLS.AllowSelfSigned})
@@ -307,6 +348,7 @@ func (r *runtime) build(cfg *config.Config) (*generation, *certmgr.Manager, erro
 		panel:       panelHandler,
 		health:      health,
 		ruleUpdates: ruleStatus,
+		modules:     moduleRuntime,
 	}, certs, nil
 }
 
@@ -338,10 +380,30 @@ func validateLiveChange(old, next *config.Config) error {
 		return fmt.Errorf("alerts configuration changes require a restart")
 	case old.AIDefense.LocalModelDir != next.AIDefense.LocalModelDir:
 		return fmt.Errorf("local model directory changes require a restart")
-	case !reflect.DeepEqual(old.Zones, next.Zones) && (len(old.Zones) != 0 || len(next.Zones) != 0) && (old.TLSListen != "" || old.ACME.Enabled):
+	case (old.TLSListen != "" || old.ACME.Enabled) && !sameBusinessSites(old.Zones, next.Zones):
 		return fmt.Errorf("site changes with TLS or ACME enabled require a restart")
 	case proxy.HTTPServerSettings(old.Zones) != proxy.HTTPServerSettings(next.Zones):
 		return fmt.Errorf("site changes that affect listener timeouts or header limits require a restart")
 	}
 	return nil
+}
+
+func sameBusinessSites(old, next []core.ZoneConfig) bool {
+	if len(old) != len(next) {
+		return false
+	}
+	for index, zone := range old {
+		other := next[index]
+		if zone.Zone != other.Zone || len(zone.Sites) != len(other.Sites) {
+			return false
+		}
+		for siteIndex, site := range zone.Sites {
+			nextSite := other.Sites[siteIndex]
+			site.Decoy, nextSite.Decoy = nil, nil
+			if !reflect.DeepEqual(site, nextSite) {
+				return false
+			}
+		}
+	}
+	return true
 }
