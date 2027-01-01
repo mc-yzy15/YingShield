@@ -94,6 +94,8 @@ func (a panelAdapter) Events(limit int) []panel.Event {
 		event := decoys[index]
 		item := panelEvent(event.Event)
 		item.Template, item.Source, item.ShadowScore = event.Template, event.Source, event.ShadowScore
+		item.Batch, item.Fingerprint = event.Batch, event.Fingerprint
+		item.Priority, item.PersistenceFailed = event.Priority, event.PersistenceFailed
 		out = append(out, item)
 	}
 	if len(decoys) > 0 {
@@ -416,8 +418,15 @@ func run(args []string, stdout io.Writer) error {
 	if fs.NArg() > 0 {
 		if isProductCommand(fs.Arg(0)) {
 			command := fs.Args()
-			if fs.NArg() >= 2 && *configPath != defaultConfigPath {
-				command = append([]string{fs.Arg(0), fs.Arg(1), "-config=" + *configPath}, command[2:]...)
+			optionIndex := 2
+			if fs.Arg(0) == "decoy" {
+				optionIndex = 3
+				if fs.Arg(1) == "receiver" && (len(command) == 2 || strings.HasPrefix(fs.Arg(2), "-")) {
+					command = append([]string{"decoy", "receiver", "status"}, command[2:]...)
+				}
+			}
+			if len(command) >= optionIndex && *configPath != defaultConfigPath {
+				command = slices.Insert(slices.Clone(command), optionIndex, "-config="+*configPath)
 			}
 			return runProductCommand(command, stdout)
 		}

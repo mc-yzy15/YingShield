@@ -13,15 +13,22 @@ import (
 )
 
 type DecoyOptions struct {
-	Budget   *decoy.Budget
-	Occupied func(path string) bool
-	AddEvent func(events.DecoyEvent)
-	Inspect  InspectFunc
+	Budget         *decoy.Budget
+	Occupied       func(path string) bool
+	AddEvent       func(events.DecoyEvent)
+	Inspect        InspectFunc
+	Canaries       *decoy.Canaries
+	Receiver       decoy.ReceiverConfig
+	ReceiverBudget *decoy.Budget
+	AlertCanary    func(events.DecoyEvent)
+	Now            func() time.Time
 }
 
 type decoySnapshot struct {
 	DecoyOptions
-	hosts map[string]map[string]*decoyRoute
+	hosts        map[string]map[string]*decoyRoute
+	receiver     *canaryReceiver
+	canaryRoutes map[decoy.Scope][]*decoyRoute
 }
 
 type decoyRoute struct {
@@ -33,7 +40,13 @@ type decoyRoute struct {
 }
 
 func NewHandlerWithDecoys(zones []core.ZoneConfig, inspect InspectFunc, local DecoyOptions, opts ...Option) (*Handler, error) {
-	snapshot := &decoySnapshot{DecoyOptions: local, hosts: make(map[string]map[string]*decoyRoute)}
+	if local.Now == nil {
+		local.Now = time.Now
+	}
+	snapshot := &decoySnapshot{
+		DecoyOptions: local, hosts: make(map[string]map[string]*decoyRoute),
+		canaryRoutes: make(map[decoy.Scope][]*decoyRoute),
+	}
 	seen := make(map[string]bool)
 	for _, zone := range zones {
 		for _, site := range zone.Sites {
@@ -49,7 +62,7 @@ func NewHandlerWithDecoys(zones []core.ZoneConfig, inspect InspectFunc, local De
 		}
 	}
 	handler := NewHandler(zones, inspect, opts...)
-	if len(snapshot.hosts) > 0 {
+	if len(snapshot.hosts) > 0 || local.Receiver.Enabled {
 		if local.Budget == nil || local.Occupied == nil || local.AddEvent == nil {
 			return nil, errors.New("decoy runtime requires a budget, endpoint inventory and event sink")
 		}
@@ -57,6 +70,19 @@ func NewHandlerWithDecoys(zones []core.ZoneConfig, inspect InspectFunc, local De
 			if !handler.routes[host].site.valid {
 				return nil, fmt.Errorf("site %q: cannot configure decoy on invalid routing", host)
 			}
+			for _, route := range snapshot.hosts[host] {
+				if route.mode != decoy.Active || route.entry.Kind != decoy.CanaryKind {
+					continue
+				}
+				if !local.Receiver.Enabled {
+					return nil, errors.New("active Canary template requires an enabled decoy receiver")
+				}
+				scope := decoy.Scope{Zone: handler.routes[host].zone, Host: host, Template: route.entry.TemplateID}
+				snapshot.canaryRoutes[scope] = append(snapshot.canaryRoutes[scope], route)
+			}
+		}
+		if err := snapshot.bindReceiver(zones, handler); err != nil {
+			return nil, err
 		}
 		handler.decoys = snapshot
 	}
@@ -177,11 +203,22 @@ func (snapshot *decoySnapshot) respond(writer http.ResponseWriter, request *http
 			return
 		}
 	}
+	template, contentLength := route.template, route.contentLength
+	if request.Method == http.MethodGet && route.entry.Kind == decoy.CanaryKind {
+		scope := decoy.Scope{Zone: rc.Zone, Host: rc.Host, Template: route.entry.TemplateID}
+		if result, ok := snapshot.canaryTemplate(route, scope); ok {
+			template, contentLength = result, result.ContentLength()
+		} else {
+			snapshot.record(rc, route, "canary_not_issued", "Canary issuance unavailable; static template selected", 0)
+		}
+	}
 	headers.Set("Content-Type", "application/json")
-	headers.Set("Content-Length", route.contentLength)
+	if request.Method != http.MethodHead || route.entry.Kind != decoy.CanaryKind {
+		headers.Set("Content-Length", contentLength)
+	}
 	writer.WriteHeader(http.StatusOK)
 	if request.Method == http.MethodGet {
-		if _, err := route.template.WriteTo(writer); err != nil {
+		if _, err := template.WriteTo(writer); err != nil {
 			snapshot.record(rc, route, "not_presented", "local decoy response write failed", 0)
 			return
 		}

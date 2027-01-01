@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/mc-yzy15/YingShield/internal/core"
+	"github.com/mc-yzy15/YingShield/internal/decoy"
 )
 
 type attemptContextKey struct{}
@@ -143,8 +144,7 @@ func (a *proxyAttempt) staleMatches(p *core.ProxyOptions) bool {
 // (retry/stale/internal redirect) or writes the final 502/413.
 func (a *proxyAttempt) handleError(w http.ResponseWriter, r *http.Request, err error) {
 	if a == nil {
-		slog.Warn("yingshield: upstream request failed",
-			"host", r.Host, "method", r.Method, "error", err)
+		logUpstreamFailure(r, err)
 		reject(w, "bad gateway", http.StatusBadGateway)
 		return
 	}
@@ -168,9 +168,13 @@ func (a *proxyAttempt) handleError(w http.ResponseWriter, r *http.Request, err e
 		a.errorSuppressed = true
 		return
 	}
-	slog.Warn("yingshield: upstream request failed",
-		"host", r.Host, "method", r.Method, "error", err)
+	logUpstreamFailure(r, err)
 	reject(w, "bad gateway", http.StatusBadGateway)
+}
+
+func logUpstreamFailure(request *http.Request, err error) {
+	slog.Warn("yingshield: upstream request failed", "host", decoy.RedactCanaries(request.Host),
+		"method", decoy.RedactCanaries(request.Method), "error", decoy.RedactCanaries(err.Error()))
 }
 
 // rewrite is the ReverseProxy Rewrite hook: upstream URL, forwarding

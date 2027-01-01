@@ -448,6 +448,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	if h.decoys != nil && h.decoys.serveReceiver(w, r) {
+		return
+	}
 	// CONNECT asks for a raw tunnel to an authority, not an HTTP
 	// resource on a protected site. Forwarding it would turn the
 	// upstream into an open relay and bypass path inspection.

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/mc-yzy15/YingShield/internal/core"
+	"github.com/mc-yzy15/YingShield/internal/decoy"
 )
 
 // DefaultCapacity is the number of events a MemoryStore retains when
@@ -58,13 +59,13 @@ func truncate(s string, max int) string {
 func sanitize(e Event) Event {
 	e.RequestID = truncate(e.RequestID, maxRequestIDLen)
 	e.Zone = truncate(e.Zone, maxZoneLen)
-	e.Host = truncate(e.Host, maxHostLen)
+	e.Host = sanitizedText(e.Host, maxHostLen)
 	e.IP = truncate(e.IP, maxIPLen)
-	e.Method = truncate(e.Method, maxMethodLen)
-	e.Path = truncate(e.Path, maxPathLen)
+	e.Method = sanitizedText(e.Method, maxMethodLen)
+	e.Path = sanitizedText(e.Path, maxPathLen)
 	e.Module = truncate(e.Module, maxModuleLen)
 	e.Rule = truncate(e.Rule, maxRuleLen)
-	e.Reason = truncate(e.Reason, maxReasonLen)
+	e.Reason = sanitizedText(e.Reason, maxReasonLen)
 	if e.Score < 0 {
 		e.Score = 0
 	}
@@ -77,6 +78,10 @@ func sanitize(e Event) Event {
 		e.Action = core.ActionBlock
 	}
 	return e
+}
+
+func sanitizedText(value string, size int) string {
+	return truncate(decoy.RedactCanaries(truncate(value, size)), size)
 }
 
 // Event is one recorded decision about one request.

@@ -20,6 +20,7 @@ import (
 	"github.com/mc-yzy15/YingShield/internal/config"
 	"github.com/mc-yzy15/YingShield/internal/core"
 	"github.com/mc-yzy15/YingShield/internal/crsdata"
+	"github.com/mc-yzy15/YingShield/internal/decoy"
 	"github.com/mc-yzy15/YingShield/internal/nginxmig"
 	"github.com/mc-yzy15/YingShield/internal/panel"
 	"github.com/mc-yzy15/YingShield/internal/pipeline"
@@ -129,6 +130,14 @@ func (r *runtime) build(cfg *config.Config) (*generation, *certmgr.Manager, erro
 	certificates := r.files
 	preset := presetFor(cfg.Level)
 	store, challenger := state.events, state.challenge
+	receiver := cfg.DecoyReceiver()
+	if receiver.Enabled && state.canaries == nil {
+		canaries, err := decoy.OpenCanaries(state.dir, true)
+		if err != nil {
+			return nil, nil, err
+		}
+		state.canaries = canaries
+	}
 
 	// Shared module instances: verified and unverified traffic draw
 	// from the same rate-limit buckets, so solving a challenge does
@@ -218,6 +227,8 @@ func (r *runtime) build(cfg *config.Config) (*generation, *certmgr.Manager, erro
 	localPipe := pipeline.New(localModules...).WithOptions(pipeline.WithScoreThreshold(0))
 	health, err := proxy.NewHandlerWithDecoys(cfg.Zones, inspect, proxy.DecoyOptions{
 		Budget: state.decoyBudget, Occupied: state.registry.OccupiesPath, AddEvent: state.decoyEvents.Add,
+		Canaries: state.canaries, Receiver: receiver, ReceiverBudget: state.receiverBudget,
+		AlertCanary: state.observability.alertCanary,
 		Inspect: func(ctx context.Context, rc *core.RequestContext) core.Decision {
 			applyRuleExceptions(rc, exceptions)
 			return localPipe.Inspect(ctx, rc)

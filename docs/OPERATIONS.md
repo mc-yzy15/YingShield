@@ -23,6 +23,32 @@
 
 省略 `panel_token` 时自动生成 `state_dir/panel-token`，权限严格为 `0600`，后续启动复用且不会在日志里输出其内容。浏览器用 `admin` 和该令牌登录。轮换时停服务，删除自动生成的令牌再启动，或改成显式的 `file:`/`env:` 引用；同步更新监控凭据。`state_dir: "-"` 必须显式配置令牌。
 
+## 自托管 Canary 接收器
+
+默认关闭，不新开监听器、不回源，也不会访问瀛光 AI、共享回调服务或任何第三方。先确认接收器和诱饵两条路由都不承载业务；建议另用一个已登记的接收器子域名，不为它配置兜底回源。以下片段与实例其余配置合并，原生 HTTPS 另按「自带证书与 DNS-01」配置 `tls_listen` 和证书：
+
+```json
+{
+  "decoy": {
+    "schema_version": 1,
+    "receiver": {"enabled": true, "confirmed": true, "host": "receiver.example.com"}
+  },
+  "zones": [{"zone": "example.com", "sites": [
+    {"host": "receiver.example.com", "locations": [{"path": "/health", "modifier": "=", "return": {"code": 200}}]},
+    {"host": "preview.example.com", "locations": [{"path": "/health", "modifier": "=", "return": {"code": 200}}],
+      "decoy": {"mode": "active", "confirmed": true,
+      "entries": [{"path": "/catalog", "kind": "canary", "template_id": "ai-tools-v1"}]
+    }}
+  ]}]
+}
+```
+
+- **路由与暴露：** 省略 `receiver.path` 时生成并持久化 `/_ys/canary/<随机标识>`；也可配置独占的精确路径。`receiver.port` 是对外 HTTPS 端口，默认 `443`，不改变监听端口。`exposure` 默认 `private`；它只是运维声明，不是防火墙。私有部署须在入口限制网络可达性；只有外部客户端实际访问运营者自托管的接收器时才能看到站外使用，`public` 也不会替运营者验证可达性。令牌被发往其他站点时不保证可见。
+- **反向代理：** 推荐 TLS 透传，或用 HTTPS 连接 YingShield 后端。若必须在同机代理终止 TLS，显式配置 `tls_terminated: true`，并将 YingShield 的 `listen` 绑定到回环地址。只代理已确认的精确 HTTPS 路径，保留 `Host`、方法与 `Authorization`，不要重写/重定向、缓存或记录该头、查询串和请求/响应体；投放页也不能缓存或记录响应体。不信任客户端自带的转发头，按直连对端限流；同一个反代会共享后端来源配额，仍应在公网入口添加自己的连接和速率限制。明文直连不会验证凭据。
+- **触发与告警：** 在受控测试中，对诱饵 JSON 的 `canary.endpoint` 发送无请求体的 HTTPS `POST`，仅用 `Authorization: Bearer` 提交 `canary.api_key`，勿将值复制到工单、URL、命令行历史或日志。有效、无效、过期、吊销均显示空 `401`；触发与否从本地日志、事件导出和 `/metrics` 的 `yingshield_canary_alerts_total` 核验。GET/HEAD 不触发，超限统一返回 `429`。接收器拒绝携带请求体的提交，每个令牌最多 256 字节，实例/zone 分别上限 128/16 次每秒、每个直连来源 10 次每分钟，独立于业务额度。仅首用产生高优先级本地告警，不增加 WAF 分数，不封禁；宽限期旧批次只留低优先级证据。本切片不配置 Canary Webhook。
+- **轮换与急停：** `yingshield decoy receiver status [-config PATH]` 查配置开关及地址，不探测线上健康。`yingshield decoy canary status [-config PATH]` 查磁盘上已签发的批次和已持久化首用。批次每 24 小时自动更换，退役后至多再观察 48 小时。手动更换用 `yingshield decoy canary rotate [-config PATH] -host HOST -template ai-tools-v1`，吊销用 `yingshield decoy canary revoke [-config PATH] -batch ID`；写操作必须先停实例。可热加载将投放站点改为 `observe` 或 `off`，并将 `receiver.enabled` 设为 `false` 停止接收。停用后不要将旧路径指向业务源站；同步关闭反代入口。
+- **状态与恢复：** `state_dir/decoy/` 权限 `0700`、其中 `canary.json` 为 `0600`，包含独立 HMAC 签发材料但无明文诱饵值。保护备份目录和文件，不要回滚到可能包含已吊销批次的旧快照。原子更新投放/吊销和首用记录；事件分区仍在内存中，进程崩溃时可能丢失尚未输出的告警。状态写入不确定时停止签发和校验；`yingshield_canary_persistence_failures_total` 为未确认持久化的首用告警计数。不要把该告警视为已持久化的去重记录。
+
 ## 离线签名规则模块
 
 - `yingshield module status [-config PATH]` 显示信任和活动状态，`module list` 列出已导入的精确发行。构建未注入信任锚时显示 `unwired`，不接受外部模块；配置不能指定模块信任根。

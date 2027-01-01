@@ -15,11 +15,13 @@ import (
 )
 
 type observability struct {
-	store     *events.MemoryStore
-	decisions [core.ActionLog + 1]atomic.Uint64
-	denied    atomic.Uint64
-	alerts    atomic.Uint64
-	failures  atomic.Uint64
+	store                     *events.MemoryStore
+	decisions                 [core.ActionLog + 1]atomic.Uint64
+	denied                    atomic.Uint64
+	alerts                    atomic.Uint64
+	canaryAlerts              atomic.Uint64
+	canaryPersistenceFailures atomic.Uint64
+	failures                  atomic.Uint64
 }
 
 func (obs *observability) record(rc *core.RequestContext, decision core.Decision) {
@@ -46,7 +48,20 @@ func (obs *observability) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	}
 	fmt.Fprintf(w, "# HELP yingshield_decisions_retained Decisions currently available for export.\n# TYPE yingshield_decisions_retained gauge\nyingshield_decisions_retained %d\n", obs.store.Len())
 	fmt.Fprintf(w, "# HELP yingshield_alerts_total Windows meeting the configured alert threshold.\n# TYPE yingshield_alerts_total counter\nyingshield_alerts_total %d\n", obs.alerts.Load())
+	fmt.Fprintf(w, "# HELP yingshield_canary_alerts_total First-use Canary alerts.\n# TYPE yingshield_canary_alerts_total counter\nyingshield_canary_alerts_total %d\n", obs.canaryAlerts.Load())
+	fmt.Fprintf(w, "# HELP yingshield_canary_persistence_failures_total Canary first-use alerts not confirmed on disk.\n# TYPE yingshield_canary_persistence_failures_total counter\nyingshield_canary_persistence_failures_total %d\n", obs.canaryPersistenceFailures.Load())
 	fmt.Fprintf(w, "# HELP yingshield_alert_webhook_failures_total Failed alert deliveries.\n# TYPE yingshield_alert_webhook_failures_total counter\nyingshield_alert_webhook_failures_total %d\n", obs.failures.Load())
+}
+
+func (obs *observability) alertCanary(event events.DecoyEvent) {
+	obs.canaryAlerts.Add(1)
+	if event.PersistenceFailed {
+		obs.canaryPersistenceFailures.Add(1)
+	}
+	slog.Warn("high-priority Canary first use",
+		"zone", event.Event.Zone, "host", event.Event.Host, "template", event.Template,
+		"batch", event.Batch, "fingerprint", event.Fingerprint, "persistence_failed", event.PersistenceFailed,
+	)
 }
 
 type decisionAlert struct {

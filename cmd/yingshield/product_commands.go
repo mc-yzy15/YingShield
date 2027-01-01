@@ -22,12 +22,15 @@ import (
 )
 
 func isProductCommand(name string) bool {
-	return name == "model" || name == "openapi" || name == "rules" || name == "module"
+	return name == "model" || name == "openapi" || name == "rules" || name == "module" || name == "decoy"
 }
 
 func runProductCommand(args []string, stdout io.Writer) error {
 	if args[0] == "module" {
 		return runModuleCommand(args[1:], stdout)
+	}
+	if args[0] == "decoy" {
+		return runDecoyCommand(args[1:], stdout)
 	}
 	if len(args) < 2 || args[1] == "-h" || args[1] == "--help" {
 		fmt.Fprintln(stdout, "usage: yingshield model {download|status} [-config PATH]\n       yingshield openapi import [-config PATH] FILE")

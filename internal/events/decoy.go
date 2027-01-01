@@ -1,23 +1,37 @@
 package events
 
 import (
+	"encoding/hex"
+	"slices"
 	"sync"
 
 	"github.com/mc-yzy15/YingShield/internal/core"
 	"github.com/mc-yzy15/YingShield/internal/decoy"
 )
 
-const decoyCapacity = 4096
+const (
+	decoyCapacity     = 4096
+	decoyHighCapacity = 512
+)
 
 type DecoyEvent struct {
-	Event       Event  `json:"event"`
-	Template    string `json:"template"`
-	Source      string `json:"source"`
-	ShadowScore int    `json:"shadow_score"`
+	Event             Event  `json:"event"`
+	Template          string `json:"template"`
+	Source            string `json:"source"`
+	ShadowScore       int    `json:"shadow_score"`
+	Batch             string `json:"batch,omitempty"`
+	Fingerprint       string `json:"fingerprint,omitempty"`
+	Priority          string `json:"priority,omitempty"`
+	PersistenceFailed bool   `json:"persistence_failed,omitempty"`
 }
 
 type DecoyStore struct {
-	mu   sync.RWMutex
+	mu      sync.RWMutex
+	regular decoyRing
+	high    decoyRing
+}
+
+type decoyRing struct {
 	buf  []DecoyEvent
 	next int
 }
@@ -29,17 +43,38 @@ func (store *DecoyStore) Add(event DecoyEvent) {
 	event.Template = truncate(event.Template, maxRuleLen)
 	event.Source = truncate(event.Source, 16)
 	event.ShadowScore = min(max(event.ShadowScore, 0), decoy.MaxAlertScore)
+	event.Batch = decoyHex(event.Batch, 16)
+	event.Fingerprint = decoyHex(event.Fingerprint, 8)
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	if store.buf == nil {
-		store.buf = make([]DecoyEvent, 0, decoyCapacity)
+	if event.Event.Rule == "canary_first_use" && event.Batch != "" && event.Fingerprint != "" {
+		event.Priority = "high"
+		store.high.add(event, decoyHighCapacity)
+		return
 	}
-	if store.next == len(store.buf) {
-		store.buf = append(store.buf, event)
+	event.Priority = ""
+	store.regular.add(event, decoyCapacity-decoyHighCapacity)
+}
+
+func decoyHex(value string, size int) string {
+	if len(value) == hex.EncodedLen(size) {
+		if _, err := hex.DecodeString(value); err == nil {
+			return value
+		}
+	}
+	return ""
+}
+
+func (ring *decoyRing) add(event DecoyEvent, capacity int) {
+	if ring.buf == nil {
+		ring.buf = make([]DecoyEvent, 0, capacity)
+	}
+	if ring.next == len(ring.buf) {
+		ring.buf = append(ring.buf, event)
 	} else {
-		store.buf[store.next] = event
+		ring.buf[ring.next] = event
 	}
-	store.next = (store.next + 1) % decoyCapacity
+	ring.next = (ring.next + 1) % capacity
 }
 
 func (store *DecoyStore) Query(limit int) []DecoyEvent {
@@ -48,16 +83,29 @@ func (store *DecoyStore) Query(limit int) []DecoyEvent {
 	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
-	count := len(store.buf)
+	count := len(store.regular.buf) + len(store.high.buf)
 	if count == 0 {
 		return nil
 	}
 	if limit <= 0 || limit > count {
 		limit = count
 	}
-	start := (store.next + count - limit) % count
+	result := store.regular.recent(make([]DecoyEvent, 0, min(count, 2*limit)), limit)
+	result = store.high.recent(result, limit)
+	if len(store.regular.buf) != 0 && len(store.high.buf) != 0 {
+		slices.SortStableFunc(result, func(first, second DecoyEvent) int { return first.Event.Time.Compare(second.Event.Time) })
+	}
+	return result[len(result)-limit:]
+}
+
+func (ring *decoyRing) recent(result []DecoyEvent, limit int) []DecoyEvent {
+	count := len(ring.buf)
+	if count == 0 {
+		return result
+	}
+	limit = min(limit, count)
+	start := (ring.next + count - limit) % count
 	end := min(start+limit, count)
-	result := make([]DecoyEvent, 0, limit)
-	result = append(result, store.buf[start:end]...)
-	return append(result, store.buf[:limit-(end-start)]...)
+	result = append(result, ring.buf[start:end]...)
+	return append(result, ring.buf[:limit-(end-start)]...)
 }

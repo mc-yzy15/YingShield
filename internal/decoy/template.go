@@ -2,9 +2,11 @@ package decoy
 
 import (
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"io"
 	"strconv"
+	"strings"
 )
 
 const MaxResponseBytes = 4 << 10
@@ -32,6 +34,26 @@ func Builtin(id string) (Template, bool) {
 }
 
 func (template Template) ContentLength() string { return strconv.Itoa(len(template.body)) }
+
+func (template Template) WithCanary(token, receiver string) (Template, error) {
+	if len(token) != canaryLength || len(receiver) > maxReceiverURL {
+		return Template{}, errors.New("decoy Canary fields out of bounds")
+	}
+	base := strings.TrimSpace(template.body)
+	if !strings.HasSuffix(base, "}") {
+		return Template{}, errors.New("decoy Canary requires a JSON object template")
+	}
+	fields, err := json.Marshal(struct {
+		APIKey   string `json:"api_key"`
+		Endpoint string `json:"endpoint"`
+	}{APIKey: token, Endpoint: receiver})
+	if err != nil {
+		return Template{}, err
+	}
+	return NewTemplate(strings.TrimSuffix(base, "}") + ",\n  \"canary\": " + string(fields) + "\n}\n")
+}
+
+const maxReceiverURL = 8 + 253 + 6 + 256
 
 func (template Template) WriteTo(writer io.Writer) (int64, error) {
 	count, err := io.WriteString(writer, template.body)

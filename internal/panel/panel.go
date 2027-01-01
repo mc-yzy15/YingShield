@@ -66,21 +66,25 @@ type Stats struct {
 
 // Event is one recorded request decision, for the recent-events list.
 type Event struct {
-	Time        time.Time `json:"time"`
-	RequestID   string    `json:"request_id,omitempty"`
-	Zone        string    `json:"zone,omitempty"`
-	Host        string    `json:"host"`
-	ClientIP    string    `json:"client_ip"`
-	Method      string    `json:"method"`
-	Path        string    `json:"path"`
-	Action      string    `json:"action"`
-	Module      string    `json:"module,omitempty"`
-	RuleID      string    `json:"rule_id,omitempty"`
-	Reason      string    `json:"reason,omitempty"`
-	Score       int       `json:"score,omitempty"`
-	Template    string    `json:"template,omitempty"`
-	Source      string    `json:"source,omitempty"`
-	ShadowScore int       `json:"shadow_score,omitempty"`
+	Time              time.Time `json:"time"`
+	RequestID         string    `json:"request_id,omitempty"`
+	Zone              string    `json:"zone,omitempty"`
+	Host              string    `json:"host"`
+	ClientIP          string    `json:"client_ip"`
+	Method            string    `json:"method"`
+	Path              string    `json:"path"`
+	Action            string    `json:"action"`
+	Module            string    `json:"module,omitempty"`
+	RuleID            string    `json:"rule_id,omitempty"`
+	Reason            string    `json:"reason,omitempty"`
+	Score             int       `json:"score,omitempty"`
+	Template          string    `json:"template,omitempty"`
+	Source            string    `json:"source,omitempty"`
+	ShadowScore       int       `json:"shadow_score,omitempty"`
+	Batch             string    `json:"batch,omitempty"`
+	Fingerprint       string    `json:"fingerprint,omitempty"`
+	Priority          string    `json:"priority,omitempty"`
+	PersistenceFailed bool      `json:"persistence_failed,omitempty"`
 	// StatusCode is the upstream response status when recorded;
 	// zero means not recorded (the response-status distribution
 	// is then honestly absent rather than synthesized).
