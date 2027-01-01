@@ -19,7 +19,7 @@ import (
 const (
 	stateName     = "modules-v1.json"
 	maxState      = 16 << 20
-	maxPolicyFile = 2 << 20
+	MaxPolicyFile = 2 << 20
 	maxPolicies   = 128
 	maxHistory    = 4096
 	maxActive     = 8

@@ -461,12 +461,13 @@ func run(args []string, stdout io.Writer) error {
 	}
 
 	dir := resolveStateDir(cfg, *configPath)
+	var lease *statefile.Lease
 	if dir != "" {
-		lock, err := statefile.Lock(dir)
+		lease, err = statefile.Acquire(dir)
 		if err != nil {
 			return err
 		}
-		defer lock.Close()
+		defer lease.Close()
 	}
 	secret, err := challengeSecret(cfg, dir)
 	if err != nil {
@@ -476,6 +477,7 @@ func run(args []string, stdout io.Writer) error {
 		slog.Warn("challenge_secret is short; use at least 32 random characters — it signs verified cookies", "length", len(secret))
 	}
 	state := newRuntimeState(cfg, secret, dir)
+	state.lease = lease
 	state.panelToken, err = panelToken(cfg, dir)
 	if err != nil {
 		return err

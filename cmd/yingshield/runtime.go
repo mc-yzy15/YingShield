@@ -21,6 +21,7 @@ import (
 	"github.com/mc-yzy15/YingShield/internal/core"
 	"github.com/mc-yzy15/YingShield/internal/crsdata"
 	"github.com/mc-yzy15/YingShield/internal/decoy"
+	"github.com/mc-yzy15/YingShield/internal/modstate"
 	"github.com/mc-yzy15/YingShield/internal/nginxmig"
 	"github.com/mc-yzy15/YingShield/internal/panel"
 	"github.com/mc-yzy15/YingShield/internal/pipeline"
@@ -37,6 +38,7 @@ type generation struct {
 	panel       http.Handler
 	health      *proxy.Handler
 	ruleUpdates panel.RuleUpdateStatus
+	modules     modstate.Runtime
 }
 
 // runtime owns generation assembly and the live-change rules. The
@@ -131,10 +133,16 @@ func (r *runtime) build(cfg *config.Config) (*generation, *certmgr.Manager, erro
 	preset := presetFor(cfg.Level)
 	store, challenger := state.events, state.challenge
 	receiver := cfg.DecoyReceiver()
-	if receiver.Enabled && state.canaries == nil {
-		canaries, err := decoy.OpenCanaries(state.dir, true)
-		if err != nil {
+	if state.canaries == nil && state.dir != "" {
+		canaries, err := decoy.OpenCanaries(state.dir, receiver.Enabled)
+		if !receiver.Enabled && canaries != nil {
+			canaries, err = decoy.OpenCanaries(state.dir, true)
+		}
+		if receiver.Enabled && err != nil {
 			return nil, nil, err
+		}
+		if err != nil {
+			slog.Warn("Canary state unavailable", "error", err)
 		}
 		state.canaries = canaries
 	}
@@ -316,12 +324,17 @@ func (r *runtime) build(cfg *config.Config) (*generation, *certmgr.Manager, erro
 	if obtainer, ok := certificates.(panel.CertificateObtainer); ok {
 		inventoryProvider = obtainableInventoryAdapter{inventoryAdapter: inventory, obtainer: obtainer}
 	}
+	featureStore, _ := r.panelStore.(*configStore)
+	features := securityPanel{runtime: r, config: featureStore, cfg: cfg, health: health,
+		canaries: state.canaries, modules: moduleStore, running: moduleRuntime}
 	panelHandler := panel.New(panel.Deps{
 		Stats: adapter, Events: adapter, Metrics: state.observability,
 		Runtime:       panelRuntime,
 		Inventory:     inventoryProvider,
 		ImportOpenAPI: state.registry.ImportOpenAPI,
 		Models:        newPanelModels(cfg.AIDefense),
+		SignedModules: features,
+		Decoys:        features,
 		Config:        r.panelStore,
 		MigrationPreview: func(path string) (any, error) {
 			return nginxmig.ParseFileWithOptions(path, nginxmig.ParseOptions{ConfineToRoot: true, AllowSelfSigned: cfg.TLS.AllowSelfSigned})
@@ -335,6 +348,7 @@ func (r *runtime) build(cfg *config.Config) (*generation, *certmgr.Manager, erro
 		panel:       panelHandler,
 		health:      health,
 		ruleUpdates: ruleStatus,
+		modules:     moduleRuntime,
 	}, certs, nil
 }
 

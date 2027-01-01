@@ -26,6 +26,7 @@
     <a href="#overview" data-page="overview" aria-current="page"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>概览</a>
     <a href="#zones" data-page="zones"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3z"/></svg>站点</a>
     <div class="nav-group">系统</div>
+    <a href="#modules" data-page="modules"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/></svg>签名模块</a>
     <a href="#system" data-page="system"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l2.5-6 4 12L16 12h5"/></svg>系统状态</a>
     <a href="#settings" data-page="settings"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1"/></svg>设置</a>
     <a href="/credits"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 21s-7-4.6-9.5-9C1 8.5 3 5 6.5 5c2 0 3.5 1 5.5 3 2-2 3.5-3 5.5-3C21 5 23 8.5 21.5 12 19 16.4 12 21 12 21z"/></svg>开源致谢</a>
@@ -236,6 +237,7 @@
   <p class="upgrade-note" id="sites-upgrade-note" hidden>子域名额度已用完（{{.Config.MaxSites}} 个）。已有子域名继续受保护；如需更多主机名或通配符，可考虑<a href="#settings" data-page-link="settings">付费版</a>。</p>
   <noscript><p class="note">添加子域名需要 JavaScript；未启用时可直接编辑配置文件添加，页面其余内容可正常阅读。</p></noscript>
 </div>
+{{template "decoyDetails" .Decoys}}
 <div class="modal-backdrop" id="add-site-modal" hidden>
   <form id="add-site-form" class="modal" role="dialog" aria-modal="true" aria-labelledby="add-site-title" data-sites-used="{{len .Config.Sites}}" data-sites-max="{{.Config.MaxSites}}">
     <div class="modal-head"><h2 id="add-site-title">添加子域名</h2>
@@ -562,6 +564,8 @@
 </div>
 </section>
 
+{{template "signedModules" .SignedModules}}
+
 <!-- ============ 账户设置 ============ -->
 <section class="page" id="page-settings">
 <div class="page-head"><h1>设置</h1>
@@ -620,7 +624,7 @@
 <tbody>{{range $i, $s := .Config.Sites}}<tr><td class="mono">{{$s.Host}}</td><td class="mono">{{$s.Upstream}}</td>
   <td><span class="dot ok" aria-hidden="true"></span>保护中</td>
   <td>{{if lt $i (len $.CertCoverage)}}{{template "certStatus" (index $.CertCoverage $i).Status}}{{else}}未知{{end}}</td>
-  <td class="r"><button type="button" class="btn-quiet danger" data-remove-site="{{$s.Host}}" {{if not $.Config.Configured}}disabled{{end}}>移除</button></td></tr>{{end}}</tbody>
+  <td class="r">{{if $.Decoys.Wired}}<a href="#zone-sites/{{urlquery $s.Host}}">AI 诱饵</a> {{end}}<button type="button" class="btn-quiet danger" data-remove-site="{{$s.Host}}" {{if not $.Config.Configured}}disabled{{end}}>移除</button></td></tr>{{end}}</tbody>
 </table></div>
 {{else}}<p class="empty">该 Zone 下尚无子域名。在子域名页添加主机名与上游地址后开始保护。</p>{{end}}
 {{end}}

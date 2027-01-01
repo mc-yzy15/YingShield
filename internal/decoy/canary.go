@@ -288,6 +288,15 @@ func (store *Canaries) Status(now time.Time) []BatchStatus {
 	return result
 }
 
+func (store *Canaries) Writable() bool {
+	if store == nil {
+		return false
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	return !store.failed && !store.readOnly
+}
+
 func (entry batch) summary(now int64) BatchStatus {
 	return BatchStatus{
 		Scope: entry.Scope, Batch: hex.EncodeToString(entry.ID[:]), State: entry.status(now),

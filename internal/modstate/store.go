@@ -25,6 +25,7 @@ type Store struct {
 	Bindings    []Binding
 	Clock       func() modtrust.Clock
 	Report      func(error)
+	PanelLease  *statefile.Lease
 }
 
 type Release struct {
@@ -41,11 +42,31 @@ type Status struct {
 	PolicySequence           uint64
 	Staged, Active, Previous []Release
 	Recovered                bool
+	CanRollback              bool
+	Audit                    []AuditRecord
+}
+
+type AuditRecord struct {
+	At               time.Time
+	Operation, Actor string
+	Release          Release
+	PolicySequence   uint64
 }
 
 type Runtime struct {
 	Status  Status
 	Modules []core.Module
+	guard   *runtimeGuard
+}
+
+func (loaded Runtime) Disable() {
+	if loaded.guard != nil {
+		loaded.guard.disabled.Store(true)
+	}
+}
+
+func (loaded Runtime) Enabled() bool {
+	return loaded.guard != nil && len(loaded.Modules) != 0 && loaded.guard.ready()
 }
 
 var writerMu sync.Mutex
@@ -70,7 +91,7 @@ func (store Store) replay(state diskState, clock modtrust.Clock) (*modtrust.Snap
 		if clock.Now.Before(ref.Accepted) {
 			return nil, reject(modtrust.ClockUntrusted, "clock is below the last policy acceptance time")
 		}
-		data, err := store.object(ref.Object, maxPolicyFile)
+		data, err := store.object(ref.Object, MaxPolicyFile)
 		if err != nil {
 			return nil, err
 		}
@@ -102,11 +123,20 @@ func (store Store) mutate(operation string, change func(*diskState, *modtrust.Sn
 	if err := store.checkDir(); err != nil {
 		return err
 	}
+	if store.PanelLease != nil {
+		return store.PanelLease.With(store.Dir, func() error {
+			return store.commitChange(operation, "panel: administrator credentials", change)
+		})
+	}
 	lock, err := statefile.Lock(store.Dir)
 	if err != nil {
 		return reject(modtrust.Incompatible, "cannot lock state directory; stop the running instance before changing modules")
 	}
 	defer lock.Close()
+	return store.commitChange(operation, fmt.Sprintf("uid:%d", os.Geteuid()), change)
+}
+
+func (store Store) commitChange(operation, actor string, change func(*diskState, *modtrust.Snapshot, modtrust.Clock, *auditEntry) (bool, error)) error {
 	if err := store.checkDir(); err != nil {
 		return err
 	}
@@ -127,7 +157,7 @@ func (store Store) mutate(operation string, change func(*diskState, *modtrust.Sn
 	if err != nil {
 		return err
 	}
-	entry := auditEntry{At: clock.Now.UTC(), Actor: fmt.Sprintf("uid:%d", os.Geteuid()), Operation: operation, OldActive: slices.Clone(state.Active)}
+	entry := auditEntry{At: clock.Now.UTC(), Actor: actor, Operation: operation, OldActive: slices.Clone(state.Active)}
 	changed, err := change(&state, policy, clock, &entry)
 	if changed {
 		if writeErr := store.commit(state, entry); writeErr != nil {
@@ -143,7 +173,7 @@ func (store Store) Import(pack, signedPolicy io.Reader) (Release, error) {
 		var policyData []byte
 		if signedPolicy != nil {
 			var err error
-			policyData, err = readBounded(signedPolicy, maxPolicyFile)
+			policyData, err = readBounded(signedPolicy, MaxPolicyFile)
 			if err != nil {
 				return false, err
 			}
@@ -402,9 +432,14 @@ func (store Store) Load() (Runtime, error) {
 		}
 	}
 	if state.Previous != nil {
+		result.Status.CanRollback = true
 		for _, selected := range *state.Previous {
 			result.Status.Previous = append(result.Status.Previous, selected.Release)
 		}
+	}
+	for index := len(state.Audit) - 1; index >= max(0, len(state.Audit)-20); index-- {
+		entry := state.Audit[index]
+		result.Status.Audit = append(result.Status.Audit, AuditRecord{entry.At, entry.Operation, entry.Actor, entry.Release, entry.PolicySequence})
 	}
 	clock := store.clock()
 	policy, err := store.replay(state, clock)
@@ -429,6 +464,7 @@ func (store Store) Load() (Runtime, error) {
 	}
 	guard := &runtimeGuard{verifier: store.Verifier, policy: policy, clock: store.clock,
 		lower: state.Audit[len(state.Audit)-1].At, started: clock.Now, report: store.Report}
+	result.guard = guard
 	for index, rules := range compiled {
 		item := selected[index]
 		if guard.until.IsZero() || rules.until.Before(guard.until) {

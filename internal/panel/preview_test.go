@@ -7,6 +7,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mc-yzy15/YingShield/internal/decoy"
+	"github.com/mc-yzy15/YingShield/internal/modstate"
+	"github.com/mc-yzy15/YingShield/internal/modtrust"
 )
 
 // TestGeneratePreview renders self-contained dashboard previews
@@ -135,6 +139,15 @@ func TestGeneratePreview(t *testing.T) {
 
 	data := h.data()
 	data.SampleData = true
+	release := modstate.Release{ID: "sample-rules", Version: "1.0.0", Object: modtrust.Sum([]byte("sample package")), Manifest: modtrust.Sum([]byte("sample manifest"))}
+	data.SignedModules = SignedModulesView{Writable: true, Status: modstate.Status{Trust: modtrust.Wired, PolicySequence: 12,
+		Staged: []modstate.Release{release}, Audit: []modstate.AuditRecord{{At: now, Operation: "import", Actor: "panel: administrator credentials", Release: release, PolicySequence: 12}}}}
+	data.Decoys = DecoysView{Wired: true, Writable: true, CanaryReady: true, ReceiverHost: "api.example.com", ReceiverWritable: true,
+		Hosts: []DecoyHostView{{Host: "api.example.com", Zone: "example.com", Mode: decoy.Active, RouteStatus: "真实路由与端点清单冲突校验通过",
+			Entries:         []decoy.Entry{{Path: "/catalog", TemplateID: "ai-tools-v1", Kind: decoy.CanaryKind}},
+			ReceiverEnabled: true, ReceiverStatus: "enabled（本机已绑定；未探测外部可达性）", ReceiverPath: "/example-receiver",
+			Batches: []decoy.BatchStatus{{Batch: "00000000000000000000000000000001", State: "active", Scope: decoy.Scope{Template: "ai-tools-v1"}}},
+			Events:  []Event{{Time: now, Method: "GET", Path: "/catalog", Template: "ai-tools-v1", RuleID: "presented", Reason: "样例：返回合成响应"}}}}}
 	var buf bytes.Buffer
 	if err := dashboardTemplate.Execute(&buf, data); err != nil {
 		t.Fatal(err)

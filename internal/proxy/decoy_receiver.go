@@ -19,6 +19,14 @@ type canaryReceiver struct {
 	url  string
 }
 
+func (handler *Handler) DecoyReceiverStatus() (path string, conflicted bool) {
+	if snapshot := handler.decoys; snapshot != nil && snapshot.receiver != nil {
+		path = snapshot.receiver.path
+		return path, snapshot.Occupied(path)
+	}
+	return "", false
+}
+
 func (snapshot *decoySnapshot) bindReceiver(zones []core.ZoneConfig, handler *Handler) error {
 	cfg := snapshot.Receiver
 	if !cfg.Enabled {

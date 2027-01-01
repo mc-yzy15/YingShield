@@ -28,6 +28,7 @@ import (
 
 type runtimeState struct {
 	dir            string
+	lease          *statefile.Lease
 	lifecycle      context.Context
 	registry       *endpoint.Registry
 	events         *events.MemoryStore

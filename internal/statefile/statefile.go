@@ -5,8 +5,51 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 )
+
+type Lease struct {
+	mu   sync.Mutex
+	dir  string
+	file *os.File
+}
+
+func Acquire(dir string) (*Lease, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	file, err := Lock(abs)
+	if err != nil {
+		return nil, err
+	}
+	return &Lease{dir: abs, file: file}, nil
+}
+
+func (lease *Lease) With(dir string, operation func() error) error {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	lease.mu.Lock()
+	defer lease.mu.Unlock()
+	if lease.file == nil || lease.dir != abs {
+		return fmt.Errorf("state directory lease is not held")
+	}
+	return operation()
+}
+
+func (lease *Lease) Close() error {
+	lease.mu.Lock()
+	defer lease.mu.Unlock()
+	if lease.file == nil {
+		return os.ErrClosed
+	}
+	err := lease.file.Close()
+	lease.file = nil
+	return err
+}
 
 func Lock(dir string) (*os.File, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {

@@ -39,6 +39,22 @@ type decoyRoute struct {
 	conflict      atomic.Bool
 }
 
+func (handler *Handler) DecoyConflicted(host string) bool {
+	if snapshot := handler.decoys; snapshot != nil {
+		for path, route := range snapshot.hosts[host] {
+			if route.mode == decoy.Active && (route.conflict.Load() || snapshot.Occupied(path)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (handler *Handler) CanaryAvailable(scope decoy.Scope) bool {
+	snapshot := handler.decoys
+	return snapshot != nil && snapshot.receiver != nil && !snapshot.Occupied(snapshot.receiver.path) && snapshot.deployed(scope)
+}
+
 func NewHandlerWithDecoys(zones []core.ZoneConfig, inspect InspectFunc, local DecoyOptions, opts ...Option) (*Handler, error) {
 	if local.Now == nil {
 		local.Now = time.Now

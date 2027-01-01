@@ -17,6 +17,9 @@ import (
 //go:embed web/dashboard.html
 var dashboardHTML string
 
+//go:embed web/security-features.html
+var securityFeaturesHTML string
+
 //go:embed web/credits.html
 var creditsHTML string
 
@@ -147,8 +150,8 @@ var templateFuncs = template.FuncMap{
 	},
 }
 
-var dashboardTemplate = template.Must(
-	template.New("dashboard").Funcs(templateFuncs).Parse(dashboardHTML))
+var dashboardTemplate = template.Must(template.Must(
+	template.New("dashboard").Funcs(templateFuncs).Parse(dashboardHTML)).Parse(securityFeaturesHTML))
 var creditsTemplate = template.Must(
 	template.New("credits").Funcs(templateFuncs).Parse(creditsHTML))
 
